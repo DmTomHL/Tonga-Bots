@@ -120,6 +120,7 @@ local function updateTeam(team, units, objectives, logNow)
             attackers += u.used and 0 or 1
         end
         local share = (attackers + hostile - 1) // hostile + 1
+        local squadFlag = {} -- squadId -> preferred hostile flag index (keeps bot fireteams pushing together)
         for _, u in ipairs(units) do
             if not u.used then
                 local o = u.bot.objective
@@ -140,6 +141,10 @@ local function updateTeam(team, units, objectives, logNow)
                     if counts[f] < share and (hostile == 1 or progressing or inside) then
                         u.used = true
                         counts[f] += 1
+                        local sq = u.bot.player.squadId or 0
+                        if sq >= 1 and not squadFlag[sq] then
+                            squadFlag[sq] = f
+                        end
                     end
                 end
             end
@@ -148,6 +153,8 @@ local function updateTeam(team, units, objectives, logNow)
         for _, u in ipairs(units) do
             if not u.used then
                 local o = u.bot.objective
+                local sq = u.bot.player.squadId or 0
+                local mateFlag = sq >= 1 and squadFlag[sq] or nil
                 -- An attacker here was not kept on its flag (no progress for 45 s, or over the share): somewhere else.
                 local previous = (o.directorRole == 1 and hostile > 1) and indexOf(o.directorKey) or nil
                 local uncovered = false
@@ -162,6 +169,7 @@ local function updateTeam(team, units, objectives, logNow)
                         score -= contested(f) and 350 or 0
                         score -= objectives[f].team == 0 and 250 or 0
                         score -= retake and 600 or 0
+                        score -= (mateFlag == f) and 180 or 0
                         if score < bestScore then
                             best, bestScore = f, score
                         end
@@ -186,6 +194,9 @@ local function updateTeam(team, units, objectives, logNow)
                     end
                     u.used = true
                     counts[best] += 1
+                    if sq >= 1 and not squadFlag[sq] then
+                        squadFlag[sq] = best
+                    end
                 end
             end
         end

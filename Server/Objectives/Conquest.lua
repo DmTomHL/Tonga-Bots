@@ -5,6 +5,7 @@
 local Clock = require('../Clock')
 local Log = require('../Log')
 local Stats = require('../Stats')
+local DeathLog = require('../DeathLog')
 local Steering = require('../Movement/Steering')
 local Navigator = require('../Movement/Navigator')
 local BadGoals = require('../Movement/BadGoals')
@@ -558,23 +559,41 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
         Log.Limited("inside flag", string.format("%s inside %s (the game's list) at y %.1f, %.1f m from its spot - holding this level",
             bot.name, p.name, feet.y, distance))
     end
-    -- A far new flag: half the bots go via a flank point 25-50 m off the straight line, so the team spreads out.
+    -- A far new flag (or a mid-range approach whose straight line runs through a recent kill zone): route via a flank
+    -- point 25-50 m off the straight line, preferring the side with lower friendly casualty heat.
     if flag.flankFor ~= p.key then
         flag.flankFor = p.key
         flag.flankActive = false
-        if centreDistance > 80 and math.random() < 0.5 then
+        if centreDistance > 45 then
             local ux, uz = (p.position.x - feet.x) / centreDistance, (p.position.z - feet.z) / centreDistance
-            local side = math.random() < 0.5 and -1 or 1
-            local out = (25 + math.random() * 25) * side
-            local query = vector.create(feet.x + ux * centreDistance * 0.5 - uz * out, (feet.y + p.position.y) * 0.5 + 2,
-                feet.z + uz * centreDistance * 0.5 + ux * out)
-            local onMesh = NavMesh:Snap(query)
-            if onMesh and flat(onMesh, query) < 10 and not Game:IsOutsideCombatArea(onMesh, team) then
-                flag.flankPoint = onMesh
-                flag.flankActive = true
-                Stats.Add("flankRoutes")
-                Log.Limited("flank", string.format("%s flanking: by a point %.0f m to the %s of the straight line to %s %.0f m away",
-                    bot.name, math.abs(out), side < 0 and "left" or "right", p.name, centreDistance))
+            local mx, mz = feet.x + ux * centreDistance * 0.5, feet.z + uz * centreDistance * 0.5
+            local midHeat = DeathLog.HeatAt(team, mx, mz)
+            local hotCenter = midHeat >= 1.5
+            if (centreDistance > 80 and math.random() < 0.5) or hotCenter then
+                local dist = 25 + math.random() * 25
+                local leftHeat = DeathLog.HeatAt(team, mx + uz * dist, mz - ux * dist)
+                local rightHeat = DeathLog.HeatAt(team, mx - uz * dist, mz + ux * dist)
+                local heatGuided = math.abs(leftHeat - rightHeat) > 0.35 or hotCenter
+                local preferred = math.abs(leftHeat - rightHeat) > 0.35
+                    and (leftHeat < rightHeat and -1 or 1)
+                    or (math.random() < 0.5 and -1 or 1)
+                for _, side in ipairs({ preferred, -preferred }) do
+                    local out = dist * side
+                    local query = vector.create(mx - uz * out, (feet.y + p.position.y) * 0.5 + 2, mz + ux * out)
+                    local onMesh = NavMesh:Snap(query)
+                    if onMesh and flat(onMesh, query) < 10 and not Game:IsOutsideCombatArea(onMesh, team) then
+                        flag.flankPoint = onMesh
+                        flag.flankActive = true
+                        Stats.Add("flankRoutes")
+                        if heatGuided then
+                            Stats.Add("flankHeatAvoids")
+                        end
+                        Log.Limited("flank", string.format("%s flanking: by a point %.0f m to the %s of the straight line to %s %.0f m away%s",
+                            bot.name, math.abs(out), side < 0 and "left" or "right", p.name, centreDistance,
+                            heatGuided and string.format(" (center heat %.1f, L %.1f / R %.1f)", midHeat, leftHeat, rightHeat) or ""))
+                        break
+                    end
+                end
             end
         end
     end

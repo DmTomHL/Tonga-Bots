@@ -101,6 +101,7 @@ Events:Subscribe("Level:Loaded", function()
     StationRaidTest.Reset()
     TestRotation.OnLevelLoaded()
     SquadLead.Reset()
+    DeathLog.Reset()
 end)
 
 -- The round's end screen: bots hold still until the next round (TONGA's Server:RoundOver / Server:RoundReset).

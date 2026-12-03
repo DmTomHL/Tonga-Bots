@@ -1,6 +1,7 @@
 -- Why each side dies (Player:Killed): where the victim and killer were and whether the victim saw it coming; in Rush,
 -- by side and distance to the nearest live objective. Uncapped TEST SUMMARY counters and a capped line per death.
 
+local Clock = require('Clock')
 local Log = require('Log')
 local Stats = require('Stats')
 local Perception = require('Combat/Perception')
@@ -11,6 +12,53 @@ local DeathLog = {}
 
 local OBSTACLE_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll,
     RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
+
+-- Recent friendly casualty spots per team, used by Conquest flanking to steer around active kill zones.
+local CASUALTY_WINDOW = 90.0
+local CASUALTY_RADIUS = 25.0
+local CASUALTY_MAX = 64
+local casualties = { [1] = {}, [2] = {} }
+local casualtyNext = { [1] = 1, [2] = 1 }
+
+local function noteCasualty(team, position)
+    local list = casualties[team]
+    if not list then
+        return
+    end
+    local idx = casualtyNext[team]
+    list[idx] = { x = position.x, z = position.z, at = Clock.now }
+    casualtyNext[team] = idx % CASUALTY_MAX + 1
+end
+
+function DeathLog.Reset()
+    casualties = { [1] = {}, [2] = {} }
+    casualtyNext = { [1] = 1, [2] = 1 }
+end
+
+-- Decayed friendly casualty heat around (x, z) for `team` (0 = quiet, >= 1.5 = active kill zone).
+function DeathLog.HeatAt(team, x, z)
+    local list = casualties[team]
+    if not list then
+        return 0.0
+    end
+    local now = Clock.now
+    local rSq = CASUALTY_RADIUS * CASUALTY_RADIUS
+    local heat = 0.0
+    for i = 1, #list do
+        local c = list[i]
+        local age = now - c.at
+        if age >= 0 and age < CASUALTY_WINDOW then
+            local dx, dz = x - c.x, z - c.z
+            local dSq = dx * dx + dz * dz
+            if dSq < rSq then
+                local timeW = 1.0 - age / CASUALTY_WINDOW
+                local distW = 1.0 - math.sqrt(dSq) / CASUALTY_RADIUS
+                heat += timeW * distW
+            end
+        end
+    end
+    return heat
+end
 
 local getBot = nil -- player -> Bot or nil (BotManager.GetBot)
 
@@ -70,6 +118,7 @@ function DeathLog.OnKilled(victim, killer, weapon, roadKill, headshot, wasDown)
     if not was then
         return
     end
+    noteCasualty(team, was.position)
     local toMcom, nearestMcom = nil, nil
     if GameMode.IsRush() then
         toMcom, nearestMcom = mcomDistance(was.position)

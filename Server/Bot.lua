@@ -346,39 +346,54 @@ end
 -- off (humans never yield; between bots the lower id does), and under 0.9 m it steps back. Obstacle probes skip soldiers.
 local PERSONAL_SPACE = 1.4
 function Bot:ApplySeparation(transform, alive)
+    -- Don't nudge a bot off an MCOM arm/defuse hold or an active revive.
+    if (self.action and self.action.interact) or (self.revive and self.revive.started) then
+        return
+    end
+    local f, r = transform.forward, transform.right
+    local rowF, rowR = math.sqrt(f.x * f.x + f.z * f.z), math.sqrt(r.x * r.x + r.z * r.z)
+    if rowF < 1e-3 or rowR < 1e-3 then
+        return
+    end
     local feet = transform.trans
     local myId = self.player.id
-    local pushX, pushZ, nearest, yieldAhead = 0, 0, math.huge, false
+    local pushX, pushZ, nearestAhead, yieldAhead = 0, 0, math.huge, false
     for _, other in ipairs(alive) do
         local p = other.position
         if other.id ~= myId and not other.inVehicle and math.abs(p.y - feet.y) <= 2.0 then
             local dx, dz = feet.x - p.x, feet.z - p.z
             local d = math.sqrt(dx * dx + dz * dz)
-            nearest = math.min(nearest, d)
             if d > 1e-3 and d < PERSONAL_SPACE then
                 local strength = (PERSONAL_SPACE - d) / PERSONAL_SPACE
                 pushX += dx / d * strength
                 pushZ += dz / d * strength
-                if other.player.onlineId ~= 0 or myId < other.id then
-                    yieldAhead = true
+                -- Only yield for soldiers actually ahead of us (dx, dz points from other -> self, so < 0 is ahead).
+                if dx * f.x + dz * f.z < 0 then
+                    nearestAhead = math.min(nearestAhead, d)
+                    if other.player.onlineId ~= 0 or myId < other.id then
+                        yieldAhead = true
+                    end
                 end
             end
         end
     end
-    local f, r = transform.forward, transform.right
-    local rowF, rowR = math.sqrt(f.x * f.x + f.z * f.z), math.sqrt(r.x * r.x + r.z * r.z)
-    if (pushX == 0 and pushZ == 0) or rowF < 1e-3 or rowR < 1e-3 then
+    if pushX == 0 and pushZ == 0 then
         return
     end
     local move = self.move
     local alongRight = -(pushX * r.x + pushZ * r.z) / rowR
     local alongForward = (pushX * f.x + pushZ * f.z) / rowF
+    -- Head-on meeting in a doorway/corridor: pure radial repulsion has ~0 lateral component, so apply a deterministic
+    -- right-hand passing bias (each facing bot steps to its own right, passing shoulder-to-shoulder).
+    if alongForward < -0.25 and math.abs(alongRight) < 0.25 then
+        alongRight += 0.55
+    end
     move.strafe = math.clamp(move.strafe + alongRight * 2.0, -1, 1)
     Stats.Add("separationTicks")
     self.separationYield = alongForward < 0 and yieldAhead and Clock.now or self.separationYield
     if alongForward < 0 and yieldAhead then
         move.forward = math.max(move.forward + alongForward * 2.0, 0) -- someone in front: ease off
-        if nearest < 0.9 then
+        if nearestAhead < 0.9 then
             move.forward = -0.5 -- body to body: step back to make room (a sidestep alone does nothing in a doorway)
         end
         Stats.Add("separationYields")
