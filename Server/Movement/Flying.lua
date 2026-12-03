@@ -58,9 +58,14 @@ local ESCAPE_HOLD = 250.0  -- m of ground ahead within which a terrain escape ke
 local WING_HALF = 8.0      -- m out to either side the wingtip look-ahead rays start (a Blenheim spans ~17 m)
 local WING_PROBE = 3.0     -- s ahead the wingtip rays reach
 local SINK_AHEAD = 4.0     -- s of the present sink...
+local SINK_INV_ROLL = 1.1  -- extra s added when banked/inverted (time needed to roll upright before pulling G)
 local SINK_FLOOR = 80.0    -- ...that would put a plane under this many m over the ground: pull up
+local PULL_LATCH_TIME = 0.6 -- s minimum hold once a terrain pull-up triggers (prevents ridge-edge chatter)
 local RISING_GROUND = 20.0 -- m/s the height over the ground falls (smoothed): pull up...
 local RISING_GROUND_AGL = 120.0 -- ...under this many m over it
+local ROLL_KD = 0.28       -- body-frame roll-rate damping (prevents overbank oscillation and wing-rock)
+local PITCH_KD = 0.22      -- body-frame pitch-rate damping outside gun dives (prevents porpoising / stall overshoot)
+local STALL_PROTECT_SPEED = 58.0 -- m/s: smoothly unload positive-G pull below this to preserve corner speed
 local SLOW_ENTER = 60.0    -- m/s
 local SLOW_LEAVE = 70.0
 local SLOW_NOSE = -0.12    -- rad
@@ -70,9 +75,9 @@ local SLOW_MIN_AGL = 150.0 -- m over the highest ground ahead: lower, the nose o
 -- Closing on an enemy plane ahead: throttle eased so the chase doesn't overshoot (~3 s of a BFV closing). Not under
 -- EASE_MIN_SPEED (stall).
 local EASE_RANGE = 300.0
-local EASE_CLOSING = 15.0  -- m/s
-local EASE_THROTTLE = 0.7
-local EASE_MIN_SPEED = 70.0
+local EASE_CLOSING = 10.0  -- m/s
+local EASE_THROTTLE_MIN = 0.35
+local EASE_MIN_SPEED = 68.0
 -- Bursts by the gun's heat: a plane MG overheats after ~48 rounds (2.9 s at 1000 rpm). Passes fire ~1 s, so this only
 -- cuts a long chase; the pause also lets the spread settle.
 local BURST_MAX = 2.4      -- s of fire before a pause
@@ -172,14 +177,29 @@ local function isBombWeapon(name)
     return lower:find("bomb") ~= nil or lower:find("rocket") ~= nil or lower:find("missile") ~= nil
 end
 
--- The target's velocity in f.targetVel, smoothed over ~0.3 s (ground only, a plane's climb or sink too).
+-- The target's velocity in f.targetVel (and smoothed centripetal turn accel in f.targetAccel for air targets),
+-- smoothed over ~0.3 s (ground only, a plane's climb or sink too).
 local function trackTarget(f, target, deltaTime)
     if f.targetSeen and f.targetSeen.id == target.id and deltaTime > 0 then
         local raw = (target.position - f.targetSeen.position) / deltaTime
+        local prevVel = f.targetVel or vector.create(0, 0, 0)
         local ease = math.min(1, deltaTime * 3)
-        f.targetVel = f.targetVel + (vector.create(raw.x, target.air and raw.y or 0, raw.z) - f.targetVel) * ease
+        local nextVel = prevVel + (vector.create(raw.x, target.air and raw.y or 0, raw.z) - prevVel) * ease
+        if target.air then
+            local rawAcc = (nextVel - prevVel) / deltaTime
+            local accMag = vector.magnitude(rawAcc)
+            if accMag > 30.0 then
+                rawAcc = rawAcc * (30.0 / accMag)
+            end
+            local prevAcc = f.targetAccel or vector.create(0, 0, 0)
+            f.targetAccel = prevAcc + (rawAcc - prevAcc) * math.min(1, deltaTime * 4)
+        else
+            f.targetAccel = vector.create(0, 0, 0)
+        end
+        f.targetVel = nextVel
     else
         f.targetVel = vector.create(0, 0, 0)
+        f.targetAccel = vector.create(0, 0, 0)
     end
     f.targetSeen = { id = target.id, position = target.position }
 end
@@ -431,6 +451,26 @@ local function attitude(t)
         inverted = t.up.y < 0,
         heading = math.atan2(f.x, f.z),
     }
+end
+
+-- Singularity-free body-frame angular rates (rad/s) from consecutive transform basis vectors:
+-- rollRate > 0 matches right-wing-down (+a.roll); noseUpRate > 0 matches nose rotating toward +t.up.
+local function updateBodyRates(f, t, deltaTime)
+    local rollRate, noseUpRate = 0.0, 0.0
+    if f.prevFwd and f.prevUp and deltaTime > 1e-4 and deltaTime < 0.25 then
+        local pf, pu = f.prevFwd, f.prevUp
+        local nf, nu, nr = t.forward, t.up, t.right
+        local dPitch = math.atan2(-(pf.x * nu.x + pf.y * nu.y + pf.z * nu.z), pf.x * nf.x + pf.y * nf.y + pf.z * nf.z)
+        local dRoll = math.atan2(-(pu.x * nr.x + pu.y * nr.y + pu.z * nr.z), pu.x * nu.x + pu.y * nu.y + pu.z * nu.z)
+        noseUpRate = math.clamp(dPitch / deltaTime, -4.0, 4.0)
+        rollRate = math.clamp(dRoll / deltaTime, -5.0, 5.0)
+    end
+    f.prevFwd = t.forward
+    f.prevUp = t.up
+    local alpha = math.min(1, math.max(deltaTime, 0.01) * 12.0)
+    f.rollRate = (f.rollRate or 0.0) + (rollRate - (f.rollRate or 0.0)) * alpha
+    f.noseUpRate = (f.noseUpRate or 0.0) + (noseUpRate - (f.noseUpRate or 0.0)) * alpha
+    return f.rollRate, f.noseUpRate
 end
 
 local function wrapPi(a)
@@ -914,6 +954,7 @@ function Flying.Update(bot, deltaTime)
     end
     local t = f.vehicle.transform
     local a = attitude(t)
+    local rollRate, noseUpRate = updateBodyRates(f, t, deltaTime)
     local p = t.trans
     if a.inverted and not f.wasInverted and f.phase == "cruise" then
         Stats.Add("planeInverted")
@@ -1177,10 +1218,19 @@ function Flying.Update(bot, deltaTime)
                 local gun = gunLine(f.vehicle)
                 if gun and f.velocity then
                     -- (0.2 m over the feet, not the chest: rounds fly ~0.8 m higher than the nose line predicts.)
-                    local aim = target.position + vector.create(0, target.air and 0 or 0.2, 0) - p
+                    local baseAim = target.position + vector.create(0, target.air and 0 or 0.2, 0) - p
                     local v, n = f.velocity, t.forward
-                    local flight = vector.magnitude(aim) / (gun.speed + math.max(v.x * n.x + v.y * n.y + v.z * n.z, 0))
-                    aim = aim + f.targetVel * flight + vector.create(0, 0.5 * gun.gravity * flight * flight, 0)
+                    local roundSpeed = gun.speed + math.max(v.x * n.x + v.y * n.y + v.z * n.z, 0)
+                    local flight = vector.magnitude(baseAim) / roundSpeed
+                    local accLead = (target.air and f.targetAccel) and (f.targetAccel * (0.35 * flight * flight)) or vector.create(0, 0, 0)
+                    local aim = baseAim + f.targetVel * flight + accLead
+                    -- 2nd iteration refines flight time for fast crossing / turning air targets.
+                    if target.air then
+                        flight = vector.magnitude(aim) / roundSpeed
+                        accLead = f.targetAccel and (f.targetAccel * (0.35 * flight * flight)) or vector.create(0, 0, 0)
+                        aim = baseAim + f.targetVel * flight + accLead
+                    end
+                    aim = aim + vector.create(0, 0.5 * gun.gravity * flight * flight, 0)
                     local flat = math.sqrt(aim.x * aim.x + aim.z * aim.z)
                     wantHeading = math.atan2(aim.x, aim.z)
                     turnError = math.abs(wrapPi(wantHeading - a.heading))
@@ -1252,7 +1302,7 @@ function Flying.Update(bot, deltaTime)
                 closing = -(rel.x * dir.x + rel.y * dir.y + rel.z * dir.z)
             end
             if target.air and f.diving and gap < EASE_RANGE and closing > EASE_CLOSING and turnError < 0.5 and f.speed > EASE_MIN_SPEED then
-                move.forward = EASE_THROTTLE
+                move.forward = math.clamp(1.0 - (closing - EASE_CLOSING) * 0.025, EASE_THROTTLE_MIN, 0.85)
                 Stats.Add("planeThrottleEased")
             end
             -- (4 s at any closing speed: AIR_BREAK alone is too short to pull out of a slow-closing dive.)
@@ -1342,14 +1392,26 @@ function Flying.Update(bot, deltaTime)
             from = to
         end
     end
-    -- Sinking toward the ground outside a dive: under SINK_FLOOR m within SINK_AHEAD s at this sink (rays miss ground
-    -- inside a turn). Not on a bomb run's glide: it has its own floor.
-    local sinkingLow = not f.diving and f.runKind ~= "bomb" and f.velocity ~= nil
-        and agl + math.min(f.velocity.y, 0) * SINK_AHEAD < SINK_FLOOR
+    -- Sinking toward the ground: adds extra roll-upright latency (SINK_INV_ROLL) when banked or inverted so an
+    -- upside-down or steep-banked dive rolls upright and pulls out before meeting the ridge.
+    local invFrac = t.up.y < 0.40 and math.clamp((0.40 - t.up.y) / 1.40, 0, 1) or 0
+    local predSinkSec = SINK_AHEAD + SINK_INV_ROLL * invFrac
+    local sinkSpeed = f.velocity and math.max(-f.velocity.y, 0) or 0
+    local predAgl = agl - sinkSpeed * predSinkSec
+    local sinkingLow = f.runKind ~= "bomb" and sinkSpeed > 1.0
+        and ((not f.diving and predAgl < SINK_FLOOR) or (f.diving and predAgl < TERRAIN_FLOOR + 25 and invFrac > 0.25))
     -- Or the ground rising under it faster than RISING_GROUND m/s, under RISING_GROUND_AGL m (a mesa's edge the rays
     -- see too late).
     local risingGround = not f.diving and f.runKind ~= "bomb" and agl < RISING_GROUND_AGL and (f.aglRate or 0) < -RISING_GROUND
-    if aheadHit or agl < TERRAIN_FLOOR or sinkingLow or risingGround then
+    local rawPullTrigger = aheadHit ~= nil or agl < TERRAIN_FLOOR or sinkingLow or risingGround
+    -- Hysteresis latch: once a pull-up starts, hold it briefly until clearly climbing out of danger (prevents
+    -- ridge-edge chatter where a plane clears a hilltop by a few metres and pitches straight back into the next slope).
+    if rawPullTrigger then
+        f.pullLatchUntil = Clock.now + PULL_LATCH_TIME
+    end
+    local pullLatched = f.pullingUp and Clock.now < (f.pullLatchUntil or 0)
+        and (agl < TERRAIN_FLOOR + 35 or (f.velocity and f.velocity.y < 2.0))
+    if rawPullTrigger or pullLatched then
         if not f.pullingUp then
             Stats.Add(risingGround and not aheadHit and not sinkingLow and agl >= TERRAIN_FLOOR and "planeRisingGroundPullUps"
                 or sinkingLow and not aheadHit and agl >= TERRAIN_FLOOR and "planeSinkPullUps" or "planeTerrainPullUps")
@@ -1368,9 +1430,11 @@ function Flying.Update(bot, deltaTime)
         end
         bot.action.fire = false
         -- (Slow planes stall on a hard pull: under 70 m/s a gentle climb, under PULL_UP_MIN_SPEED only as much nose as
-        -- stops the sink, at most 0.1.)
+        -- stops the sink, at most 0.1. Close terrain ahead with good airspeed pulls harder to clear the ridge.)
         local slowPitch = f.velocity and math.clamp(-f.velocity.y * 0.02, 0, 0.1) or 0.0
-        attackPitch = f.speed < PULL_UP_MIN_SPEED and slowPitch or f.speed < 70 and 0.15 or PULL_UP_PITCH
+        local aheadDist = aheadHit and vector.magnitude(aheadHit.position - p)
+        local urgentPitch = (f.speed >= 70 and (agl < 55 or (aheadDist and aheadDist < 220))) and 0.50 or PULL_UP_PITCH
+        attackPitch = f.speed < PULL_UP_MIN_SPEED and slowPitch or f.speed < 70 and 0.15 or urgentPitch
         -- Still sinking: the dive's full-stick recovery first (a gentle pull loses too much height).
         if f.velocity and f.velocity.y < -5 and f.speed >= PULL_UP_MIN_SPEED then
             f.recovering = true
@@ -1378,12 +1442,11 @@ function Flying.Update(bot, deltaTime)
         -- Still blocked after 1.5 s: turn away, to the side whose ray runs farther (heading +-0.8 rad, flat, as far as the
         -- look-ahead). Wings level and straight on before that.
         f.pullStartAt = f.pullStartAt or Clock.now
-        -- Ground ahead higher than the plane can climb before it gets there (~15 m/s, 20 m clear): the hard turn at once,
+        -- Ground ahead higher than the plane can climb before it gets there (~15 m/s, 30 m clear): the hard turn at once,
         -- a full bank and pull.
-        local aheadDist = aheadHit and vector.magnitude(aheadHit.position - p)
         -- Too slow to climb or turn hard (under PULL_UP_MIN_SPEED) with ground within 250 m and room for the parachute:
-        -- bail out (Bot.lua's fall check opens it).
-        if aheadDist and aheadDist < 250 and f.speed < PULL_UP_MIN_SPEED and agl > 35 then
+        -- bail out (Bot.lua's fall check opens it). Requires measured velocity so tick-1 air spawns never false-bail.
+        if aheadDist and aheadDist < 250 and f.velocity and f.speed < PULL_UP_MIN_SPEED and agl > 35 then
             Stats.Add("planeBailOuts")
             Log.Limited("plane bail out", string.format("%s's %s at %.0f m/s, ground %.0f m ahead, %.0f m over the ground - bailing out",
                 bot.name, f.short, f.speed, aheadDist, agl))
@@ -1393,7 +1456,7 @@ function Flying.Update(bot, deltaTime)
         -- (~5 m/s under 70 m/s, where the pull-up is the gentle 0.15.)
         local climbRate = f.speed < 70 and 5 or 15
         f.hardTurn = aheadHit ~= nil
-            and ((aheadHit.position.y + 20 - p.y) > climbRate * aheadDist / math.max(f.speed, 30)
+            and ((aheadHit.position.y + 30 - p.y) > climbRate * aheadDist / math.max(f.speed, 30)
                 -- (Or the ground under it closing faster than 15 m/s while it pulls: a rising slope.)
                 or (f.aglRate or 0) < -15)
         -- (Low, a bank slices into the ground: under 30 m wings level and climb; 30-50 m only for a wall it can't
@@ -1573,13 +1636,14 @@ function Flying.Update(bot, deltaTime)
         wantRoll = math.clamp(wantRoll, -SLOW_BANK, SLOW_BANK)
     end
     f.wasRegaining = regain
-    move.roll = math.clamp((wantRoll - a.roll) * 2.0, -1, 1) * (l.roll or 1)
+    local rollKd = fine and (ROLL_KD * 0.65) or ROLL_KD
+    move.roll = math.clamp((wantRoll - a.roll) * 2.0 - rollRate * rollKd, -1, 1) * (l.roll or 1)
     -- A banked plane turns by pulling (bank alone circles ~1 km): in a turn the stick only pulls, growing with the bank,
     -- eased off as the nose climbs. Level, the nose follows wantPitch.
     local pitchInput
     if math.abs(a.roll) > OVERBANK then
-        -- Past the bank a pull turns round, it pulls the nose down: wings back first.
-        pitchInput = 0
+        -- Past the bank a pull turns round, it pulls the nose down: wings back first (unload gently if diving inverted).
+        pitchInput = (a.inverted and a.pitch < -0.15) and -0.25 or 0
     -- (Pull-turn down to 0.1 rad with a target, so the release's tighter line-up is reached; not in a dive, where it
     -- would drop the nose aim.)
     elseif math.abs(headingError) > ((f.target and not f.diving) and 0.1 or 0.25) and (not f.pullingUp or f.hardTurn) and not ceiling
@@ -1592,29 +1656,49 @@ function Flying.Update(bot, deltaTime)
         -- In a dive the stick pulls on the aim as the cockpit sees it: banked, part of the pull turns the heading (roll +
         -- turns it +); the bank alone turns too slowly.
         local pitchError = f.diving and (wantPitch - a.pitch) * math.cos(a.roll) + headingError * math.sin(a.roll) or wantPitch - a.pitch
-        -- (Gain 8 on a slow pull-up: its want is only 0.0-0.1, too small to move the nose at 3.)
+        -- (Gain 8 on a slow pull-up: its want is only 0.0-0.1, too small to move the nose at 3; gain 5 on urgent pull-up.)
         local slowPull = f.pullingUp and f.speed < PULL_UP_MIN_SPEED
-        pitchInput = pitchError * (f.diving and 6.0 or slowPull and 8.0 or 3.0)
+        pitchInput = pitchError * (f.diving and 6.0 or slowPull and 8.0 or f.pullingUp and 5.0 or 3.0)
         -- (The dive's steady pitch error, built up (up to 0.25): otherwise the nose sits just outside the fire cone.)
         if f.diving then
             f.pitchI = math.clamp((f.pitchI or 0) + pitchError * deltaTime, -0.25, 0.25)
             pitchInput += f.pitchI * 8.0
         end
     end
-    -- (No rate damping: it kept the heading off target and cut hits.)
     if not f.diving then
         f.pitchI = nil
+        -- Body-frame pitch-rate damping outside gun dives (keeps gun aiming crisp while stopping porpoising/overshoots).
+        pitchInput -= noseUpRate * PITCH_KD
     end
-    -- Out of a dive: the stick fully back, wings level, until the plane stops sinking (the height hold's gentle pull
-    -- loses another 35-40 m).
+    -- Out of a dive: roll upright first when inverted/low, then pull full positive G until climbing clear.
+    -- When f.hardTurn is active (unclimbable terrain ahead) and wings are already upright, keep the escape bank
+    -- instead of forcing wings level into the cliff face!
     if f.recovering then
-        if (f.velocity and f.velocity.y > 2) or a.pitch > 0.3 or f.diving then
+        if (f.velocity and f.velocity.y > 2) or a.pitch > 0.35 or f.diving then
             f.recovering = false
         else
-            -- (Wings back first: upside down the full pull is a split-S into the ground.)
-            pitchInput = math.abs(a.roll) < OVERBANK and 1.0 or 0.0
-            move.roll = math.clamp(-a.roll * 2.0, -1, 1) * (l.roll or 1)
+            local uprightGate = math.clamp(t.up.y * 2.0, 0, 1)
+            if a.inverted and a.pitch < -0.15 then
+                pitchInput = -0.25
+            else
+                pitchInput = 1.0 * uprightGate - noseUpRate * (PITCH_KD * 0.35)
+            end
+            if not (f.hardTurn and t.up.y > 0.25 and agl > 40) then
+                move.roll = math.clamp(-a.roll * 2.6 - rollRate * (ROLL_KD * 0.75), -1, 1) * (l.roll or 1)
+            end
         end
+    end
+    -- Smooth anti-stall envelope: below STALL_PROTECT_SPEED, ease positive-G pull and force full throttle so turning or
+    -- climbing planes preserve airspeed instead of stalling out (never weakens an active terrain pull-up / recovery).
+    if f.speed < STALL_PROTECT_SPEED and not f.pullingUp and not f.recovering then
+        local sf = math.clamp((STALL_PROTECT_SPEED - f.speed) / 12.0, 0, 1)
+        if pitchInput > 0 then
+            pitchInput *= (1.0 - 0.72 * sf)
+        end
+        if a.pitch > 0.22 then
+            pitchInput = math.min(pitchInput, -0.20 * sf)
+        end
+        move.forward = 1.0
     end
     move.pitch = math.clamp(pitchInput, -1, 1) * (l.pitch or -1)
     -- Rudder gain 15 in a dive (lower leaves a steady few-metre miss). The dive's last steady heading error is built up
