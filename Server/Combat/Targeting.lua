@@ -115,12 +115,24 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
         end
         -- Score in metres: distance, plus turn needed (up to +30 m behind), minus bonuses for the attacker, the current
         -- target, and an enemy facing this bot (10 m, 20 m if also firing).
+        local dy = p.y - feet.y
+        local absDy = math.abs(dy)
         local facingMe = horizontalTo > 1e-3 and -(soldier.fwdX * hx + soldier.fwdZ * hz) / horizontalTo or 0
         local threat = facingMe > 0.9 and (soldier.firing and 20 or 10) or 0
+        -- Elevated / depressed shooters (balconies, ridges, multi-floor maps): prioritize active shooters above/below,
+        -- and demote non-firing enemies on distant vertical levels so they don't crowd out LOS slots.
+        if absDy > 2.5 and soldier.firing then
+            threat += 12
+        end
+        local verticalPenalty = (absDy > 3.5 and not soldier.firing and not isAttacker and not isCurrent) and 12 or 0
+        -- Recently LOS-blocked candidates (behind floors, cliffs, or walls) rotate down for 1 s so Governor.LosChecks()
+        -- can reach visible enemies on other elevations instead of re-testing the same occluded ones every scan.
+        local occludedPenalty = (not isAttacker and not isCurrent and combat.blockedUntil
+            and (combat.blockedUntil[soldier.id] or 0) > Clock.now) and 45 or 0
         -- Airborne: the bomb carrier first (both teams see who has it; killing it drops the bomb).
         local isCarrier = airborne and Airborne.IsCarrier(soldier.id)
-        local score = distance + (1 - cosAngle) * 15 - (isAttacker and 40 or 0) - (isCurrent and 8 or 0) - threat
-            - (isCarrier and CARRIER_PRIORITY or 0)
+        local score = distance + (1 - cosAngle) * 15 + verticalPenalty + occludedPenalty
+            - (isAttacker and 40 or 0) - (isCurrent and 8 or 0) - threat - (isCarrier and CARRIER_PRIORITY or 0)
         table.insert(candidates, { soldier = soldier, score = score, distance = distance, peripheral = not inCone, carrier = isCarrier })
     end
 
@@ -163,9 +175,14 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
             local attacker = combat.attackerTimer > 0 and soldier.id == combat.attackerId
             if not attacker or Perception.IsSmokeBetween(me.eye, chest)
                 or Perception.TraceLineOfFire(me.eye, chest, alive, me.id, me.team, soldier.id) ~= "none" then
+                combat.blockedUntil = combat.blockedUntil or {}
+                combat.blockedUntil[soldier.id] = Clock.now + 1.0
                 continue
             end
             Stats.Add("attackerThroughCover")
+        end
+        if combat.blockedUntil then
+            combat.blockedUntil[soldier.id] = nil
         end
         best = candidate
         break

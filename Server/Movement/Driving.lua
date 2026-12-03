@@ -161,33 +161,70 @@ end
 
 local onLand = Water.OnLand
 
+-- Scan one bearing from `from` along unit (ux, uz) for landing ground after deep water.
+-- Returns shore point and whether the water leg stayed inside `teamId`'s combat area.
+local function scanLandingRay(from, ux, uz, maxDist, surface, minDistance, lastShore, teamId)
+    local crossedWater = false
+    local shore = nil
+    local waterClean = true
+    local checkWaterOob = teamId ~= nil and not Bounds.IsOutside(from, teamId)
+    for t = 8, maxDist, 6 do
+        local x, z = from.x + ux * t, from.z + uz * t
+        local snap = NavMesh:Snap(vector.create(x, surface + 3, z))
+        local land = snap and math.abs(snap.x - x) < 1 and math.abs(snap.z - z) < 1 and snap.y > surface - 0.5 and not Water.IsDeep(snap)
+        if land and crossedWater and not shore and t >= (minDistance or 0) then
+            if not teamId or not Bounds.IsOutside(snap, teamId) then
+                if not lastShore then
+                    return snap, waterClean
+                end
+                shore = snap
+            end
+        end
+        if not land and Water.Depth(x, surface, z) >= 1.4 then
+            crossedWater = true
+            shore = nil
+            if checkWaterOob and t >= 24 and Bounds.IsOutside(vector.create(x, surface, z), teamId) then
+                waterClean = false
+            end
+        end
+    end
+    return shore, waterClean
+end
+
 -- Where a watercraft at `from` lands for `goal`: the first navmesh ground on the line to it after deep water (not the
 -- ship's own deck), else the goal. With `lastShore` (swimmers) the last land before the goal, so an islet is skipped.
-local function landingPoint(from, goal, minDistance, lastShore)
+-- When `teamId` is given, skips out-of-bounds beaches and fans ±15..45 deg to keep the water approach inside bounds.
+local LANDING_FAN = { 0, math.rad(15), math.rad(-15), math.rad(30), math.rad(-30), math.rad(45), math.rad(-45) }
+local function landingPoint(from, goal, minDistance, lastShore, teamId)
     local dx, dz = goal.x - from.x, goal.z - from.z
     local length = math.sqrt(dx * dx + dz * dz)
     if length < 1 then
         return goal
     end
     local surface = Water.Surface(from) or from.y
-    local crossedWater = false
-    local shore = nil
-    for t = 8, math.min(length, 800), 6 do
-        local x, z = from.x + dx / length * t, from.z + dz / length * t
-        local snap = NavMesh:Snap(vector.create(x, surface + 3, z))
-        local land = snap and math.abs(snap.x - x) < 1 and math.abs(snap.z - z) < 1 and snap.y > surface - 0.5 and not Water.IsDeep(snap)
-        if land and crossedWater and not shore and t >= (minDistance or 0) then
-            if not lastShore then
-                return snap
+    local maxDist = math.min(length, 800)
+    local ux0, uz0 = dx / length, dz / length
+    if not teamId then
+        local shore = scanLandingRay(from, ux0, uz0, maxDist, surface, minDistance, lastShore, nil)
+        return shore or goal
+    end
+    local fallbackShore = nil
+    for _, off in ipairs(LANDING_FAN) do
+        local c, s = math.cos(off), math.sin(off)
+        local ux, uz = ux0 * c - uz0 * s, ux0 * s + uz0 * c
+        local shore, clean = scanLandingRay(from, ux, uz, maxDist, surface, minDistance, lastShore, teamId)
+        if shore then
+            if clean then
+                return shore
             end
-            shore = snap
-        end
-        if not land and Water.Depth(x, surface, z) >= 1.4 then
-            crossedWater = true
-            shore = nil
+            fallbackShore = fallbackShore or shore
         end
     end
-    return shore or goal
+    if fallbackShore then
+        return fallbackShore
+    end
+    local anyShore = scanLandingRay(from, ux0, uz0, maxDist, surface, minDistance, lastShore, nil)
+    return anyShore or goal
 end
 
 
@@ -381,7 +418,7 @@ function Driving.Consider(bot, feet, goal)
                 -- (80 m out at least: the ship's own decks read as land.)
                 -- (The islet rule in sector modes only: elsewhere the first shore can be connected land across a lagoon.)
                 local lastShore = GameMode.HasSectors()
-                local landing = landingPoint(feet, goal, SWIM_SHIP_RANGE, lastShore)
+                local landing = landingPoint(feet, goal, SWIM_SHIP_RANGE, lastShore, team)
                 if landing == goal then
                     -- (No land on the line to the goal: toward the nearest capturable flag.)
                     local nearest, nearestD = nil, math.huge
@@ -391,7 +428,7 @@ function Driving.Consider(bot, feet, goal)
                         end
                     end
                     if nearest then
-                        landing = landingPoint(feet, nearest.position, SWIM_SHIP_RANGE, lastShore)
+                        landing = landingPoint(feet, nearest.position, SWIM_SHIP_RANGE, lastShore, team)
                     end
                 end
                 bot.drive = { phase = "swimming", vehicleId = "swim", seat = -1, goal = goal, landing = landing,
@@ -714,8 +751,9 @@ local function drive(bot, deltaTime, alive)
         if sailing then
             cancelRoute(d)
             d.path = nil
-            if not d.landing or flat(d.landingGoal, d.goal) > 30 then
-                d.landing, d.landingGoal = landingPoint(position, d.goal), d.goal
+            local team = bot.player.teamId
+            if not d.landing or flat(d.landingGoal, d.goal) > 30 or Bounds.IsOutside(d.landing, team) then
+                d.landing, d.landingGoal = landingPoint(position, d.goal, nil, nil, team), d.goal
                 Stats.Add("boatCourses")
                 Log.Limited("boat course", string.format("%s's %s at [%.1f, %.1f, %.1f] (water %s): landing at [%.1f, %.1f, %.1f], %.0f m away, for a goal %.0f m away",
                     bot.name, d.typeName, position.x, position.y, position.z, tostring(Water.Surface(position)), d.landing.x,
@@ -813,9 +851,11 @@ local function drive(bot, deltaTime, alive)
                     or d.exitAstern and "astern" or "ahead", ahead, astern, flat(position, d.landing)))
                 Stats.Add("boatDepartures")
             end
-            -- (An edge drop runs until it floats - its edge can be 50 m off - or 30 s.)
+            -- (An edge drop runs until it floats - its edge can be 50 m off - or 30 s; cancel a straight exit early if
+            -- it points outside the combat area once clear of the ship.)
             if d.exitPoint and (d.exitDrop and (afloat(position) or Clock.now - d.sailStart > 30)
-                or not d.exitDrop and (flat(position, d.sailFrom) > 30 or Clock.now - d.sailStart > 15)) then
+                or not d.exitDrop and (flat(position, d.sailFrom) > 30 or Clock.now - d.sailStart > 15
+                    or (flat(position, d.sailFrom) > 15 and Bounds.IsOutside(d.exitPoint, team)))) then
                 d.exitDrop = false
                 d.exitPoint, d.exitAstern = nil, false
             end
@@ -1020,10 +1060,39 @@ local function drive(bot, deltaTime, alive)
     end
     -- The driver outside the combat area: straight back in, to Bounds' walk-back spot (Bounds only walks soldiers on foot).
     local bounds = bot.bounds
+    local boatBoundsAvoid = false
     -- (A boat too, once out of its ship: they drift over the line on their way to the landing.)
     if bounds and bounds.outside and bounds.lastInside and not (sailing and (d.exitPoint or d.deckPath)) then
         target, parked = bounds.returnTo or bounds.lastInside, false
         Stats.Add(sailing and "boatBoundsReturnTicks" or "driveBoundsReturnTicks")
+    elseif sailing and not d.exitPoint and not d.deckPath and fwdLength > 1e-3 then
+        -- Proactive combat-area guard while afloat: boats turn wide, so steer inside before crossing the border.
+        local team = bot.player.teamId
+        local speed2d = math.sqrt(v.velocityX ^ 2 + v.velocityZ ^ 2)
+        local cx, cz = speed2d > 2 and (v.velocityX / speed2d) or fwdX, speed2d > 2 and (v.velocityZ / speed2d) or fwdZ
+        local aheadNear = vector.create(position.x + cx * 18, position.y, position.z + cz * 18)
+        local aheadFar = vector.create(position.x + cx * 32, position.y, position.z + cz * 32)
+        if Bounds.IsOutside(aheadNear, team) or Bounds.IsOutside(aheadFar, team) then
+            local side = 1
+            if d.landing then
+                local lx, lz = d.landing.x - position.x, d.landing.z - position.z
+                if cx * lz - cz * lx < 0 then
+                    side = -1
+                end
+            end
+            for _, deg in ipairs({ 35, -35, 70, -70, 105, -105, 180 }) do
+                local a = math.rad(deg * side)
+                local ca, sa = math.cos(a), math.sin(a)
+                local tx, tz = cx * ca - cz * sa, cx * sa + cz * ca
+                local probe = vector.create(position.x + tx * 25, position.y, position.z + tz * 25)
+                if not Bounds.IsOutside(probe, team) then
+                    target = probe
+                    boatBoundsAvoid = true
+                    Stats.Add("boatBoundsAvoidTicks")
+                    break
+                end
+            end
+        end
     end
     local move = bot.move
 
@@ -1202,6 +1271,9 @@ local function drive(bot, deltaTime, alive)
         end
         if (d.speed or 0) > 14 and math.abs(error) > 0.2 then
             throttle = math.min(throttle, 0.3)
+        end
+        if boatBoundsAvoid then
+            throttle = math.min(throttle, 0.45)
         end
         move.forward = throttle
     end

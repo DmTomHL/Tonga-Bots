@@ -24,6 +24,7 @@ local Rush = require('../Objectives/Rush')
 local Airborne = require('../Objectives/Airborne')
 local Build = require('../Objectives/Build')
 local Mcoms = require('../Objectives/Mcoms')
+local Sectors = require('../Objectives/Sectors')
 local Supplies = require('../Supplies')
 
 -- Smoke cover inside the gear step, after the own pouch.
@@ -143,6 +144,7 @@ function Combat.Reset(bot)
     combat.statsRead = false
     -- A new life has no target (else it's fired at unchecked until the next scan) and starts on the primary.
     combat.targetId, combat.targetVisible, combat.engagedId, combat.noticeId = nil, false, nil, nil
+    combat.blockedUntil = nil
     combat.onSidearm = false
     combat.pitchTrim, combat.gunReading, combat.aimPoint = 0.0, nil, nil
     combat.pendingHits = {} -- (the old soldier's)
@@ -446,11 +448,29 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
         if owner.commit() then
             return "owned", "objective commit"
         end
+        -- Sector fallen (retreating or already outside the combat area): don't stop to duel distant enemies and get
+        -- killed by the sector timer - sprint back unless the enemy is right in front (< 18 m).
+        if Sectors.MustRetreat(bot) then
+            local p = target.position
+            local distSq = (p.x - feet.x) ^ 2 + (p.z - feet.z) ^ 2
+            if distSq > 18 * 18 then
+                bot.cover.active = false
+                combat.proneHold = 0
+                Stats.Add("retreatBreakoffTicks")
+                return "order"
+            end
+        end
         return fight(bot, combat, soldier, me, target, deltaTime, alive)
     end
 
     combat.engagedId = nil -- seen again later: react again
     combat.burstShotsLeft = 0
+    -- Retreating from a fallen sector: don't stall behind cover, throw grenades, or watch a last-seen spot.
+    if Sectors.MustRetreat(bot) then
+        bot.cover.active = false
+        combat.lastSeenTimer = 0
+        return "order"
+    end
     if owner.revive() then
         return "owned", "revive"
     end

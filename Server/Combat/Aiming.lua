@@ -31,17 +31,20 @@ function Aiming.Watch(bot, me, point, deltaTime)
     local feet = me.feet
     local lx, lz = point.x - feet.x, point.z - feet.z
     local lh = math.sqrt(lx * lx + lz * lz)
-    if lh <= 1 then
-        return nil, lh
-    end
     -- (A spot, not a soldier: aimed at standing chest height.)
     local ldy = (point.y + Perception.ChestHeight(0)) - (feet.y + me.eyeHeight)
-    local facing = (me.fwdX * lx + me.fwdZ * lz) / lh
-    local cross = (me.fwdX * lz - me.fwdZ * lx) / lh
+    if lh <= 1 and math.abs(ldy) <= 1 then
+        return nil, lh
+    end
     local step = Aiming.TURN_RATE * deltaTime
-    steer.viewYaw = Aiming.Wrap(steer.viewYaw + math.clamp(math.atan2(cross, facing), -step, step))
-    steer.viewPitch += math.clamp(Aiming.PITCH_SIGN * math.atan2(ldy, lh) - steer.viewPitch, -step, step)
-    return facing, lh
+    local facing = 1.0
+    if lh > 0.25 then
+        facing = (me.fwdX * lx + me.fwdZ * lz) / lh
+        local cross = (me.fwdX * lz - me.fwdZ * lx) / lh
+        steer.viewYaw = Aiming.Wrap(steer.viewYaw + math.clamp(math.atan2(cross, facing), -step, step))
+    end
+    steer.viewPitch += math.clamp(Aiming.PITCH_SIGN * math.atan2(ldy, math.max(lh, 0.1)) - steer.viewPitch, -step, step)
+    return facing, math.max(lh, math.abs(ldy))
 end
 
 -- Aims the view at target (a snapshot entry) for this tick. Returns the aim: { distance (to the led aim point),
@@ -55,7 +58,7 @@ function Aiming.Aim(bot, combat, me, target, deltaTime)
         or Perception.ChestHeight(target.pose)
     local dy = (position.y + aimHeight) - (feet.y + me.eyeHeight)
     local horizontal = math.sqrt(dx * dx + dz * dz)
-    if horizontal < 1e-3 then
+    if horizontal < 1e-3 and math.abs(dy) < 0.5 then
         return nil
     end
     -- Lead a moving target by the flight time and hold over for the drop (the gun's muzzle speed and gravity).
@@ -65,7 +68,7 @@ function Aiming.Aim(bot, combat, me, target, deltaTime)
         dx += combat.targetVelX * flight
         dz += combat.targetVelZ * flight
         dy += 0.5 * combat.bulletGravity * flight * flight
-        horizontal = math.max(math.sqrt(dx * dx + dz * dz), 1e-3)
+        horizontal = math.sqrt(dx * dx + dz * dz)
     end
 
     -- The aim error drifts to each new draw over ~0.17 s; snapping to it made the view shake with automatics.
@@ -74,28 +77,33 @@ function Aiming.Aim(bot, combat, me, target, deltaTime)
     combat.aimErrorPitch += (combat.aimErrorTargetPitch - combat.aimErrorPitch) * ease
 
     -- Closed loop on the live body forward against the target direction; positive cross(forward, dir) raises view yaw.
-    local dirX, dirZ = dx / horizontal, dz / horizontal
-    local facing = me.fwdX * dirX + me.fwdZ * dirZ
-    local cross = me.fwdX * dirZ - me.fwdZ * dirX
-    local yawError = math.atan2(cross, facing) + combat.aimErrorYaw
+    local yawError = combat.aimErrorYaw
+    local dirX, dirZ = me.fwdX, me.fwdZ
+    if horizontal > 0.1 then
+        dirX, dirZ = dx / horizontal, dz / horizontal
+        local facing = me.fwdX * dirX + me.fwdZ * dirZ
+        local cross = me.fwdX * dirZ - me.fwdZ * dirX
+        yawError = math.atan2(cross, facing) + combat.aimErrorYaw
+    end
+    local safeHoriz = math.max(horizontal, 0.05)
     -- Plus the learned pitch trim (the gun sits above the commanded aim) once sights are up, past ADS_RANGE.
     local distance = math.sqrt(horizontal * horizontal + dy * dy)
     local trim = distance > Aiming.ADS_RANGE and (combat.pitchTrim or 0) or 0
-    local commandedPitch = math.clamp(Aiming.PITCH_SIGN * math.atan2(dy, horizontal) + combat.aimErrorPitch + trim, -1.4, 1.4)
+    local commandedPitch = math.clamp(Aiming.PITCH_SIGN * math.atan2(dy, safeHoriz) + combat.aimErrorPitch + trim, -1.4, 1.4)
     combat.aimPoint = vector.create(feet.x + dx, feet.y + me.eyeHeight + dy, feet.z + dz)
     local step = Aiming.TURN_RATE * deltaTime
     -- Damped (80 ms time constant; the full error per tick overshoots since the body trails a tick), plus the target's
     -- bearing rate as feed-forward so a mover isn't trailed. Capped at the turn rate.
     local gain = 1 - math.exp(-deltaTime / 0.08)
-    local bearingRate = engaged and (dirX * combat.targetVelZ - dirZ * combat.targetVelX) / math.max(horizontal, 1) or 0
+    local bearingRate = (engaged and horizontal > 0.5) and (dirX * combat.targetVelZ - dirZ * combat.targetVelX) / math.max(horizontal, 1) or 0
     local yawStep = (math.abs(yawError) > step and yawError or yawError * gain) + bearingRate * deltaTime
     steer.viewYaw = Aiming.Wrap(steer.viewYaw + math.clamp(yawStep, -step, step))
     local pitchDelta = commandedPitch - steer.viewPitch
     steer.viewPitch += math.clamp(math.abs(pitchDelta) > step and pitchDelta or pitchDelta * math.max(gain, 0.5), -step, step)
 
     return {
-        distance = math.sqrt(horizontal * horizontal + dy * dy),
-        horizontal = horizontal,
+        distance = distance,
+        horizontal = safeHoriz,
         dx = dx,
         dy = dy,
         dz = dz,

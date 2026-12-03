@@ -286,7 +286,8 @@ function Objectives.Move(bot, transform, deltaTime, alive)
         if Rush.Update(bot, transform, deltaTime, alive) then
             return true
         end
-    elseif GameMode.HasSectors() and Sectors.UpdateRetreat(bot, transform, deltaTime) then
+    end
+    if GameMode.HasSectors() and Sectors.UpdateRetreat(bot, transform, deltaTime) then
         return true
     end
     if SquadLead.Move(bot, transform, deltaTime, Navigator, Steering) then

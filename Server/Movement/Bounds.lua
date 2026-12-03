@@ -65,12 +65,15 @@ function Bounds.Update(bot, transform, deltaTime, inVehicle)
         local back = state.returnTo or state.lastInside
         Steering.Steer(bot, transform, back, deltaTime, true, false)
         returning = true
-        -- With a target the view stays on it, so "forward" would walk at it: move on the body's own axes instead.
+        -- With a visible target (and time left on the return clock) the view stays on it, so "forward" would walk at it:
+        -- move on the body's own axes instead. Unseen targets (targetId alone is always set to the nearest enemy) or an
+        -- urgent return past 4 s sprint straight back inside.
         local f, r = transform.forward, transform.right
         local dx, dz = back.x - feet.x, back.z - feet.z
         local d = math.sqrt(dx * dx + dz * dz)
         local rowF, rowR = math.sqrt(f.x * f.x + f.z * f.z), math.sqrt(r.x * r.x + r.z * r.z)
-        if bot.combat and bot.combat.targetId and d > 0.35 and rowF > 1e-3 and rowR > 1e-3 then
+        local urgent = state.outsideSince ~= nil and Clock.now - state.outsideSince > 4.0
+        if bot.combat and bot.combat.targetVisible and not urgent and d > 0.35 and rowF > 1e-3 and rowR > 1e-3 then
             bot.move.forward = (dx * f.x + dz * f.z) / (d * rowF)
             bot.move.strafe = -(dx * r.x + dz * r.z) / (d * rowR)
             bot.move.sprint = false
