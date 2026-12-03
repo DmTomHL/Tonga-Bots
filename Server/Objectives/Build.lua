@@ -1,0 +1,171 @@
+-- Building a fortification with the game's build tool: take it out, aim at the piece and hold fire, like a player.
+-- The piece's origin is its base and the ray must meet its build box, so while health doesn't climb the aim steps
+-- through AIM_HEIGHTS.
+
+local Clock = require('../Clock')
+local Stats = require('../Stats')
+local Aiming = require('../Combat/Aiming')
+local Perception = require('../Combat/Perception')
+
+local Build = {}
+
+local TOOL_SLOT = 3           -- the build tool's kit slot (U_BuildTool_Shared)
+local DRAW_TAP_EVERY = 0.6    -- the tool key, a 0.15 s tap this often until it is in hand
+local AIM_HEIGHTS = { 0.4, 1.0, 0.0, 1.6, -0.4, 2.4, 3.2 } -- metres over the piece's origin, tried in turn
+local AIM_STEP = 1.5          -- no health gained in this long: the next height
+
+-- The bot's tool is out for a build (Combat's weapon keeper leaves it in hand).
+function Build.Busy(bot)
+    return bot.build ~= nil and Clock.now - bot.build.lastStep < 0.3
+end
+
+-- Drops the bot's build (another job, or done).
+function Build.Stop(bot)
+    bot.build = nil
+end
+
+-- One tick of building `piece` (a ReconstructionEntity) from where the bot stands. Returns "drawing" (the tool coming
+-- out), "building", "done" (finished, or nothing left to build) or "gone" (the piece went away / can't be built).
+function Build.Step(bot, soldier, transform, piece, deltaTime)
+    if not piece.isValid then
+        bot.build = nil
+        return "gone"
+    end
+    if piece.isConstructed then
+        bot.build = nil
+        return "done"
+    end
+    if not piece.isEnabled then
+        bot.build = nil
+        return "gone"
+    end
+    local b = bot.build
+    if not b or b.id ~= piece.uniqueId then
+        local health = piece.currentHealth or 0
+        b = { id = piece.uniqueId, started = Clock.now, inHandAt = nil, aim = 1, aimAt = Clock.now, best = health,
+            lastHealth = health, hits = 0, lastStep = Clock.now }
+        bot.build = b
+    end
+    b.lastStep = Clock.now
+    local weapons = soldier.weaponsComponent
+    local slot = weapons and weapons.currentWeaponSlot
+    local feet = transform.trans
+    local base = piece.transform and piece.transform.trans
+    if not base then
+        bot.build = nil
+        return "gone"
+    end
+    -- Face the piece at the current aim height (Aiming.Watch aims at standing chest height over the point given).
+    local forward = transform.forward
+    local me = { feet = feet, eyeHeight = Perception.EyeHeight(0), fwdX = forward.x, fwdZ = forward.z }
+    local height = AIM_HEIGHTS[b.aim]
+    Aiming.Watch(bot, me, base + vector.create(0, height - Perception.ChestHeight(0), 0), deltaTime)
+    if slot ~= TOOL_SLOT then
+        b.inHandAt = nil
+        bot.action.toolbox = math.fmod(Clock.now - b.started, DRAW_TAP_EVERY) < 0.15
+        return "drawing"
+    end
+    b.inHandAt = b.inHandAt or Clock.now
+    bot.action.fire = true
+    local health = piece.currentHealth or 0
+    if health > b.lastHealth + 0.01 then
+        b.hits += 1
+        Stats.Add("buildHits")
+    end
+    b.lastHealth = health
+    if health > b.best + 0.01 then
+        b.best, b.aimAt = health, Clock.now
+    elseif Clock.now - b.aimAt > AIM_STEP then
+        -- Nothing gained at this height: the next one.
+        b.aim = b.aim % #AIM_HEIGHTS + 1
+        b.aimAt = Clock.now
+        Stats.Add("buildAimSteps")
+    end
+    Stats.Add("buildTicks")
+    return "building"
+end
+
+local SIGHT_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll,
+    RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
+
+local PIECE_SELF = 0.9 -- (Build.EyeLineClear) a solid hit this near the piece's base is the piece itself
+Build.MIN_DISTANCE = 0.9 -- a builder this near a small piece's base stands in its build box: it backs off to its stand spot
+-- ... and no further than this (further out the eye is near the tool's 3 m ray length).
+Build.MAX_DISTANCE = 1.8
+Build.MAX_HEIGHT = 2.0  -- ... and within this of its height (not a floor away)
+
+-- Whether a builder at `feet` is where it builds a small piece from (flat distance `fromBase`): MIN_DISTANCE to
+-- MAX_DISTANCE out, on the piece's own level.
+function Build.InReach(feet, base, fromBase)
+    return fromBase >= Build.MIN_DISTANCE and fromBase <= Build.MAX_DISTANCE and math.abs(feet.y - base.y) <= Build.MAX_HEIGHT
+end
+
+-- Ammo / health stations and vehicle repair stations (their ReconstructionCategorization), lower first.
+Build.SUPPLY_PRIORITY = { StatsUnlockInfantrySupply = 1, StatsUnlockVehicleSupply = 2 }
+
+-- What a fortification is: its ReconstructionCategorization unlock id (StatsUnlockInfantrySupply, ...), or "".
+function Build.Category(data)
+    local unlock = data.ReconstructionCategorization
+    if unlock and unlock:Is("UnlockAsset") then
+        return tostring(UnlockAsset(unlock).DebugUnlockId or "")
+    end
+    return ""
+end
+
+-- Whether the build tool would work on `piece` for `team` (the game's own checks): not locked, build team 0 or ours.
+function Build.ToolCanBuild(piece, team)
+    local buildTeam = piece.buildTeam or 0
+    return not piece.isBuildLocked and (buildTeam == 0 or buildTeam == team)
+end
+
+-- A navmesh spot `distance` m from the piece's base, on the bot's side first (`turn` rad round from it), with a clear
+-- line from the eye to it.
+function Build.StandSpot(base, feet, distance, turn)
+    local start = math.atan2(feet.z - base.z, feet.x - base.x) + (turn or 0)
+    for k = 0, 11 do
+        local bearing = start + (k % 2 == 0 and 1 or -1) * math.floor((k + 1) / 2) * 0.524
+        local p = vector.create(base.x + math.cos(bearing) * distance, base.y, base.z + math.sin(bearing) * distance)
+        local snapped = NavMesh:Snap(p)
+        if snapped and math.abs(snapped.y - base.y) < 2.0 and math.sqrt((snapped.x - p.x) ^ 2 + (snapped.z - p.z) ^ 2) < 0.8
+            and RaycastManager:Raycast(snapped + vector.create(0, 1.6, 0), base + vector.create(0, 0.8, 0), SIGHT_FLAGS, 0.9) == nil then
+            return snapped
+        end
+    end
+    return nil
+end
+
+-- Whether the eye at `feet` sees 0.6 m over the piece's base through see-through hits only (the build tool's own
+-- line-of-sight rule: every hit must be MfSeeThrough).
+function Build.EyeLineClear(feet, base)
+    local eye = feet + vector.create(0, Perception.EyeHeight(0), 0)
+    local to = base + vector.create(0, 0.6, 0)
+    local d = to - eye
+    local length = math.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+    if length < 0.3 then
+        return true
+    end
+    -- (Stops 0.3 m short, inside the piece's own box; a solid hit within PIECE_SELF m of the base is the piece itself.)
+    local cast = (length - 0.3) / length
+    local hits = RaycastManager:CollisionRaycast(eye, eye + d * cast, 5, MaterialFlags.MfSeeThrough, SIGHT_FLAGS)
+    for _, hit in ipairs(hits) do
+        if bit32.band(hit.material or 0, MaterialFlags.MfSeeThrough) == 0 then
+            local at = eye + d * (cast * (hit.fraction or 0))
+            if math.sqrt((at.x - base.x) ^ 2 + (at.z - base.z) ^ 2) > PIECE_SELF then
+                return false
+            end
+        end
+    end
+    return true
+end
+
+-- The aim height that last gained health on this piece, for the log.
+function Build.Describe(bot)
+    local b = bot.build
+    if not b then
+        return "no build"
+    end
+    return string.format("aim %.1f m over the base, %d hit(s), tool in hand %s", AIM_HEIGHTS[b.aim], b.hits,
+        b.inHandAt and string.format("%.1f s", Clock.now - b.inHandAt) or "no")
+end
+
+return Build

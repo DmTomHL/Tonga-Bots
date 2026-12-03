@@ -1,0 +1,115 @@
+-- Tonga-Bots settings. Restart the server after changing one here, or change them in game with
+-- "!bots set <setting> <value>" (saved to data\settings.txt, which wins over this file).
+
+local Config = {
+    ---------------------------------------------------------------------------------------------------------------
+    -- Chat commands
+    ---------------------------------------------------------------------------------------------------------------
+
+    -- Players who may change settings and add or remove bots in chat, e.g. { "MyName", "Friend" }.
+    -- Empty = everyone (fine for friends; set names on a public server).
+    Admins = {},
+
+    ---------------------------------------------------------------------------------------------------------------
+    -- Bots
+    ---------------------------------------------------------------------------------------------------------------
+
+    -- Text in front of every bot's name, e.g. "[BOT] ". "" = none.
+    NamePrefix = "",
+
+    -- Most bots the server may have.
+    MaxBots = 64,
+
+    -- Bots added when a map loads. The mode's normal player count is used when the game has one (Rush 32,
+    -- Conquest 64, ...); this number is the fallback. 0 = no bots.
+    AutoBotCount = 64,
+    -- Seconds after the map loads before they join.
+    AutoBotDelay = 10.0,
+    -- true: bots wait until a real player has loaded in. false: bots start on an empty server.
+    AutoBotsWaitForHuman = true,
+
+    -- true: a bot leaves when a real player joins its team, and comes back when the player leaves.
+    BotsMakeRoomForHumans = true,
+
+    -- Squad size, and how many squads there can be.
+    SquadSize = 4,
+    MaxSquads = 32,
+
+    -- Seconds before a dead bot spawns again.
+    RespawnDelay = 1.0,
+
+    -- Seconds a downed bot waits for a revive before giving up.
+    GiveUpSeconds = 15.0,
+
+    -- Chance a bot spawns next to a squadmate instead of at a flag.
+    SquadSpawnChance = 0.5,
+
+    -- On a map with no spawn points, bots spawn this many metres around a player of their team.
+    SpawnRingRadius = 6.0,
+
+    -- Weapon slots a bot gets: 0 primary, 1 sidearm, 2 and 5 gadgets, 6 grenade.
+    LoadoutSlots = { 0, 1, 2, 5, 6 },
+
+    -- What bots do: "objective" (play the mode), "roam" (wander) or "stop" (stand still).
+    DefaultOrder = "objective",
+
+    ---------------------------------------------------------------------------------------------------------------
+    -- Performance
+    ---------------------------------------------------------------------------------------------------------------
+
+    -- Milliseconds of work per second the bots may use. Above it they look around and plan less often.
+    BotWorkBudgetMs = 300,
+
+    -- true: bots with nothing going on think half as often. Saves time; they react a little later.
+    CalmBotsHalfRate = false,
+
+    ---------------------------------------------------------------------------------------------------------------
+    -- Logging
+    ---------------------------------------------------------------------------------------------------------------
+
+    -- true: log everything the bots do (for developers; the log gets very long). false: only bots joining, players
+    -- joining and rounds. Problem reports (!bots report) work either way.
+    DebugLog = false,
+
+    -- With DebugLog: lines per kind of event before that kind goes quiet.
+    LogLimit = 40,
+
+    -- With DebugLog: seconds between TEST SUMMARY lines.
+    SummaryPeriod = 60,
+
+    ---------------------------------------------------------------------------------------------------------------
+    -- Developer tests (leave these off)
+    ---------------------------------------------------------------------------------------------------------------
+
+    -- Switch to the next map in this list every TestRotationMinutes while no player is on. {} = off.
+    TestRotation = {} or {
+        { "Levels/MP/MP_ArcticFjord/MP_ArcticFjord", "Conquest0" },
+        { "Levels/MP/MP_ArcticFjord/MP_ArcticFjord", "Rush0" },
+        { "Levels/MP/MP_Rotterdam/MP_Rotterdam", "Breakthrough0" },
+    },
+    TestRotationMinutes = 7,
+
+    -- Send a bot through a window every 25 s and log the result.
+    WindowTest = false,
+
+    -- Drive a free ground vehicle for 8 s and log the result.
+    VehicleTest = false,
+
+    -- Have a bot build a fortification every 30 s and log the result.
+    BuildTest = false,
+
+    -- Have an enemy bot fire at a supply / repair station every 60 s and log the result.
+    StationRaidTest = false,
+
+    -- Mark walls the map's navigation data misses on a new path. Off: it once blocked the defenders' spawn exit on
+    -- Narvik Rush. Helps on Devastation Rush.
+    PathWallMarks = false,
+
+    -- Log the map's walkable ground as a height map, for the trails page. false, "auto", or { x0, x1, z0, z1, step, y }.
+    NavMapExport = false,
+
+    -- Log every soldier's position every 2 s in Rush, for the trails page.
+    TrailLog = false,
+}
+
+return Config

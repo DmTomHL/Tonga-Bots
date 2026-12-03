@@ -1,0 +1,670 @@
+-- On-foot combat, each tick before movement: hits taken, target choice, then the fight (aim, fire, stance, cover) or,
+-- with no enemy in sight, watching where one was last seen or heard. Also the Soldier:Damage hook (hit counting).
+-- Combat.Update returns "order" (the order moves the bot), "hold" (combat turned the view and wrote bot.move on the
+-- soldier's axes) or "navigate", goal, sprint (the Navigator steers along a path, no aiming).
+
+local Clock = require('../Clock')
+local Log = require('../Log')
+local Stats = require('../Stats')
+local Steering = require('../Movement/Steering')
+local Water = require('../Movement/Water')
+local BadGoals = require('../Movement/BadGoals')
+local Perception = require('Perception')
+local Targeting = require('Targeting')
+local Aiming = require('Aiming')
+local Weapon = require('Weapon')
+local Firing = require('Firing')
+local Grenades = require('Grenades')
+local AntiTank = require('AntiTank')
+local TankGun = require('TankGun')
+local Cover = require('Cover')
+local ShotTracer = require('ShotTracer')
+local GameMode = require('../Objectives/GameMode')
+local Rush = require('../Objectives/Rush')
+local Airborne = require('../Objectives/Airborne')
+local Build = require('../Objectives/Build')
+local Mcoms = require('../Objectives/Mcoms')
+local Supplies = require('../Supplies')
+
+-- Smoke cover inside the gear step, after the own pouch.
+Supplies.Smoke = function(bot, soldier, me, deltaTime)
+    if Grenades.TrySmoke(bot, soldier, bot.combat, me, deltaTime) then
+        Grenades.Update(bot, soldier, me, deltaTime)
+        return true
+    end
+    return false
+end
+
+local Combat = {}
+
+-- Steering's obstacle probe flags: the waist-high cover test before a crouch.
+local OBSTACLE_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll,
+    RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
+
+local getBot = nil -- player -> Bot, set by Combat.InstallHooks
+
+-- Moves toward point on the body's own rows (forward / strafe), so the view - the aim - stays where it is. False once
+-- within 0.35 m (as Cover's stepToward).
+local function moveOnRows(bot, transform, point)
+    local feet = transform.trans
+    local dx, dz = point.x - feet.x, point.z - feet.z
+    local d = math.sqrt(dx * dx + dz * dz)
+    local f, r = transform.forward, transform.right
+    local rowF, rowR = math.sqrt(f.x * f.x + f.z * f.z), math.sqrt(r.x * r.x + r.z * r.z)
+    if d < 0.35 or rowF < 1e-3 or rowR < 1e-3 then
+        return false
+    end
+    bot.move.forward = (dx * f.x + dz * f.z) / (d * rowF)
+    bot.move.strafe = -(dx * r.x + dz * r.z) / (d * rowR)
+    bot.move.sprint = false
+    return true
+end
+
+-- Per-life combat state (bot.combat).
+function Combat.NewState()
+    return {
+        -- Perception / target choice (Targeting).
+        targetId = nil,           -- player id of the target (visible or the nearest enemy)
+        targetVisible = false,
+        aimHead = false,          -- the target shows only its head over cover: aim there (Targeting / Aiming)
+        scanStaggered = false,
+        rescanTimer = 0.0,
+        noticeId = nil,           -- enemy being noticed (not yet engaged)
+        noticeProgress = 0.0,
+        lostTargetId = nil,       -- the engaged enemy it last lost sight of, and when (Clock.now)
+        lostTargetAt = -1e9,
+        lastSeen = nil,           -- where the engaged (or heard) enemy was last seen
+        lastSeenTimer = 0.0,      -- > 0: watch / edge toward lastSeen
+        attackerId = nil,         -- who hit this bot most recently
+        attackerTimer = 0.0,
+        suppression = 0.0,        -- 0..1, from hits and near misses; decays 0.35 / s
+        pendingHits = {},         -- { attackerId, damage } queued by the Soldier:Damage hook
+        -- Aim (Aiming).
+        aimErrorYaw = 0.0,        -- the added aim error in effect, easing toward the target draw
+        aimErrorPitch = 0.0,
+        pitchTrim = 0.0,          -- radians added past Aiming.ADS_RANGE so the gun itself sits on the aim (Firing's learnTrim)
+        aimPoint = nil,           -- this tick's aim point in the world (Aiming), what the trim is learned against
+        gunReading = nil,         -- the gun's shoot space last aiming tick: { muzzle, forward }
+        aimErrorTargetYaw = 0.0,  -- drawn per scan and per shot
+        aimErrorTargetPitch = 0.0,
+        bulletSpeed = 600.0,      -- the gun in hand's muzzle speed and gravity (Weapon.Info; these defaults otherwise)
+        bulletGravity = 9.81,
+        -- Engagement (Firing).
+        engagedId = nil,          -- the target the reaction / settle timers belong to
+        reactionTimer = 0.0,      -- > 0: still reacting to a newly seen enemy (no fire)
+        settleTime = 0.0,         -- seconds continuously on target
+        lastTargetPos = nil,
+        targetSpeed = 0.0,
+        targetVelX = 0.0,         -- the engaged target's smoothed ground velocity (lead)
+        targetVelZ = 0.0,
+        burstShotsLeft = 0,
+        burstShotIndex = 0,
+        burstPause = 0.0,
+        gunAutomatic = false,     -- the gun in hand was seen in automatic fire (weaponState 10)
+        zoomHeld = 0.0,           -- how long the sights have been up
+        gunSlot = -1,             -- the slot the shot count belongs to
+        prevLoaded = -1,          -- rounds loaded last on-target tick (a drop = shots fired)
+        loggedReload = false,
+        loggedOutOfRange = false,
+        closingIn = false,        -- the target is beyond the gun's effective range: path toward it
+        closingInEndedAt = -1e9,
+        weaponInfo = {},          -- slot -> Weapon.Info (false: unreadable)
+        -- Ammo and weapons (Weapon).
+        onSidearm = false,        -- the primary ran dry: fighting with the sidearm
+        weaponSwitchTimer = 0.0,
+        primaryCheckTimer = 0.0,
+        ammoCheckTimer = 1.0,
+        primaryRounds = -1,
+        primaryRoundsMax = 0,
+        lowAmmo = false,
+        -- Stance and movement while engaged.
+        proneHold = 0.0,          -- > 0: stay prone while fighting
+        crouchHold = 0.0,         -- > 0: stay crouched while fighting
+        crouchRest = 0.0,         -- > 0: stay standing (a crouch just ended) - no stance bobbing
+        movedLastTick = false,    -- walked / strafed last tick (aim error)
+        suppressFireTime = 0.0,   -- seconds of suppressive fire at a just-lost target's spot
+    }
+end
+
+-- A new soldier. Most state is the bot's and carries over (suppression, last attacker, cooldowns); only what belongs to
+-- the soldier and its fresh loadout starts again.
+function Combat.Reset(bot)
+    local combat = bot.combat
+    if not combat then
+        bot.combat = Combat.NewState()
+        bot.cover = Cover.NewState()
+        bot.grenades = Grenades.NewState()
+        bot.antiTank = AntiTank.NewState()
+        return
+    end
+    -- The gun is read again at the new life's first on-target tick (Firing: statsRead); a fresh life's ammo.
+    combat.weaponInfo, combat.gunAutomatic, combat.prevLoaded, combat.gunSlot = {}, false, -1, -1
+    combat.primaryRoundsMax, combat.lowAmmo, combat.ammoCheckTimer = 0, false, 1.0
+    combat.statsRead = false
+    -- A new life has no target (else it's fired at unchecked until the next scan) and starts on the primary.
+    combat.targetId, combat.targetVisible, combat.engagedId, combat.noticeId = nil, false, nil, nil
+    combat.onSidearm = false
+    combat.pitchTrim, combat.gunReading, combat.aimPoint = 0.0, nil, nil
+    combat.pendingHits = {} -- (the old soldier's)
+    combat.humanHit = nil
+    -- A new life isn't behind the old one's cover.
+    bot.cover.active, bot.cover.cooldown = false, 0.0
+    -- The grenade and launcher are the new loadout's; the shared 15-25 s throw cooldown is kept.
+    local grenades, fresh = bot.grenades, Grenades.NewState()
+    fresh.cooldown = grenades.cooldown
+    bot.grenades = fresh
+    -- Rockets, mines and lunge mines are the new loadout's; the rocket and lunge cooldowns are kept.
+    local antiTank, freshAntiTank = bot.antiTank, AntiTank.NewState()
+    freshAntiTank.cooldown, freshAntiTank.lungeCooldown = antiTank.cooldown, antiTank.lungeCooldown
+    bot.antiTank = freshAntiTank
+end
+
+-- Stance while fighting: prone past 45 m or under heavy suppression (3-6 s; rare, each pose change moves the gun);
+-- crouch at 15-45 m only behind waist-high cover (4-8 s, then 6-10 s standing), via the pose setter, never the button.
+-- Hold position; strafe taps only between bursts (moving widens the gun's spread).
+local function updateStance(bot, combat, me, aim, deltaTime)
+    local move = bot.move
+    local range = aim.distance
+    if combat.proneHold <= 0 and combat.reactionTimer <= 0 then
+        if (range > 45 and math.random() < 0.12 * deltaTime) or (combat.suppression > 0.6 and math.random() < 0.6 * deltaTime) then
+            combat.proneHold = 3 + math.random() * 3
+            Stats.Add("proneHolds")
+            Log.Limited("prone", string.format("%s going prone for %.1f s at %.1f m (suppression %.2f)", bot.name, combat.proneHold, range, combat.suppression))
+        end
+    end
+    local wasCrouching = combat.crouchHold > 0
+    combat.crouchHold -= deltaTime
+    if wasCrouching and combat.crouchHold <= 0 then
+        combat.crouchRest = 6 + math.random() * 4
+    end
+    combat.crouchRest -= deltaTime
+    local prone = combat.proneHold > 0
+    if not prone and combat.crouchHold <= 0 and combat.crouchRest <= 0 and combat.reactionTimer <= 0 then
+        local coverAhead = false
+        if range > 15 and range < 45 and math.random() < 0.15 * deltaTime then
+            local waist = me.feet + vector.create(0, 0.8, 0)
+            local out = waist + vector.create(aim.dx / aim.horizontal * 2.5, 0, aim.dz / aim.horizontal * 2.5)
+            coverAhead = RaycastManager:Raycast(waist, out, OBSTACLE_FLAGS, 0.98) ~= nil
+            if not coverAhead then
+                Stats.Add("crouchNoCover")
+            end
+        end
+        if coverAhead then
+            combat.crouchHold = 4 + math.random() * 4
+            Stats.Add("crouches")
+            Log.Limited("crouch", string.format("%s crouching behind cover for %.1f s at %.1f m", bot.name, combat.crouchHold, range))
+        end
+    end
+    -- Out of the gun's effective range: stand up - the next tick paths in.
+    if combat.closingIn then
+        combat.proneHold = 0
+        prone = false
+    end
+    bot.wantCrouch = not prone and combat.crouchHold > 0
+    move.prone = prone
+    move.forward = 0
+    if not prone and not bot.action.fire and combat.burstShotsLeft <= 0 and math.random() < 0.6 * deltaTime then
+        move.strafe = math.random() < 0.5 and -0.8 or 0.8
+        Stats.Add("strafes")
+    end
+end
+
+-- Stat: a bot hit by a human either takes it on ("engaged") or, after HUMAN_HIT_CHECK s, logs why not ("ignored").
+local HUMAN_HIT_CHECK = 3.0
+local function checkHumanHit(bot, combat, alive, me, target, visible)
+    local hit = combat.humanHit
+    if not hit then
+        return
+    end
+    local human = Perception.Find(alive, hit.id)
+    local distance = human and math.sqrt((human.position.x - me.feet.x) ^ 2 + (human.position.z - me.feet.z) ^ 2) or -1
+    if visible and target.id == hit.id then
+        combat.humanHit = nil
+        Stats.Add("humanAttackerEngaged")
+        Log.Limited("human hit engaged", string.format("%s hit by %s (%.0f) took it on after %.1f s at %.0f m", bot.name, tostring(hit.name),
+            hit.damage, Clock.now - hit.at, distance))
+    elseif Clock.now - hit.at > HUMAN_HIT_CHECK then
+        combat.humanHit = nil
+        Stats.Add("humanAttackerIgnored")
+        local o = bot.objective
+        Log.Limited("human hit ignored", string.format("%s hit by %s (%.0f) didn't take it on in %.0f s: human %s at %.0f m, target %s%s, last seen %.1f s, suppression %.2f, order %s / %s",
+            bot.name, tostring(hit.name), hit.damage, HUMAN_HIT_CHECK, human and "alive" or "not in the snapshot", distance,
+            target and tostring(target.id) or "none", visible and " (visible)" or "", combat.lastSeenTimer, combat.suppression,
+            tostring(o and o.why), tostring(o and o.activity)))
+    end
+end
+
+-- A visible enemy: close in on a path past the gun's effective range, else aim, fire and hold position.
+local function fight(bot, combat, soldier, me, target, deltaTime, alive)
+    local live = Weapon.Live(soldier)
+    local info = live and Weapon.Info(bot, combat, live) or nil
+
+    -- Beyond the gun's effective range: close in on a navmesh path (walking straight at it hits walls). Back inside
+    -- 90% of the range: aim and fire again.
+    if combat.closingIn then
+        local feet, p = me.feet, target.position
+        local range = math.sqrt((p.x - feet.x) ^ 2 + (p.z - feet.z) ^ 2
+            + ((p.y + Perception.ChestHeight(target.pose)) - (feet.y + me.eyeHeight)) ^ 2)
+        local effectiveRange = Weapon.HoldFireRange(combat, info)
+        local beingShotByIt = combat.attackerTimer > 0 and combat.attackerId == target.id
+        local savingAmmo = combat.gunAutomatic and combat.lowAmmo and range > 36 and not beingShotByIt
+        -- (Not toward a target its paths can't reach - it fights from here: Firing's range hold is off for it.)
+        if ((effectiveRange > 0 and range > effectiveRange * 0.9) or savingAmmo) and not BadGoals.TargetUnreachable(bot, p) then
+            combat.burstShotsLeft = 0
+            -- Primary dry or saving ammo: go for a reachable supplier within 80 m instead.
+            if (combat.onSidearm or savingAmmo) and combat.lowAmmo then
+                local supplier = Supplies.NearestSupplier(bot, feet, 80.0)
+                if supplier and not BadGoals.TargetUnreachable(bot, supplier) then
+                    Stats.Add("closingInToSupplierTicks")
+                    return "navigate", supplier, true
+                end
+            end
+            -- A Rush attacker with an MCOM to arm walks to that instead.
+            local mcom = GameMode.IsRushLike() and Rush.AttackTarget(bot, feet) or nil
+            if mcom then
+                Stats.Add("closingInToMcomTicks")
+                return "navigate", mcom.position, true
+            end
+            Stats.Add("closingInTicks")
+            return "navigate", target.position, false
+        end
+        combat.closingIn = false
+        combat.closingInEndedAt = Clock.now
+        Log.Limited("back in range", string.format("%s back within the effective range (%.1f of %.1f m) - aiming again", bot.name, range, effectiveRange))
+    end
+
+    local aim = Aiming.Aim(bot, combat, me, target, deltaTime)
+    if not aim then
+        return "hold"
+    end
+    Stats.Add("fightTicks")
+    Firing.Update(bot, combat, bot.action, soldier, target, aim, live, info, deltaTime, getBot)
+    -- Then, each overriding the last one's move: stance, the Rush push, cover, swimming.
+    updateStance(bot, combat, me, aim, deltaTime)
+    local move = bot.move
+    -- Plant / defuse modes, own objective armed within 120 m: keep moving to it while fighting, or the fuse runs out.
+    local armed = GameMode.HasPlantObjectives() and not move.prone and Mcoms.NearestArmedOwn(me.team, me.feet, 120) or nil
+    -- An attacker with an MCOM to arm pushes on: an aggressive one leaves cover, the others finish theirs first.
+    local attackTarget = not armed and GameMode.IsRushLike() and Rush.AttackTarget(bot, me.feet) or nil
+    local pushing = false
+    if armed then
+        -- (Airborne, the group retake still gathering: to its rally spot, not into the attackers on the gun.)
+        local rally = GameMode.IsAirborne() and Airborne.RetakeGoal(bot, armed, me.feet)
+        if rally then
+            if Rush.PushTo(bot, me.transform, rally, deltaTime) then
+                Stats.Add("retakeRallyPushTicks")
+            end
+        elseif Rush.PushWhileFighting(bot, me.transform, deltaTime, alive) then
+            Stats.Add("defusePushTicks")
+        end
+    elseif attackTarget and aim.distance > Rush.ATTACKER_PUSH_MIN_RANGE and (not bot.cover.active or Rush.IsAggressiveAttacker(bot)) then
+        bot.cover.active = false
+        pushing = Rush.AttackerPush(bot, me.transform, deltaTime, alive)
+        if pushing then
+            -- On its feet, walking while it fights.
+            combat.proneHold, move.prone = 0, false
+            combat.crouchHold, bot.wantCrouch = 0, false
+        end
+    else
+        Rush.StopPushing(bot)
+    end
+    -- Cover. None new while an own objective is armed, nor while pushing to the MCOM (aggressive attackers never hide,
+    -- the others only at 40% health or less).
+    local health = Perception.HealthFraction(soldier.health, soldier.maxHealth)
+    local noNewCover = armed ~= nil or (pushing and (Rush.IsAggressiveAttacker(bot) or health > 0.4))
+    Cover.Update(bot, combat, me.transform, target, aim, health, live ~= nil and live.reloading, noNewCover, deltaTime)
+    -- Swimming a second or more: the gun is down, so swim for land (or toward the enemy) on the body's rows, view kept
+    -- on the enemy; at the ledge face it and vault (the vault climbs what the soldier faces).
+    if (bot.steer.water.swimTime or 0) >= 1.0 then
+        bot.cover.active = false
+        Rush.StopPushing(bot)
+        local water = bot.steer.water
+        local exit = Water.Steer(bot, water, me.feet, target.position, deltaTime)
+        move.forward, move.strafe, move.prone = 0, 0, false
+        bot.wantCrouch = false
+        bot.steer.jumpCooldown -= deltaTime -- (Steering counts it down only while it steers)
+        local toward = exit or target.position
+        local f = me.transform.forward
+        local ex, ez = toward.x - me.feet.x, toward.z - me.feet.z
+        local fl, el = math.sqrt(f.x * f.x + f.z * f.z), math.sqrt(ex * ex + ez * ez)
+        if el > 0.3 and fl > 1e-3 and moveOnRows(bot, me.transform, toward) then
+            local facing = (f.x * ex + f.z * ez) / (fl * el)
+            if exit and el < 2.0 then
+                local step = 4.0 * deltaTime -- (Steering's turn rate)
+                local cross = (f.x * ez - f.z * ex) / (fl * el)
+                bot.steer.viewYaw = (bot.steer.viewYaw + math.clamp(math.atan2(cross, facing), -step, step)) % (2 * math.pi)
+                bot.action.fire = false
+                if bot.steer.jumpCooldown <= 0 and Water.ExitJump(water, me.feet, facing) then
+                    move.jump = true -- jump + vault: the game's own climb onto the ledge
+                    bot.steer.jumpCooldown = 1.0
+                end
+            end
+        end
+        Stats.Add("swimFightTicks")
+    end
+    combat.movedLastTick = math.abs(move.forward) > 0.1 or math.abs(move.strafe) > 0.1
+    return "hold"
+end
+
+-- No enemy in sight, one just lost or heard: aim at where it was and edge toward it. Within 1.2 s of losing one 8-60 m
+-- away, an automatic with ammo fires one short suppressing burst there (never through a teammate). True while watching.
+local function watchLastSeen(bot, combat, soldier, me, alive, deltaTime)
+    -- Enemy ducked into cover within grenade range: flush it out.
+    if Grenades.Flush(bot, soldier, combat, me, alive, deltaTime) then
+        Grenades.Update(bot, soldier, me, deltaTime)
+        return true
+    end
+    local facing, distance = Aiming.Watch(bot, me, combat.lastSeen, deltaTime)
+    if not facing then
+        return false
+    end
+    local move, action = bot.move, bot.action
+    move.forward = (distance > 6 and facing > 0.7) and 0.4 or 0
+    Stats.Add("lastSeenTicks")
+    local justLost = combat.lostTargetId ~= nil and Clock.now - combat.lostTargetAt < 1.2
+    if not justLost then
+        combat.suppressFireTime = 0
+        return true
+    end
+    if not (combat.gunAutomatic and not combat.lowAmmo and distance > 8 and distance < 60 and facing > 0.995
+        and combat.suppressFireTime < 0.35 and Weapon.SlotRounds(soldier, 0) > 5) then
+        return true
+    end
+    local spot = combat.lastSeen + vector.create(0, Perception.ChestHeight(0), 0)
+    if Perception.TraceLineOfFire(me.eye, spot, alive, me.id, me.team, combat.lostTargetId) == "teammate" then
+        Stats.Add("suppressTeammateHolds")
+        return true
+    end
+    action.zoom = true
+    action.fire = true
+    move.forward = 0
+    combat.suppressFireTime += deltaTime
+    -- Not aimed shots at a target: forget the last magazine read so these rounds don't enter the hit rate.
+    combat.prevLoaded = -1
+    Stats.Add("suppressFireTicks")
+    if combat.suppressFireTime <= deltaTime + 1e-4 then
+        Log.Limited("suppressing", string.format("%s lost sight of its target %.1f m away - suppressing where it went", bot.name, distance))
+    end
+    return true
+end
+
+-- Combat for this tick (modes in the header; "owned", what: another system took the bot and already moved it).
+-- objective: where the order sends the bot, or nil. owner (Bot.lua): outside systems run inside this order -
+--   gear() pouch / crate actions; reviveUnderFire() / revive() with / without an enemy in view; commit() Rush objective.
+function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, owner)
+    local combat = bot.combat
+    local player = bot.player
+    local feet = transform.trans
+    local eyeHeight = Perception.EyeHeight(soldier.pose or 0)
+    Weapon.CheckAmmo(bot, combat, soldier, deltaTime)
+    local fwdX, fwdZ = Steering.EnsureView(bot, transform)
+    if not fwdX then
+        -- (No forward to steer by: empty input.)
+        bot.move.forward, bot.move.strafe, bot.move.sprint = 0, 0, false
+        return "hold"
+    end
+    local me = { id = player.id, team = player.teamId, feet = feet, eyeHeight = eyeHeight,
+        eye = feet + vector.create(0, eyeHeight, 0), fwdX = fwdX, fwdZ = fwdZ, transform = transform }
+
+    -- Airborne: a defuse hold goes on before anything else (the game restarts it if interact drops for 0.25 s).
+    if GameMode.IsAirborne() and Rush.HoldingDefuse(bot) and owner.commit() then
+        Stats.Add("defuseHoldKeptTicks")
+        return "owned", "defuse hold"
+    end
+    -- A grenade throw in progress owns the view and holds still - before the timers and the scan.
+    if Grenades.Update(bot, soldier, me, deltaTime) then
+        return "hold"
+    end
+    -- Gear (own pouch, smoke, crates and pouches); a gear tick has no scan, trigger or throw.
+    if owner.gear() then
+        return "owned", "gear action"
+    end
+    -- Infantry against armour (AntiTank.lua).
+    local mode, goal, sprint = AntiTank.Update(bot, soldier, combat, me, deltaTime)
+    if mode then
+        return mode, goal, sprint
+    end
+
+    combat.suppression = math.max(0, combat.suppression - 0.35 * deltaTime)
+    combat.attackerTimer -= deltaTime
+    combat.lastSeenTimer -= deltaTime
+    combat.proneHold -= deltaTime
+    Targeting.TakeHits(bot, combat, alive, me)
+    local target = Targeting.Update(bot, combat, deltaTime, alive, me, objective)
+    local visible = target ~= nil and combat.targetVisible == true
+    checkHumanHit(bot, combat, alive, me, target, visible)
+    if visible then
+        -- Close to a downed teammate (or already reviving): finish the job even with an enemy in view.
+        if owner.reviveUnderFire() then
+            return "owned", "revive under fire"
+        end
+        -- Rush: a defender going in on its armed objective smokes it first (thrown from the next tick)...
+        if GameMode.HasPlantObjectives() then
+            Rush.DefuseSmoke(bot, soldier, feet, target)
+        end
+        -- ...and a hold at the button or a defuse run goes on with an enemy in view.
+        if owner.commit() then
+            return "owned", "objective commit"
+        end
+        return fight(bot, combat, soldier, me, target, deltaTime, alive)
+    end
+
+    combat.engagedId = nil -- seen again later: react again
+    combat.burstShotsLeft = 0
+    if owner.revive() then
+        return "owned", "revive"
+    end
+    -- Rush, own objective armed within 120 m: the rally and the defuse come before watching where an enemy was.
+    if GameMode.HasPlantObjectives() then
+        Rush.StopPushing(bot) -- (no enemy in view: the walking path takes over)
+        if owner.commit() then
+            return "owned", "defuse first"
+        end
+    end
+    if Grenades.Consider(bot, soldier, combat, me, alive, deltaTime) then
+        Grenades.Update(bot, soldier, me, deltaTime)
+        return "hold"
+    end
+    -- In cover and ducked out of sight: stay behind it and peek again, rather than edge out like the watch below.
+    local cover = bot.cover
+    if cover.active and cover.stay > 0 then
+        if Cover.HoldHidden(bot, combat, transform, me, deltaTime) then
+            return "hold"
+        end
+        cover.active, cover.cooldown = false, 6.0
+    end
+    if combat.lastSeenTimer > 0 and combat.lastSeen and watchLastSeen(bot, combat, soldier, me, alive, deltaTime) then
+        return "hold"
+    end
+    return "order"
+end
+
+-- After movement: keep the right gun in hand (after combat, so a switch the fight pressed lands first).
+function Combat.AfterMovement(bot, soldier, deltaTime)
+    -- Busy: a grenade or gadget out, a revive, or interact held (a weapon switch cancels an MCOM arm / defuse hold).
+    local busy = bot.grenades.timer > 0 or AntiTank.Busy(bot) or (bot.supplies ~= nil and bot.supplies.action ~= nil)
+        or (bot.revive ~= nil and bot.revive.started == true) or bot.action.interact
+        or Build.Busy(bot) -- (the build tool out for a fortification: Objectives/Build.lua)
+    Weapon.EnsurePrimary(bot, bot.combat, soldier, bot.action, deltaTime, busy)
+end
+
+-- Bullet hits: one per round (a shotgun shell's pellets each come in as a damage event in the same tick), by range
+-- from the shooter to where the bullet landed, for the TEST SUMMARY. And damage a bot took, queued for its next tick.
+-- The damage itself is the game's - nothing here changes it.
+local lastHitAt = {} -- giver player id -> Clock.now of its last counted hit
+local roundOver = false -- (BotManager.SetRoundOver: the round's end screen - its blasts aren't the bots')
+
+function Combat.SetRoundOver(over)
+    roundOver = over
+end
+local function onDamage(soldier, info, giverInfo)
+    local damage = info.damage or 0
+    local giver = giverInfo and giverInfo.giver
+    local victimPlayer = soldier and soldier.player
+    local victim = victimPlayer and getBot(victimPlayer)
+    -- (Hit = in combat for a few seconds: no squadmate deploys on it - Perception.InCombat, BotSpawner.)
+    if damage > 0 and victimPlayer then
+        Perception.NoteHurt(victimPlayer.id)
+    end
+    -- (Who hit a soldier and where: a crew turns on whoever just hit it - TankGun.)
+    if giver and damage > 0 and soldier and victimPlayer ~= giver then
+        TankGun.NoteDamage(soldier.worldTransform.trans, giver)
+        -- (A bot pilot's hits.)
+        local pilot = getBot(giver)
+        if pilot and pilot.flight and pilot.flight.vehicle.isValid then
+            Stats.Add("planeHits")
+            -- (Bomb hits apart: StatsUnlockVWepBmb500kg / ...Bmb1000lb.)
+            if tostring(giverInfo.weaponUnlockName):find("Bmb") then
+                Stats.Add("planeBombHits")
+            end
+            Log.Limited("plane hit", string.format("%s's %s hit %s for %.1f (%s, bullet %s, explosion %s), %.0f m away; %s",
+                pilot.name, pilot.flight.short, tostring(victimPlayer and victimPlayer.name), damage,
+                tostring(giverInfo.weaponUnlockName), tostring(info.isBulletDamage), tostring(info.isExplosionDamage),
+                vector.magnitude(soldier.worldTransform.trans - pilot.flight.vehicle.transform.trans),
+                require('../Movement/Flying').TraceAtHit(pilot.name)))
+        end
+    end
+    -- A bot hit by a human: kept for the check in Combat.Update (did it take the human on within HUMAN_HIT_CHECK s?).
+    if victim and victim.combat and damage > 0 then
+        if not giver then
+            -- (Stat: hits with no giver, by weapon - they can't set combat.attackerId.)
+            local weapon = giverInfo and giverInfo.weaponUnlockName or "none"
+            Stats.Add("botHitsNoGiver")
+            Stats.Add("botHitsNoGiver_" .. tostring(weapon))
+            local at = soldier.worldTransform.trans
+            -- Barbed wire (damage type 3, no bullet or blast): block the spot for paths for 2 minutes and re-path, so the
+            -- bot goes round it. Not for a builder at its piece: it builds from there.
+            if giverInfo and giverInfo.damageType == 3 and not info.isBulletDamage and not info.isExplosionDamage
+                and not victim.build and Clock.now - (victim.wireMarkAt or -1e9) > 1.0 then
+                victim.wireMarkAt = Clock.now
+                NavMesh:MarkBlocked(at, 2.0, 120)
+                if victim.nav then
+                    victim.nav.stuck = true
+                end
+                Stats.Add("wireBlocks")
+            end
+            Log.Limited("no giver hit", string.format("%s hit for %.1f with no giver at [%.0f, %.0f, %.0f]: weapon %s, damage type %s, bullet %s, explosion %s, giverInfo %s",
+                tostring(victimPlayer and victimPlayer.name), damage, at.x, at.y, at.z, tostring(weapon), tostring(giverInfo and giverInfo.damageType),
+                tostring(info.isBulletDamage), tostring(info.isExplosionDamage), giverInfo and "yes" or "nil"))
+        elseif not getBot(giver) and giver ~= victimPlayer then
+            Stats.Add("botHitsByHuman")
+            if not victim.combat.humanHit then
+                victim.combat.humanHit = { id = giver.id, name = giver.name, at = Clock.now, damage = damage }
+            end
+        end
+    end
+    -- (Not giverless events with neither bullet nor explosion, e.g. spurious HQ damage after a spawn: no suppression.)
+    if victim and victim.combat and damage > 0 and (giver or info.isBulletDamage or info.isExplosionDamage) then
+        -- (Past 8 queued events the rest fold into the last one, its attacker the latest non-nil.)
+        local hits = victim.combat.pendingHits
+        if #hits < 8 then
+            table.insert(hits, { attackerId = giver and giver.id or nil, damage = damage })
+        else
+            local last = hits[#hits]
+            last.damage += damage
+            last.attackerId = giver and giver.id or last.attackerId
+        end
+    end
+    -- A bot crew's gun hitting a soldier (any damage type: most shell damage lacks the explosion bit).
+    if giver and damage > 0 and victimPlayer and victimPlayer ~= giver and getBot(giver) and giver.inVehicle then
+        local team = victimPlayer.teamId == giver.teamId
+        -- 3000+ with neither bit is the vehicle running a soldier over, not its gun.
+        if damage >= 3000 and not info.isBulletDamage and not info.isExplosionDamage then
+            Stats.Add(team and "roadkillsTeam" or "roadkillsEnemy")
+            return
+        end
+        local gunnerSeat = (giver.controlledEntryId or 0) ~= 0
+        Stats.Add(gunnerSeat and (team and "gunnerHitsTeam" or "gunnerHitsEnemy") or (team and "tankHitsTeam" or "tankHitsEnemy"))
+        -- A teammate hit from a vehicle gun: log where the victim was against the gunner's target, and the gun's state.
+        if team then -- (both kinds: seat 0 is the main gun)
+            local shooterBot = getBot(giver)
+            local g = shooterBot and shooterBot.tankGun
+            local seat = giver.seatTransform
+            local from = seat and seat.trans
+            local at = soldier.worldTransform.trans
+            local off, targetText = -1, "no target"
+            if from and g and g.target then
+                local tp = g.target.position
+                local a1 = math.atan2(tp.x - from.x, tp.z - from.z)
+                local a2 = math.atan2(at.x - from.x, at.z - from.z)
+                off = math.abs(math.deg((a2 - a1 + math.pi) % (2 * math.pi) - math.pi))
+                targetText = string.format("target %s at %.0f m", tostring(g.target.name), math.sqrt((tp.x - from.x) ^ 2 + (tp.z - from.z) ^ 2))
+            end
+            Stats.Add(g and g.target and "gunnerTeamHitsWithTarget" or "gunnerTeamHitsNoTarget")
+            Log.Limited("gunner team hit", string.format("gunner team hit: %s (seat %d) hit %s (%s, %.1f m %s the gun) for %.0f, %.1f m from the seat, %.0f deg off its %s, reaction %.2f, line blocker %s, fire key %s",
+                tostring(giver.name), giver.controlledEntryId or -1, tostring(victimPlayer.name),
+                victimPlayer.inVehicle and ("in a vehicle, seat " .. tostring(victimPlayer.controlledEntryId)) or "on foot",
+                from and math.abs(at.y - from.y) or -1, from and at.y < from.y and "below" or "above", damage,
+                from and math.sqrt((at.x - from.x) ^ 2 + (at.y - from.y) ^ 2 + (at.z - from.z) ^ 2) or -1, off, targetText,
+                g and g.reaction or -1, tostring(g and g.lineBlocker), tostring(shooterBot and shooterBot.action.fire)))
+        end
+        TankGun.OnSoldierHit(giver)
+        Log.Limited("tank soldier hit", string.format("%s's vehicle gun hit %s%s for %.0f (flags: bullet %s, explosion %s)",
+            tostring(giver.name), tostring(victimPlayer.name), team and " (teammate)" or "", math.min(damage, 9999),
+            tostring(info.isBulletDamage), tostring(info.isExplosionDamage)))
+    end
+    -- A bot's blast (its grenades) hitting a soldier, by side.
+    if giver and info.isExplosionDamage and damage > 0 and victimPlayer and victimPlayer ~= giver and getBot(giver) then
+        local team = victimPlayer.teamId == giver.teamId
+        -- From a vehicle: a tank's shell (Combat/TankGun).
+        local fromVehicle = giver.inVehicle
+        Stats.Add(team and "explosionHitsTeam" or "explosionHitsEnemy")
+        local weapon = tostring(giverInfo and giverInfo.weaponUnlockName or "?"):match("[^/]+$") or "?"
+        -- (Team blasts after the round's end aren't counted: the end screen's blasts aren't the bots'.)
+        if team and roundOver then
+            return
+        end
+        if team then
+            Stats.Add("explosionHitsTeam_" .. weapon)
+            -- (Log the victim's distance from the thrower and from its last grenade point.)
+            local at = soldier.worldTransform.trans
+            local shooter = giver.soldier and giver.soldier.worldTransform.trans
+            local thrower = getBot(giver)
+            local aimed = thrower and thrower.grenades and thrower.grenades.point
+            Log.Limited("team blast", string.format("team blast: %s's %s hit %s for %.0f - %.1f m from the thrower, %s from its grenade point, victim %s",
+                tostring(giver.name), weapon, tostring(victimPlayer.name), damage,
+                shooter and math.sqrt((at.x - shooter.x) ^ 2 + (at.z - shooter.z) ^ 2) or -1,
+                aimed and string.format("%.1f m", math.sqrt((at.x - aimed.x) ^ 2 + (at.z - aimed.z) ^ 2)) or "no",
+                Perception.Find(Perception.Downed(), victimPlayer.id) and "downed" or "up"))
+        end
+        Log.Limited("blast hit", string.format("%s's %s hit %s%s for %.0f", tostring(giver.name), fromVehicle and "shell" or "blast",
+            tostring(victimPlayer.name), team and " (teammate)" or "", damage))
+    end
+    if not giver or not info.isBulletDamage or not getBot(giver) then
+        return
+    end
+    local now = Clock.now
+    if lastHitAt[giver.id] == now then
+        Stats.Add("pelletHits")
+        return
+    end
+    lastHitAt[giver.id] = now
+    Stats.Add("hits")
+    Stats.Add("hits_team" .. tostring(giver.teamId))
+    ShotTracer.OnHit(giver.id)
+    local shooter = giver.soldier
+    local at = info.position
+    local distance = -1
+    if shooter and at then
+        local from = shooter.worldTransform.trans
+        distance = math.sqrt((at.x - from.x) ^ 2 + (at.z - from.z) ^ 2)
+        Stats.Add("hits" .. Perception.RangeBucket(distance))
+        local weapons = shooter.weaponsComponent
+        if weapons and weapons.currentWeaponSlot == 1 then
+            Stats.Add("sidearmHits")
+        end
+    end
+    Log.Limited("bullet hit", string.format("%s hit %s for %.1f at %.1f m", tostring(giver.name), tostring(victimPlayer and victimPlayer.name), damage, distance))
+end
+
+-- Installs the pass-through Soldier:Damage hook. findBot: player -> Bot or nil (BotManager.GetBot).
+function Combat.InstallHooks(findBot)
+    getBot = findBot
+    TankGun.Install(findBot)
+    -- No hook:Return / Pass: the engine's damage goes on unchanged (errors are logged by the hook runner).
+    Hooks:Install("Soldier:Damage", 0, function(hook, soldier, info, giverInfo)
+        onDamage(soldier, info, giverInfo)
+    end)
+end
+
+return Combat

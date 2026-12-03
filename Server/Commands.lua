@@ -1,0 +1,207 @@
+-- Chat commands (!bots ...). They never show in public chat.
+-- Settings changed here are saved to plugins\Tonga-Bots\data\settings.txt and loaded again at the next start, over
+-- Shared/Config.lua's values.
+
+local Config = require('../Shared/Config')
+local Log = require('Log')
+local Report = require('Report')
+
+local Commands = {}
+
+local PREFIX = "!bots"
+local SETTINGS_FILE = "settings.txt"
+
+local BotManager = nil
+local defaults = {} -- setting name -> Config.lua's value (only the plain ones: numbers, true / false, text)
+local names = {}    -- setting names, sorted
+
+local function reply(player, message)
+    player:SendMessage("[Tonga-Bots] " .. message)
+end
+
+local function show(value)
+    return type(value) == "string" and string.format("%q", value) or tostring(value)
+end
+
+-- The setting called `name` (any case), or nil.
+local function findSetting(name)
+    for _, key in ipairs(names) do
+        if key:lower() == name:lower() then
+            return key
+        end
+    end
+    return nil
+end
+
+-- `text` as a value of the setting's type, or nil when it isn't one. Text in double quotes is taken as it is.
+local function parse(key, text)
+    local current = defaults[key]
+    if type(current) == "string" then
+        return text:match('^"(.*)"$') or text
+    elseif type(current) == "boolean" then
+        return ({ ["true"] = true, on = true, yes = true, ["1"] = true, ["false"] = false, off = false, no = false, ["0"] = false })[text:lower()]
+    end
+    local number = tonumber(text)
+    return (number and number >= 0) and number or nil
+end
+
+local function save()
+    local lines = {}
+    for _, key in ipairs(names) do
+        if Config[key] ~= defaults[key] then
+            table.insert(lines, key .. " " .. show(Config[key]))
+        end
+    end
+    if #lines == 0 then
+        File:Delete(SETTINGS_FILE)
+    else
+        File:Write(SETTINGS_FILE, table.concat(lines, "\n") .. "\n")
+    end
+end
+
+local function load()
+    local text = File:Read(SETTINGS_FILE)
+    if not text then
+        return
+    end
+    for line in text:gmatch("[^\r\n]+") do
+        local name, raw = line:match("^%s*(%S+)%s+(.-)%s*$")
+        local key = name and findSetting(name)
+        local value = key and parse(key, raw)
+        if value ~= nil then
+            Config[key] = value
+            Log.Notice(string.format("setting %s = %s (from data\\%s)", key, show(value), SETTINGS_FILE))
+        else
+            Log.Warn(string.format("data\\%s: ignored line \"%s\"", SETTINGS_FILE, line))
+        end
+    end
+end
+
+-- Config.Admins empty: anyone. Otherwise only the players named there.
+local function isAdmin(player)
+    if #Config.Admins == 0 then
+        return true
+    end
+    for _, name in ipairs(Config.Admins) do
+        if name:lower() == tostring(player.name):lower() then
+            return true
+        end
+    end
+    return false
+end
+
+local commands = {}
+local adminOnly = { set = true, reset = true, add = true, kickall = true }
+
+function commands.report(player, args)
+    Report.Save(player, args)
+end
+
+function commands.perf(player)
+    Report.Perf(player)
+end
+
+function commands.settings(player)
+    local line = {}
+    for _, key in ipairs(names) do
+        table.insert(line, key .. " " .. show(Config[key]))
+        if #line == 4 then
+            reply(player, table.concat(line, ", "))
+            line = {}
+        end
+    end
+    if #line > 0 then
+        reply(player, table.concat(line, ", "))
+    end
+end
+
+function commands.set(player, args)
+    local name, raw = args:match("^(%S+)%s+(.+)$")
+    local key = name and findSetting(name)
+    if not key then
+        reply(player, "usage: " .. PREFIX .. " set <setting> <value> - " .. PREFIX .. " settings lists them")
+        return
+    end
+    local value = parse(key, raw)
+    if value == nil then
+        reply(player, string.format("%s takes %s", key, type(defaults[key]) == "boolean" and "true or false"
+            or type(defaults[key]) == "number" and "a number, 0 or more" or "text"))
+        return
+    end
+    Config[key] = value
+    save()
+    Log.Notice(string.format("%s set %s = %s", tostring(player.name), key, show(value)))
+    reply(player, key .. " = " .. show(value) .. (key == "AutoBotCount" and " (from the next map; " .. PREFIX .. " add for now)" or ""))
+end
+
+function commands.reset(player, args)
+    local key = findSetting(args)
+    if args:lower() == "all" then
+        for _, k in ipairs(names) do
+            Config[k] = defaults[k]
+        end
+    elseif key then
+        Config[key] = defaults[key]
+    else
+        reply(player, "usage: " .. PREFIX .. " reset <setting> | all")
+        return
+    end
+    save()
+    Log.Notice(string.format("%s reset %s", tostring(player.name), key or "all settings"))
+    reply(player, key and (key .. " = " .. show(Config[key])) or "all settings back to Config.lua's")
+end
+
+function commands.add(player, args)
+    local count, team = args:match("^(%d+)%s*(%d*)$")
+    count, team = tonumber(count), tonumber(team)
+    if not count or count < 1 or (team and team ~= 1 and team ~= 2) then
+        reply(player, "usage: " .. PREFIX .. " add <count> [team 1 or 2]")
+        return
+    end
+    local made = BotManager.Add(math.min(count, Config.MaxBots), team)
+    reply(player, string.format("%d bot(s) added", made))
+end
+
+function commands.kickall(player)
+    BotManager.StopAutoBots()
+    local removed = BotManager.RemoveAll()
+    Log.Notice(string.format("%s removed all bots", tostring(player.name)))
+    reply(player, string.format("%s bot(s) removed - they come back on the next map (or %s add)", tostring(removed or "all"), PREFIX))
+end
+
+function commands.help(player)
+    reply(player, PREFIX .. " report <what happened> | perf | settings")
+    if isAdmin(player) then
+        reply(player, PREFIX .. " set <setting> <value> | reset <setting|all> | add <count> [team] | kickall")
+    end
+end
+
+function Commands.Install(botManager)
+    BotManager = botManager
+    for key, value in pairs(Config) do
+        local kind = type(value)
+        if kind == "number" or kind == "boolean" or kind == "string" then
+            defaults[key] = value
+            table.insert(names, key)
+        end
+    end
+    table.sort(names)
+    load()
+
+    Events:Subscribe("Player:Chat", function(player, channel, text)
+        local command, word, args = text:match("^%s*(%S+)%s*(%S*)%s*(.-)%s*$")
+        if not command or command:lower() ~= PREFIX then
+            return nil
+        end
+        word = (word or ""):lower()
+        local handler = commands[word] or commands.help
+        if adminOnly[word] and not isAdmin(player) then
+            reply(player, "only the server's admins (Admins in Config.lua) can do that")
+        else
+            handler(player, args or "")
+        end
+        return false
+    end)
+end
+
+return Commands

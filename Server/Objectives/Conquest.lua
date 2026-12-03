@@ -1,0 +1,665 @@
+-- Flags: which capture point a bot goes for, and what it does there - capture, hold, patrol the zone, defend facing
+-- the threat, or wait at a support spot outside a full flag. Used for Conquest and the sector modes, whose sectors are
+-- flags too.
+
+local Clock = require('../Clock')
+local Log = require('../Log')
+local Stats = require('../Stats')
+local Steering = require('../Movement/Steering')
+local Navigator = require('../Movement/Navigator')
+local BadGoals = require('../Movement/BadGoals')
+local Vehicles = require('../Vehicles')
+local Perception = require('../Combat/Perception')
+local GameMode = require('GameMode')
+local Points = require('Points')
+
+local Conquest = {}
+
+local OBSTACLE_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll,
+    RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
+local TWO_PI = 2 * math.pi
+local TEAMMATE_PENALTY = 60.0 -- metres of extra cost per teammate bot already going to the same flag
+
+-- Spots bots picked lately on and around flags ({ x, y, z, at }, the newest 64): patrol and support picks keep apart.
+local patrolSpots = {}
+local patrolNext = 1
+
+local function flat(a, b)
+    return math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2)
+end
+
+local function notePatrolSpot(spot)
+    patrolSpots[patrolNext] = { x = spot.x, y = spot.y, z = spot.z, at = Clock.now }
+    patrolNext = patrolNext % 64 + 1
+end
+
+local function rayHits(from, to)
+    return RaycastManager:Raycast(from, to, OBSTACLE_FLAGS, 0.98) ~= nil
+end
+
+-- Navmesh right at (x, y, z): within 1.6 m up or down and 2 m sideways, else nil. Skips surfaces on the bad-goal list.
+local function snapAt(x, y, z)
+    local onMesh = NavMesh:Snap(vector.create(x, y, z))
+    if not onMesh or math.abs(onMesh.y - y) > 1.6 or math.sqrt((onMesh.x - x) ^ 2 + (onMesh.z - z) ^ 2) > 2.0 or BadGoals.Near(onMesh) then
+        return nil
+    end
+    return onMesh
+end
+
+-- Unreachable flag spot: mark it (and, after a long stuck, the bot's feet) taken for 60 s so other picks avoid it.
+local function markTaken(spot)
+    patrolSpots[patrolNext] = { x = spot.x, y = spot.y, z = spot.z, at = Clock.now + 60 }
+    patrolNext = patrolNext % 64 + 1
+end
+
+local function sameSpot(a, b)
+    return a ~= nil and b ~= nil and math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2) < 4 and math.abs(a.y - b.y) < 3
+end
+
+-- A long stuck on the way (Steering): when patrolling, or within 12 m of the goal.
+function Conquest.LongStuck(bot, feet, distance)
+    local o = bot.objective
+    local flag = o and o.flag
+    if not flag or not flag.goal or not (flag.patrolling or distance < 12) then
+        return
+    end
+    flag.patrolTimer, flag.timer = 0, 0
+    markTaken(feet)
+    markTaken(flag.goal)
+    if flag.patrolling then
+        flag.goal = feet
+    end
+    Stats.Add("spotRepicks")
+end
+
+-- A goal just went on the bad-goal list from this bot's own paths (BadGoals): its flag spot is picked again.
+function Conquest.GoalUnreachable(bot, feet, goal)
+    local o = bot.objective
+    local flag = o and o.flag
+    local dry = bot.steer.water.dryGoal
+    if not flag or not flag.goal or not (sameSpot(goal, flag.goal) or (dry and sameSpot(goal, dry.dry) and sameSpot(dry.goal, flag.goal))) then
+        return
+    end
+    flag.patrolTimer, flag.timer = 0, 0
+    markTaken(flag.goal)
+    if flag.patrolling then
+        flag.goal = feet
+    else
+        flag.goalFor = nil
+    end
+    Stats.Add("unreachableRepicks")
+end
+BadGoals.OnBadGoal = Conquest.GoalUnreachable
+Steering.OnLongStuck = Conquest.LongStuck
+
+-- The walkable spot on a flag's own level. The flag's transform is its marker, 4-11 m up, so scan down in 1.5 m steps
+-- and take the first navmesh found (a bridge deck before the ground below). Returns the bot's offset spot on it.
+local function resolveGoal(p, offsetX, offsetZ)
+    local radius = Points.Radius(p)
+    local spot = vector.create(p.position.x + offsetX * radius, p.position.y, p.position.z + offsetZ * radius)
+    if not NavMesh:IsAvailable() then
+        return spot
+    end
+    local drop = -0.5
+    while drop <= 13.0 do
+        local y = p.position.y - drop
+        local surface = snapAt(p.position.x, y, p.position.z)
+        local ring = 3.0
+        while not surface and ring <= 8.0 do
+            for k = 0, 7 do
+                local angle = 0.785398 * k
+                surface = snapAt(p.position.x + math.cos(angle) * ring, y, p.position.z + math.sin(angle) * ring)
+                if surface then
+                    break
+                end
+            end
+            ring += 2.5
+        end
+        if surface then
+            return snapAt(spot.x, surface.y + 0.5, spot.z) or surface
+        end
+        drop += 1.5
+    end
+    return NavMesh:Snap(vector.create(spot.x, p.position.y + 0.5, spot.z)) or spot
+end
+
+-- Per-bot flag state (bot.objective.flag), reset each life.
+function Conquest.NewState()
+    return {
+        key = nil,                 -- the flag it goes for (Points key)
+        timer = 0.0,               -- > 0: keep it
+        offsetX = 0.0, offsetZ = 0.0, -- its own spot in the zone (fractions of the radius)
+        goal = nil, goalFor = nil, -- the resolved spot and the flag it belongs to
+        patrolling = false,
+        patrolTimer = 0.0,
+        levelMismatchTimer = 0.0,
+        supportFor = nil, supportTimer = 0.0, supportSpot = nil,
+        flankFor = nil, flankActive = false, flankPoint = nil,
+        holdTimer = 0.0, lookAround = 0.0,
+        defending = false, defenseCover = false,
+        securedHoldFor = nil, securedHoldTime = 0.0, securedHoldLogged = false,
+        attackTargets = 0,
+        hasThreat = false, threat = nil, -- where attacks come from: the nearest enemy-owned point over 25 m away
+    }
+end
+
+local function newObjective(flag)
+    -- A new flag: its own spot within 40% of the capture radius.
+    local angle = math.random() * TWO_PI
+    local fraction = 0.4 * math.sqrt(math.random())
+    flag.offsetX, flag.offsetZ = math.cos(angle) * fraction, math.sin(angle) * fraction
+    flag.goalFor = nil
+    flag.patrolling = false
+end
+
+-- The flag this bot goes for this tick, or nil. tick.assigned[team][key] counts the team's bots per flag. Order:
+-- rescue a threatened flag within 150 m, keep a flag being captured, then the director's flag, else the nearest one.
+function Conquest.Choose(bot, feet, deltaTime, tick)
+    local o = bot.objective
+    local flag = o.flag
+    local team = bot.player.teamId
+    local points = Points.List()
+    if #points == 0 then
+        flag.key = nil
+        return nil
+    end
+    local current = Points.Get(flag.key)
+    if not o.roleAssigned then
+        o.roleAssigned = true
+        o.defenderRole = math.random() < 0.2
+    end
+    local function assigned(p)
+        local count = (tick.assigned[team] and tick.assigned[team][p.key]) or 0
+        return flag.key == p.key and count - 1 or count
+    end
+    flag.timer -= deltaTime
+
+    -- Rescue a threatened flag nearby, unless the bot is capturing one now.
+    local holdingPoint = current ~= nil and flat(current.position, feet) < Points.Radius(current) * 1.5 and not Points.Secured(current, team)
+    if not holdingPoint then
+        local rescue, rescueDistance = nil, 150.0
+        for _, p in ipairs(points) do
+            if Points.Threatened(p, team) and p ~= current then
+                local d = flat(p.position, feet)
+                if d < rescueDistance and assigned(p) < 4 then
+                    rescue, rescueDistance = p, d
+                end
+            end
+        end
+        if rescue then
+            if flag.key ~= rescue.key then
+                Stats.Add("flagRescues")
+                Log.Limited("flag rescue", string.format("%s (team %d) -> RESCUE threatened flag %s %.0f m away", bot.name, team, rescue.name, rescueDistance))
+                -- Update the count now so the next bot choosing this tick sees it.
+                local counts = tick.assigned[team]
+                if counts then
+                    if flag.key and counts[flag.key] then
+                        counts[flag.key] -= 1
+                    end
+                    counts[rescue.key] = (counts[rescue.key] or 0) + 1
+                end
+            end
+            -- (Its own spot in the zone is kept; only the resolved goal is dropped.)
+            flag.key = rescue.key
+            flag.patrolling = false
+            flag.goalFor = nil
+            bot.steer.detourTimer = 0
+            bot.steer.progressMark = nil
+            flag.timer = 8.0
+            o.why = string.format("rescue %s (contested, %.0f m)", rescue.name, rescueDistance)
+            return rescue
+        end
+    end
+
+    -- The game switched the current flag off (a sector fell or closed): choose again now.
+    if current and not Points.IsCapturable(current) and not Points.IsStaging(current) then
+        Log.Limited("flag off", string.format("%s: %s is no longer capturable (sector change) - choosing again", bot.name, current.name))
+        current = nil
+        flag.timer = 0
+    end
+
+    if current then
+        local onPoint = flat(current.position, feet) < Points.Radius(current) * 1.5
+        if not Points.Secured(current, team) then
+            -- Still capturing (or contested): stay on it until it is fully ours, whatever the timer says.
+            if onPoint or flag.timer > 0 then
+                if onPoint then
+                    flag.timer = math.max(flag.timer, 2.0)
+                end
+                return current
+            end
+        elseif flag.timer > 2.0 then
+            flag.timer = 2.0 -- secured: linger briefly, then move on
+            return current
+        elseif flag.timer > 0 then
+            return current
+        end
+    end
+
+    flag.attackTargets = 0
+    for _, p in ipairs(points) do
+        if Points.IsCapturable(p) and not Points.Secured(p, team) and not Points.IsBase(p) then
+            flag.attackTargets += 1
+        end
+    end
+    -- Where attacks come from: the nearest enemy-owned point, HQ included. Over 25 m only: sector modes hide enemy
+    -- points right under each flag.
+    flag.hasThreat = false
+    local bestThreat = math.huge
+    for _, p in ipairs(points) do
+        if p.team ~= 0 and p.team ~= team then
+            local d = flat(p.position, feet)
+            if d > 25 and d < bestThreat then
+                bestThreat = d
+                flag.threat = p.position
+                flag.hasThreat = true
+            end
+        end
+    end
+    -- An enemy the team spotted in the last 10 s within 150 m is a better threat direction than the HQ.
+    local seen = Perception.NearestSpotted(team, feet, 10, 150)
+    if seen and flat(seen, feet) > 5 then
+        flag.threat = seen
+        flag.hasThreat = true
+        Stats.Add("threatFromSpotted")
+    end
+
+    local function choose(attack)
+        local best, bestCost = nil, math.huge
+        for _, p in ipairs(points) do
+            if (not Points.Secured(p, team)) == attack and Points.IsCapturable(p) and not Points.IsBase(p) then
+                local cost = flat(p.position, feet) + TEAMMATE_PENALTY * assigned(p) + math.random() * 15
+                if Points.Threatened(p, team) then
+                    cost *= 0.5 -- under attack: defenders go there first
+                end
+                if cost < bestCost then
+                    best, bestCost = p, cost
+                end
+            end
+        end
+        return best
+    end
+
+    -- A tank driver attacks: a defend order parks it on a held flag with nobody near. Held flags only when there is
+    -- nothing to attack, and a secured, unthreatened director flag is passed over.
+    local drive = bot.drive
+    local ride = drive and drive.seat == 0 and drive.phase == "driving" and Vehicles.Find(drive.vehicleId) or nil
+    local tankDriver = ride ~= nil and ride.armour
+    local defends = o.defenderRole and not tankDriver
+    local chosen, why = nil, nil
+    local directed = Points.Get(o.directorKey)
+    if directed and (Points.IsCapturable(directed) or Points.IsStaging(directed))
+        and not (tankDriver and Points.Secured(directed, team) and not Points.Threatened(directed, team)) then
+        chosen = directed
+        why = o.directorRole == 2 and "guard (director)" or o.directorRole == 3 and "patrol (director)" or "attack (director)"
+        Stats.Add("directorChoices")
+    end
+    if not chosen then
+        chosen = choose(not defends)
+        why = chosen and (defends and "defend (own pick, garrison role)" or "attack (own pick)")
+    end
+    if not chosen then
+        chosen = choose(defends) -- nothing of that kind: the other
+        why = chosen and (defends and "attack (nothing to defend)" or "defend (nothing to attack)")
+    end
+    if not chosen then
+        -- Nothing capturable: the next sector, nearest first.
+        local best = math.huge
+        for _, p in ipairs(points) do
+            if Points.IsStaging(p) then
+                local d = flat(p.position, feet)
+                if d < best then
+                    best, chosen = d, p
+                end
+            end
+        end
+        if chosen then
+            why = string.format("%s the next sector (%s, not capturable yet)", chosen.team == team and "fall back to" or "move up to", chosen.name)
+            if chosen.key ~= flag.key then
+                Stats.Add("sectorMoves")
+                Log.Limited("sector move", string.format("%s (team %d) -> %s the next sector's flag %s %.0f m away (not capturable yet)",
+                    bot.name, team, chosen.team == team and "FALL BACK to" or "MOVE UP to", chosen.name, best))
+            end
+        end
+    end
+    flag.timer = 4 + math.random() * 2
+    if (chosen and chosen.key or nil) ~= flag.key then
+        -- (The team's count moves with the choice this same tick.)
+        local counts = tick.assigned[team]
+        if counts then
+            if flag.key and counts[flag.key] then
+                counts[flag.key] -= 1
+            end
+            if chosen then
+                counts[chosen.key] = (counts[chosen.key] or 0) + 1
+            end
+        end
+    end
+    if chosen and chosen.key ~= flag.key then
+        newObjective(flag)
+        Stats.Add(Points.Secured(chosen, team) and "defendChoices" or "attackChoices")
+        Log.Limited("flag choice", string.format("%s (team %d) -> %s %s owner %d%s - %s", bot.name, team,
+            Points.Secured(chosen, team) and "DEFEND" or "ATTACK", chosen.name, chosen.team, chosen.contested and " contested" or "", why))
+    elseif not chosen and flag.key then
+        Log.Limited("no flag", string.format("%s (team %d) has no flag objective (nothing capturable)", bot.name, team))
+    end
+    flag.key = chosen and chosen.key or nil
+    o.why = why or "no flag objective"
+    return chosen
+end
+
+-- Where the bot heads this tick, for Targeting's "gunfire toward the objective" (its spot, else the flag).
+function Conquest.Hint(bot, p)
+    local flag = bot.objective.flag
+    return (flag.goalFor == p.key and flag.goal) or p.position
+end
+
+-- A support spot just outside a full flag, not one another bot took in the last 15 s.
+local function pickSupportSpot(flag, p, feet)
+    local radius = Points.Radius(p)
+    flag.supportSpot = feet -- here, if no spot is found
+    for _ = 1, 8 do
+        local angle = math.random() * TWO_PI
+        local fraction = 1.25 + 0.35 * math.random()
+        local onMesh = NavMesh:Snap(vector.create(p.position.x + math.cos(angle) * fraction * radius, feet.y + 1.0,
+            p.position.z + math.sin(angle) * fraction * radius))
+        if onMesh and math.abs(onMesh.y - feet.y) <= 4.0 then
+            local taken = false
+            for _, other in ipairs(patrolSpots) do
+                taken = taken or (other.at + 15 > Clock.now and math.sqrt((other.x - onMesh.x) ^ 2 + (other.z - onMesh.z) ^ 2) < 4.0)
+            end
+            if not taken then
+                flag.supportSpot = onMesh
+                break
+            end
+        end
+    end
+    notePatrolSpot(flag.supportSpot)
+end
+
+-- Scores a defense spot: waist-high cover and a clear view toward the threat; indoors, a window within 6 m wins.
+-- Returns spot, score change, cover, window.
+local function defenseScore(spot, threat, indoors)
+    local tx, tz = threat.x - spot.x, threat.z - spot.z
+    local tl = math.sqrt(tx * tx + tz * tz)
+    tx = tl > 1e-3 and tx / tl or 0
+    tz = tl > 1e-3 and tz / tl or 0
+    local windowSpot = false
+    if indoors then
+        local sill = spot + vector.create(0, 0.9, 0)
+        local d = 1.0
+        while d <= 6.0 do
+            if rayHits(sill, vector.create(spot.x + tx * d, spot.y + 0.9, spot.z + tz * d)) then
+                local eyeFrom = vector.create(spot.x + tx * (d - 0.6), spot.y + 1.5, spot.z + tz * (d - 0.6))
+                local eyeTo = vector.create(spot.x + tx * (d + 1.5), spot.y + 1.5, spot.z + tz * (d + 1.5))
+                local walkTo = vector.create(spot.x + tx * (d - 0.6), spot.y + 0.5, spot.z + tz * (d - 0.6))
+                if not rayHits(eyeFrom, eyeTo) and not rayHits(spot + vector.create(0, 0.5, 0), walkTo) then
+                    spot = vector.create(spot.x + tx * (d - 0.6), spot.y, spot.z + tz * (d - 0.6))
+                    windowSpot = true
+                end
+                break -- the first wall decides
+            end
+            d += 0.5
+        end
+    end
+    local cover = rayHits(spot + vector.create(0, 0.8, 0), spot + vector.create(tx * 2.5, 0.8, tz * 2.5))
+    local viewBlocked = rayHits(spot + vector.create(0, 1.5, 0), spot + vector.create(tx * 6, 1.5, tz * 6))
+    local score = (cover and -4 or 0) + (viewBlocked and 6 or 0) - 5 -- (-5: the overhead term counts less)
+    if windowSpot then
+        cover = true
+        score -= 8 -- a window toward the attackers: the best place in a house
+    end
+    return spot, score, cover, windowSpot
+end
+
+-- A new spot on the flag within 70% of the radius, best of 4 (defending 6): prefers the open, away from other bots'
+-- picks; defenders also score cover and view.
+local function pickPatrolSpot(bot, flag, p, feet, inside, defensive)
+    flag.patrolTimer = defensive and 6 + math.random() * 6 or 4 + math.random() * 4
+    local radius = Points.Radius(p)
+    local bestScore, bestSpot, bestCover, bestWindow = math.huge, flag.goal, false, false
+    local skips = 0
+    for _ = 1, defensive and 6 or 4 do
+        local angle = math.random() * TWO_PI
+        local fraction = 0.7 * math.sqrt(math.random())
+        local offsetX, offsetZ = math.cos(angle) * fraction, math.sin(angle) * fraction
+        local spot = resolveGoal(p, offsetX, offsetZ)
+        local usable = true
+        if inside and math.abs(spot.y - feet.y) > 2.0 then
+            -- A spot on another floor: that spot on the bot's own level instead (or skip it).
+            local onMesh = NavMesh:Snap(vector.create(p.position.x + offsetX * radius, feet.y + 0.5, p.position.z + offsetZ * radius))
+            if not onMesh or math.abs(onMesh.y - feet.y) > 1.6 then
+                skips += 1
+                usable = false
+            else
+                spot = onMesh
+            end
+        end
+        if usable then
+            local indoors = rayHits(spot + vector.create(0, 2, 0), spot + vector.create(0, 12, 0))
+            local score = indoors and 10 or 0
+            -- On the bad-goal list: practically excluded.
+            if BadGoals.Near(spot) then
+                score += 25
+            end
+            for _, other in ipairs(patrolSpots) do
+                -- A spot a bot got long-stuck reaching (marked into the future): practically excluded.
+                if other.at > Clock.now + 5 and math.sqrt((other.x - spot.x) ^ 2 + (other.z - spot.z) ^ 2) < 3 and math.abs(other.y - spot.y) < 3 then
+                    score += 25
+                end
+                -- Keep picks apart (defenders further) so bots don't jam each other.
+                if other.at + (defensive and 18 or 8) > Clock.now and math.sqrt((other.x - spot.x) ^ 2 + (other.z - spot.z) ^ 2) < (defensive and 5 or 4)
+                    and math.abs(other.y - spot.y) < 3 then
+                    score += defensive and 6 or 3
+                end
+            end
+            local cover, windowSpot = false, false
+            if defensive then
+                local change
+                spot, change, cover, windowSpot = defenseScore(spot, flag.threat, score >= 10) -- indoors
+                score += change
+            end
+            score += math.random() * 0.5
+            if score < bestScore then
+                bestScore, bestSpot, bestCover, bestWindow = score, spot, cover, windowSpot
+                flag.offsetX, flag.offsetZ = offsetX, offsetZ
+            end
+        end
+    end
+    flag.defenseCover = defensive and bestCover
+    if defensive then
+        Stats.Add("defenseSpots")
+        if bestCover then
+            Stats.Add("defenseCover")
+        end
+        if bestWindow then
+            Stats.Add("windowSpots")
+        end
+        Log.Limited("defense spot", string.format("%s defending %s (%s, %s): spot %.1f m from the flag toward the threat %.0f m away, %s, holding %.1f s",
+            bot.name, p.name, GameMode.Current(), bot.objective.defenderRole and "garrison role" or "nothing to attack",
+            flat(bestSpot, p.position), flat(flag.threat, p.position), bestWindow and "AT A WINDOW" or bestCover and "in cover" or "no cover",
+            flag.patrolTimer))
+    end
+    flag.patrolSkips = skips
+    flag.goal = bestSpot
+    flag.goalFor = p.key
+    notePatrolSpot(bestSpot)
+end
+
+-- Walk into the flag's zone, then hold it. Writes the bot's movement and view for this tick.
+function Conquest.Move(bot, transform, p, deltaTime, tick)
+    local flag = bot.objective.flag
+    local team = bot.player.teamId
+    local feet = transform.trans
+    local move = bot.move
+    -- The game's players-inside list decides whether the bot is capturing; our spot may be on a floor it doesn't need.
+    local inside = Points.IsInside(p, bot.player)
+    local radius = Points.Radius(p)
+    if flag.goalFor ~= p.key then
+        flag.goal = resolveGoal(p, flag.offsetX, flag.offsetZ)
+        flag.goalFor = p.key
+        Log.Limited("flag goal", string.format("%s flag %s at y %.1f -> goal [%.1f, %.1f, %.1f] (%.1f m below the flag marker)", bot.name,
+            p.name, p.position.y, flag.goal.x, flag.goal.y, flag.goal.z, p.position.y - flag.goal.y))
+    end
+    local goal = flag.goal
+    local distance = flat(goal, feet)
+    local centreDistance = flat(p.position, feet)
+
+    -- Enough teammates inside (MaxCaptureMultiplier - more capture no faster): wait at a support spot outside instead.
+    if not inside then
+        local mates = tick.insideByTeam[p.key] and tick.insideByTeam[p.key][team] or 0
+        if mates >= p.maxCapture and centreDistance < radius * 3 then
+            flag.supportTimer -= deltaTime
+            if flag.supportFor ~= p.key or flag.supportTimer <= 0 then
+                flag.supportFor = p.key
+                flag.supportTimer = 10 + math.random() * 8
+                pickSupportSpot(flag, p, feet)
+                Stats.Add("supportSpots")
+                Log.Limited("support spot", string.format("%s (team %d): %d teammates already inside %s (MaxCaptureMultiplier %d) - support spot %.1f m from it, outside the area",
+                    bot.name, team, mates, p.name, p.maxCapture, flat(flag.supportSpot, p.position)))
+            end
+            bot.objective.activity = "support outside " .. p.name
+            if flat(flag.supportSpot, feet) > 2.5 then
+                Navigator.NavigateTo(bot, transform, flag.supportSpot, deltaTime, centreDistance > radius * 2)
+                return
+            end
+            -- There: watch the approach (the threat side), else the flag; now and then a step sideways.
+            local look = flag.hasThreat and flag.threat or p.position
+            Steering.Face(bot, transform, look.x - feet.x, look.z - feet.z, deltaTime)
+            if math.random() < deltaTime then
+                move.strafe = math.random() < 0.5 and -0.6 or 0.6
+            end
+            return
+        end
+    end
+    flag.supportFor = nil
+
+    -- Under or over the goal on another level for 3 s: that level is unreachable, so use the bot's own level.
+    local sameLevel = math.abs(feet.y - goal.y) < 3
+    if not sameLevel and distance < 3 then
+        flag.levelMismatchTimer += deltaTime
+        if flag.levelMismatchTimer > 3 then
+            flag.goal = vector.create(goal.x, feet.y, goal.z)
+            goal = flag.goal
+            flag.levelMismatchTimer = 0
+            sameLevel = true
+        end
+    else
+        flag.levelMismatchTimer = 0
+    end
+    -- Before arriving the centre region counts too; while patrolling the bot walks to each spot.
+    local arrived = distance <= 2.5 or (not flag.patrolling and centreDistance <= radius * 0.3)
+    -- Inside the capture area, a patrol spot on another floor isn't worth the stairs: stay on this level.
+    if inside and not flag.patrolling then
+        flag.patrolling = true
+        flag.patrolTimer = 0
+        flag.goal = feet
+        goal = feet
+        Log.Limited("inside flag", string.format("%s inside %s (the game's list) at y %.1f, %.1f m from its spot - holding this level",
+            bot.name, p.name, feet.y, distance))
+    end
+    -- A far new flag: half the bots go via a flank point 25-50 m off the straight line, so the team spreads out.
+    if flag.flankFor ~= p.key then
+        flag.flankFor = p.key
+        flag.flankActive = false
+        if centreDistance > 80 and math.random() < 0.5 then
+            local ux, uz = (p.position.x - feet.x) / centreDistance, (p.position.z - feet.z) / centreDistance
+            local side = math.random() < 0.5 and -1 or 1
+            local out = (25 + math.random() * 25) * side
+            local query = vector.create(feet.x + ux * centreDistance * 0.5 - uz * out, (feet.y + p.position.y) * 0.5 + 2,
+                feet.z + uz * centreDistance * 0.5 + ux * out)
+            local onMesh = NavMesh:Snap(query)
+            if onMesh and flat(onMesh, query) < 10 and not Game:IsOutsideCombatArea(onMesh, team) then
+                flag.flankPoint = onMesh
+                flag.flankActive = true
+                Stats.Add("flankRoutes")
+                Log.Limited("flank", string.format("%s flanking: by a point %.0f m to the %s of the straight line to %s %.0f m away",
+                    bot.name, math.abs(out), side < 0 and "left" or "right", p.name, centreDistance))
+            end
+        end
+    end
+    if flag.flankActive then
+        local toFlank = flat(flag.flankPoint, feet)
+        local flankToFlag = flat(flag.flankPoint, p.position)
+        if toFlank < 8 or centreDistance < flankToFlag or centreDistance < radius * 2 then
+            flag.flankActive = false -- there (or past it): on to the flag
+        else
+            flag.holdTimer = 0
+            bot.objective.activity = "flanking to " .. p.name
+            Navigator.NavigateTo(bot, transform, flag.flankPoint, deltaTime, true)
+            return
+        end
+    end
+    if (not sameLevel and not inside) or (sameLevel and not arrived) then
+        flag.holdTimer = 0
+        bot.objective.activity = string.format("%s %s (%.0f m)", Points.Secured(p, team) and "to defend" or "to capture", p.name, centreDistance)
+        -- Sprint on the way in; walk while moving round inside the zone.
+        Navigator.NavigateTo(bot, transform, goal, deltaTime, centreDistance > radius)
+        return
+    end
+
+    -- On the flag.
+    flag.patrolling = true
+    -- Defending a held flag (garrison role, or nothing to attack): spots in cover, held longer, facing the threat.
+    local heldByUs = Points.Secured(p, team)
+    local defensive = heldByUs and flag.hasThreat and (bot.objective.defenderRole or flag.attackTargets == 0)
+        and flat(flag.threat, p.position) > 25
+    flag.defending = defensive
+    flag.patrolTimer -= deltaTime
+    if flag.patrolTimer <= 0 then
+        pickPatrolSpot(bot, flag, p, feet, inside, defensive)
+    end
+
+    -- Standing on a flag its team already holds for 15 s: why (once per visit).
+    if heldByUs then
+        if flag.securedHoldFor ~= p.key then
+            flag.securedHoldFor = p.key
+            flag.securedHoldTime = 0
+            flag.securedHoldLogged = false
+        end
+        flag.securedHoldTime += deltaTime
+        if flag.securedHoldTime > 15 and not flag.securedHoldLogged then
+            flag.securedHoldLogged = true
+            Stats.Add("securedHolds")
+            Log.Limited("secured hold", string.format("%s (team %d) has held its own captured flag %s for 15 s - %s role, %d flag(s) to attack, %s the area (game's list), last patrol pick skipped %d spots (other floor)",
+                bot.name, team, p.name, bot.objective.defenderRole and "defender" or "attacker", flag.attackTargets,
+                inside and "inside" or "NOT inside", flag.patrolSkips or 0))
+        end
+    else
+        flag.securedHoldFor = nil
+    end
+
+    -- (A new patrol spot is walked to from the next tick on: arrived is then its 2.5 m.)
+    flag.holdTimer -= deltaTime
+    if flag.holdTimer <= 0 then
+        flag.holdTimer = 1 + math.random() * 2
+        flag.lookAround = (math.random() - 0.5) * 1.2
+    end
+    if flag.defending then
+        -- Watch the threat with a slow +-0.4 rad sweep; the phase is fixed per bot so the aim doesn't shake.
+        bot.objective.activity = "holding a defense spot on " .. p.name
+        if not bot.objective.sweepPhase then
+            bot.objective.sweepPhase = 0.01 + math.random() * TWO_PI
+        end
+        local sweep = math.sin(Clock.now * 0.6 + bot.objective.sweepPhase) * 0.4
+        local wx, wz = flag.threat.x - feet.x, flag.threat.z - feet.z
+        local c, s = math.cos(sweep), math.sin(sweep)
+        Steering.Face(bot, transform, wx * c - wz * s, wx * s + wz * c, deltaTime)
+        -- Crouch behind cover only under fire: a crouched eye (1.0 m) is below waist-high cover and sees nothing.
+        bot.wantCrouch = flag.defenseCover and bot.combat ~= nil and (bot.combat.suppression or 0) > 0.3
+        if not flag.defenseCover and math.random() < deltaTime then
+            move.strafe = math.random() < 0.5 and -0.6 or 0.6 -- in the open: shift a step now and then
+        end
+        Stats.Add("defendTicks")
+        return
+    end
+    bot.objective.activity = (heldByUs and "holding " or "capturing ") .. p.name
+    Steering.LookAround(bot, transform, flag.lookAround, deltaTime)
+    -- 0.9 a second (per second, so the tick rate doesn't change how often).
+    if math.random() < 0.9 * deltaTime then
+        move.strafe = math.random() < 0.5 and -0.6 or 0.6
+    end
+    Stats.Add(heldByUs and "holdTicks" or "captureTicks")
+end
+
+return Conquest

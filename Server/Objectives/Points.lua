@@ -1,0 +1,257 @@
+-- The level's capture points, refreshed twice a second from the game's own state, plus their history: HQ bases, when
+-- each was switched on and last lost, the defending team and sectors fallen. Every state change is logged.
+
+local Clock = require('../Clock')
+local Log = require('../Log')
+local Stats = require('../Stats')
+local GameMode = require('GameMode')
+
+local Points = {}
+
+-- Seconds between refreshes (reading every tick costs too much).
+local REFRESH = 0.5
+
+local list = {}           -- this refresh's points (see refresh for the fields)
+local byKey = {}
+local refreshTimer = 0.0
+local knownCount = -1
+local bases = {}          -- key -> true: an HQ base (owned and captured when the point set appeared)
+local lastState = {}      -- key -> { team, bits } at the last refresh
+local enabledAt = {}      -- key -> Clock.now it gained Enabled (0: not enabled)
+local lostAt = {}         -- key -> { [team] = Clock.now that team lost it }
+local maxCapture = {}     -- key -> the data's MaxCaptureMultiplier
+local sectorFalls = 0
+local defenderTeam = 0
+local lastFallAt = -1e9
+
+
+local function bitsOf(p)
+    return (p.enabled and 0x02 or 0) + (p.controlled and 0x08 or 0) + (p.captureEnabled and 0x10 or 0)
+        + (p.locked and 0x20 or 0) + (p.contested and 0x80 or 0)
+end
+
+-- The data's MaxCaptureMultiplier (more teammates inside capture no faster), 4 if unreadable.
+local function readMaxCapture(point)
+    local data = point.data
+    if data and data:Is("CapturePointEntityData") then
+        local value = CapturePointEntityData(data).MaxCaptureMultiplier
+        if type(value) == "number" and value > 0 then
+            return value
+        end
+    end
+    return 4
+end
+
+-- Forgets everything (a new level).
+function Points.Reset()
+    list, byKey = {}, {}
+    knownCount = -1
+    bases, lastState, enabledAt, lostAt, maxCapture = {}, {}, {}, {}, {}
+    sectorFalls, defenderTeam, lastFallAt = 0, 0, -1e9
+    refreshTimer = 0.0
+end
+
+function Points.IsBase(p)
+    return bases[p.key] == true
+end
+
+-- Capturable right now: Enabled and CaptureEnabled, not locked. Never in Rush, where the points beside the MCOMs stay
+-- capturable after they are destroyed.
+function Points.IsCapturable(p)
+    return not GameMode.IsRush() and p.enabled and p.captureEnabled and not p.locked
+end
+
+-- Owned AND captured: the owner field alone flips as soon as a team starts capturing.
+function Points.Secured(p, team)
+    return p.team == team and p.controlled
+end
+
+-- A captured flag of ours under attack (contested).
+function Points.Threatened(p, team)
+    return p.team == team and p.controlled and p.contested and Points.IsCapturable(p) and not Points.IsBase(p)
+end
+
+-- A flag the team can deploy on: held, in play (a held flag of a rear sector isn't a spawn), not an HQ base.
+function Points.IsSpawnFlag(p, team)
+    return p.team == team and p.controlled and p.enabled and not Points.IsBase(p)
+end
+
+function Points.RecentlyLost(p, team)
+    local lost = lostAt[p.key]
+    return lost ~= nil and lost[team] ~= nil and Clock.now - lost[team] < 120
+end
+
+function Points.IsInside(p, player)
+    return p.inside[player.id] == true
+end
+
+-- Sector modes between sectors: the next sector's flags are Enabled but not yet capturable for a while. The flags
+-- switched on last (within 10 s of the newest) are where both sides go meanwhile.
+function Points.IsStaging(p)
+    if not GameMode.HasSectors() or not p.enabled or Points.IsBase(p) then
+        return false
+    end
+    local newest = 0
+    for _, other in ipairs(list) do
+        if Points.IsCapturable(other) and not Points.IsBase(other) then
+            return false
+        end
+        if other.enabled and not Points.IsBase(other) then
+            newest = math.max(newest, enabledAt[other.key] or 0)
+        end
+    end
+    local at = enabledAt[p.key] or 0
+    return newest > 0 and at > 0 and at + 10 >= newest
+end
+
+function Points.List()
+    return list
+end
+
+function Points.Get(key)
+    return key and byKey[key] or nil
+end
+
+function Points.SectorFalls()
+    return sectorFalls
+end
+
+function Points.DefenderTeam()
+    return defenderTeam
+end
+
+local function describe(p)
+    return string.format("%s [%.0f, %.0f, %.0f] owner %d bits 0x%02x%s", p.name, p.position.x, p.position.y, p.position.z, p.team,
+        bitsOf(p), Points.IsBase(p) and " (HQ base)" or "")
+end
+
+-- Bookkeeping on each refresh: base list, enabled times, losses, the defending team, sector falls, change log.
+local function track(points)
+    if #points ~= knownCount then
+        knownCount = #points
+        bases, lastState, enabledAt, lostAt = {}, {}, {}, {}
+        sectorFalls, defenderTeam = 0, 0
+        -- HQ bases: already owned AND captured when the point set appears.
+        local baseCount = 0
+        for _, p in ipairs(points) do
+            if p.team ~= 0 and p.controlled then
+                bases[p.key] = true
+                baseCount += 1
+            end
+        end
+        Log.Info(string.format("objectives: %d capture point(s) (%s), %d of them HQ bases", #points, tostring(Game:GetGameMode()), baseCount))
+        for i, p in ipairs(points) do
+            Log.Info(string.format("  point %d: %s radius %s", i, describe(p), tostring(p.radius)))
+        end
+    end
+    local sectors = GameMode.HasSectors()
+    for _, p in ipairs(points) do
+        local before = lastState[p.key]
+        local bits = bitsOf(p)
+        -- A "base" the game makes capturable is a real flag: Breakthrough's defenders own and hold every flag from the
+        -- start, like an HQ, until its sector opens. Conquest's HQ bases never get CaptureEnabled.
+        if bases[p.key] and Points.IsCapturable(p) then
+            bases[p.key] = nil
+            Log.Limited("base became flag", "objectives: " .. describe(p) .. " became capturable - a flag, not an HQ base")
+        end
+        if p.enabled then
+            if (enabledAt[p.key] or 0) == 0 and (not before or bit32.band(before.bits, 0x02) == 0) then
+                enabledAt[p.key] = Clock.now
+            end
+        else
+            enabledAt[p.key] = 0
+        end
+        if before and before.team ~= 0 and before.team ~= p.team then
+            lostAt[p.key] = lostAt[p.key] or {}
+            lostAt[p.key][before.team] = Clock.now
+        end
+        -- The defenders: whoever first owns a capturable sector flag.
+        if sectors and defenderTeam == 0 and p.team ~= 0 and p.controlled and p.captureEnabled and not bases[p.key] then
+            defenderTeam = p.team
+            Log.Info(string.format("objectives: sector mode - team %d defends (holds %s)", defenderTeam, p.name))
+        end
+        -- A sector fell: its flags lose CaptureEnabled but stay Enabled.
+        if sectors and before and not bases[p.key] and bit32.band(before.bits, 0x12) == 0x12 and not p.captureEnabled and p.enabled then
+            if Clock.now - lastFallAt > 5 then
+                sectorFalls += 1
+                Stats.Add("sectorFalls")
+                Log.Info(string.format("objectives: sector %d fell (%s 0x%02x -> 0x%02x)", sectorFalls, p.name, before.bits, bits))
+            end
+            lastFallAt = Clock.now
+        end
+        if before and (before.team ~= p.team or before.bits ~= bits) then
+            Stats.Add("flagChanges")
+            Log.Limited("flag change", string.format("objectives: %s owner %d -> %d bits 0x%02x -> 0x%02x%s (%d inside)", p.name,
+                before.team, p.team, before.bits, bits, p.controlled and " (captured)" or "", p.insideCount))
+        end
+        lastState[p.key] = { team = p.team, bits = bits }
+    end
+end
+
+local function refresh()
+    local points = {}
+    local keys = {}
+    local iterator = EntityManager:GetIterator("ServerCapturePointEntity")
+    local entity = iterator:Next()
+    while entity do
+        local point = CapturePointEntity(entity)
+        local transform = point and point.transform
+        if transform then
+            local position = transform.trans
+            -- The game's flag name, else its flag id (some maps' names read empty), for the log lines.
+            local name = point.name
+            if type(name) ~= "string" or name == "" then
+                name = "flag#" .. tostring(point.flagId)
+            end
+            -- Identity across refreshes: the entity's id (handles are new each time; name and place aren't unique).
+            local key = point.uniqueId
+            if maxCapture[key] == nil then
+                maxCapture[key] = readMaxCapture(point)
+            end
+            local inside, insideCount = {}, 0
+            for _, player in ipairs(point.playersInside or {}) do
+                inside[player.id] = true
+                insideCount += 1
+            end
+            local p = {
+                key = key,
+                entity = point,
+                name = name,
+                position = position,
+                radius = point.radius,
+                team = point.team or 0,
+                controlled = point.isControlled == true,
+                captureEnabled = point.isCaptureEnabled == true,
+                enabled = point.isEnabled == true,
+                locked = point.isLocked == true,
+                contested = point.isContested == true,
+                flagLocation = point.flagLocation or 0,
+                maxCapture = maxCapture[key],
+                inside = inside,
+                insideCount = insideCount,
+            }
+            table.insert(points, p)
+            keys[key] = p
+        end
+        entity = iterator:Next()
+    end
+    list, byKey = points, keys
+    track(points)
+end
+
+-- Once per simulation tick, before the bots think.
+function Points.Update(deltaTime)
+    refreshTimer -= deltaTime
+    if refreshTimer > 0 then
+        return
+    end
+    refreshTimer = REFRESH
+    refresh()
+end
+
+-- The radius to use for a point (8 m when the game hasn't given one yet).
+function Points.Radius(p)
+    return (p.radius and p.radius > 1) and p.radius or 8.0
+end
+
+return Points
