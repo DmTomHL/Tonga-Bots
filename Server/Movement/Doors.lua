@@ -111,11 +111,17 @@ end
 -- The level's door nearest position within radius metres (flat, within 2.5 m of its height): its position, or nil
 -- (Airborne's walk onto a bomb in a hut goes through its door first).
 function Doors.Nearest(position, radius)
+    local info = Doors.NearestInfo(position, radius)
+    return info and info.position or nil
+end
+
+-- Full descriptor of the nearest door within radius metres on the same floor: { position, fx, fz, id }, or nil.
+function Doors.NearestInfo(position, radius)
     local best, bestDistance = nil, radius * radius
     for _, door in ipairs(doors) do
         local d = (door.position.x - position.x) ^ 2 + (door.position.z - position.z) ^ 2
         if d < bestDistance and math.abs(door.position.y - position.y) <= 2.5 then
-            best, bestDistance = door.position, d
+            best, bestDistance = door, d
         end
     end
     return best

@@ -10,6 +10,7 @@ local Water = require('Water')
 local Doors = require('Doors')
 local Windows = require('Windows')
 local BadGoals = require('BadGoals')
+local LocalNav = require('LocalNav')
 local Mcoms = require('../Objectives/Mcoms')
 local Config = require('../../Shared/Config')
 local Perf = require('../Perf')
@@ -22,9 +23,9 @@ end
 local OBSTACLE_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll,
     RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
 
--- Something low on the line from feet to point to vault over (fence, sandbags): waist-high blocked, clear at VAULT_CLEAR,
--- navmesh just past it. Returns the spot (feet height), the direction over it and its key; nil when there is none.
-local VAULT_CLEAR = 1.7
+-- Something low/medium on the line from feet to point to vault/mantle over (fence, sandbags, low wall up to ~2.0 m):
+-- waist- or chest-high blocked, clear at VAULT_CLEAR, navmesh just past it. Returns spot, direction, key; or nil.
+local VAULT_CLEAR = 2.05
 local function lowObstacleAcross(feet, point)
     local dx, dz = point.x - feet.x, point.z - feet.z
     local length = math.sqrt(dx * dx + dz * dz)
@@ -33,8 +34,9 @@ local function lowObstacleAcross(feet, point)
     end
     dx, dz = dx / length, dz / length
     local hit = RaycastManager:Raycast(feet + vector.create(0, 0.9, 0), vector.create(point.x, feet.y + 0.9, point.z), OBSTACLE_FLAGS)
+        or RaycastManager:Raycast(feet + vector.create(0, 1.45, 0), vector.create(point.x, feet.y + 1.45, point.z), OBSTACLE_FLAGS)
     if not hit then
-        return nil -- nothing waist-high: the detour is for something else
+        return nil -- nothing waist/chest-high: the detour is for something else
     end
     local at = hit.position
     local toHit = flatDistance(at, feet)
@@ -219,32 +221,35 @@ local LOW_OBSTACLE_VAULT = { width = 1.5, depth = 0.5, cosMax = math.cos(math.ra
 -- bots still take them. Steering's long-stuck window escape is separate.
 local SHORTCUTS = false
 
--- A path that detours round (via a door) where a window is straight: a waypoint under 14 m away but over twice that along
--- the path, with a window on the straight line - go through the window (the navmesh only links rooms by doorways).
+-- A path that detours round (via a door or street) where a window or vaultable wall/fence is straight ahead.
 local function considerWindow(bot, nav, feet)
-    if (not SHORTCUTS and not bot.passive) or bot.steer.windowTimer > 0 or bot.steer.water.swimming then
+    local calmShortcut = LocalNav.IsCalmForShortcut(bot)
+    local allowWindow = SHORTCUTS or bot.passive or calmShortcut
+    if (not allowWindow and not calmShortcut) or bot.steer.windowTimer > 0 or bot.steer.water.swimming then
         return
     end
     local path = nav.path
     local walked = flatDistance(feet, path[nav.index])
     local detours = 0
-    for j = nav.index, math.min(#path, nav.index + 8) do
+    for j = nav.index, math.min(#path, nav.index + 10) do
         if j > nav.index then
             walked += flatDistance(path[j - 1], path[j])
         end
         local point = path[j]
         local straight = flatDistance(feet, point)
-        if straight > 3 and straight < 14 and walked > straight * 2 + 6 and math.abs(point.y - feet.y) < 1.5 then
+        if straight > 2.2 and straight < 14 and walked > straight * 1.45 + 3.0 and math.abs(point.y - feet.y) < 1.8 then
             detours += 1
-            local wall, dx, dz, key, window = Windows.Across(feet, point)
-            if wall then
-                Steering.TakeWindow(bot, wall, dx, dz, key, window)
-                Stats.Add("windowShortcuts")
-                Log.Limited("window shortcut", string.format("%s: the path walks %.0f m round to a point %.0f m away - through the window at [%.1f, %.1f] instead",
-                    bot.name, walked, straight, wall.x, wall.z))
-                return
+            if allowWindow then
+                local wall, dx, dz, key, window = Windows.Across(feet, point)
+                if wall then
+                    Steering.TakeWindow(bot, wall, dx, dz, key, window)
+                    Stats.Add("windowShortcuts")
+                    Log.Limited("window shortcut", string.format("%s: the path walks %.0f m round to a point %.0f m away - through the window at [%.1f, %.1f] instead",
+                        bot.name, walked, straight, wall.x, wall.z))
+                    return
+                end
             end
-            -- No window: something low to vault over on the straight line (a fence, railing, sandbags, furniture).
+            -- Something vaultable on the straight line (a fence, railing, sandbags, low/mid wall up to ~2.0 m).
             local spot, vx, vz, key = lowObstacleAcross(feet, point)
             if spot then
                 Steering.TakeWindow(bot, spot, vx, vz, key, LOW_OBSTACLE_VAULT)
@@ -334,6 +339,7 @@ end
 -- Level:Loaded: the last level's wall marks (TONGA clears its own with the level).
 function Navigator.ResetMarks()
     recentMarks = {}
+    LocalNav.Reset()
 end
 
 function Navigator.Reset(bot)
@@ -385,6 +391,9 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints)
             end
             if #nav.path > 0 then
                 considerWindow(bot, nav, feet)
+            end
+            if #nav.path >= 3 and state == "ready" and not nav.requestMoving then
+                LocalNav.PublishSquadPath(bot, goal, nav.path)
             end
         else
             nav.path = {}
@@ -509,27 +518,44 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     local emptyRetry = #nav.path == 0 and nav.retryTimer <= 0
     local throttled = #nav.path > 0 and not nav.stuck and nav.requestCooldown > 0
     if nav.request == 0 and not throttled and (goalMoved or nav.stuck or emptyRetry) then
-        Stats.Add(nav.stuck and "repathStuck" or goalMoved and "repathGoalMoved" or "repathRetry")
-        nav.requestCooldown = 1.5
-        -- Slightly off the navmesh: search from the nearest navmesh point at the bot's level (from the bot's own spot
-        -- the search fails, and it would walk straight at the goal).
-        local from = feet
-        local onMesh = Navigator.NearestMeshAtLevel(feet)
-        if onMesh and flatDistance(onMesh, feet) > 0.5 then
-            from = onMesh
-            Stats.Add("pathsFromNearestMesh")
+        -- Try reusing a fresh same-objective squad corridor before issuing a redundant NavMesh search.
+        local reusedPath, reusedIdx = nil, nil
+        if not moving and not nav.stuck and goalDistance > 10 then
+            reusedPath, reusedIdx = LocalNav.TryReuseSquadPath(bot, feet, goal)
         end
-        nav.request = NavMesh:RequestPath(from, goal, math.random(1, 1073741823))
-        nav.requestFrom = from
-        nav.goal = goal
-        nav.requestMoving = moving == true
-        nav.stuck = false
-        -- A goal that only shifted keeps the old path until the new one comes; one somewhere else drops it.
-        if goalMoved and (not nav.goalBefore or flatDistance(goal, nav.goalBefore) > 20) then
-            nav.path = {}
+        if reusedPath then
+            nav.path = reusedPath
+            nav.index = reusedIdx
+            nav.requestFrom = feet
+            nav.goal = goal
+            nav.goalBefore = goal
+            nav.requestCooldown = 1.5
+            nav.waitTimer = 0
+            nav.failed = 0
+            nav.stuck = false
+        else
+            Stats.Add(nav.stuck and "repathStuck" or goalMoved and "repathGoalMoved" or "repathRetry")
+            nav.requestCooldown = 1.5
+            -- Slightly off the navmesh: search from the nearest navmesh point at the bot's level (from the bot's own spot
+            -- the search fails, and it would walk straight at the goal).
+            local from = feet
+            local onMesh = Navigator.NearestMeshAtLevel(feet)
+            if onMesh and flatDistance(onMesh, feet) > 0.5 then
+                from = onMesh
+                Stats.Add("pathsFromNearestMesh")
+            end
+            nav.request = NavMesh:RequestPath(from, goal, math.random(1, 1073741823))
+            nav.requestFrom = from
+            nav.goal = goal
+            nav.requestMoving = moving == true
+            nav.stuck = false
+            -- A goal that only shifted keeps the old path until the new one comes; one somewhere else drops it.
+            if goalMoved and (not nav.goalBefore or flatDistance(goal, nav.goalBefore) > 20) then
+                nav.path = {}
+            end
+            nav.goalBefore = goal
+            nav.waitTimer = 0
         end
-        nav.goalBefore = goal
-        nav.waitTimer = 0
     end
 
     local steerGoal
@@ -593,22 +619,20 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         nav.doorExit = nil
     end
 
-    -- Advance past waypoints reached (within 1.6 m, or its lane point) or passed (near it and already closer to the next
-    -- one than it is - no circling back; only near it, so a U-shaped corner is kept).
-    while nav.index < #nav.path do
-        local current, nextPoint = nav.path[nav.index], nav.path[nav.index + 1]
-        local toCurrent = flatDistance(current, feet)
-        local reached = toCurrent < WAYPOINT_REACH
-            or (nav.laneTarget and nav.laneIndex == nav.index and nav.lanePath == nav.path and flatDistance(nav.laneTarget, feet) < WAYPOINT_REACH)
-        local passed = toCurrent < 4 and flatDistance(nextPoint, feet) < flatDistance(nextPoint, current)
-        if not reached and not passed then
-            break
-        end
-        nav.index += 1
+    -- Floor-locked monotonic waypoint advancement: never skip an upper/lower story waypoint just because flat 2D
+    -- distance is small (Operation Underground, Rotterdam, Devastation).
+    LocalNav.AdvanceFloorLockedCursor(nav, feet, WAYPOINT_REACH)
+
+    -- Periodically scan ahead en-route (2 Hz) for fence/sandbag/window shortcuts instead of checking only once when
+    -- the path first arrived 30 m ago.
+    nav.shortcutScanTimer = (nav.shortcutScanTimer or 0) - deltaTime
+    if nav.shortcutScanTimer <= 0 and nav.index < #nav.path then
+        nav.shortcutScanTimer = 0.50
+        considerWindow(bot, nav, feet)
     end
 
     local waypoint = nav.path[nav.index]
-    if nav.index == #nav.path and flatDistance(waypoint, feet) < WAYPOINT_REACH then
+    if nav.index == #nav.path and flatDistance(waypoint, feet) < WAYPOINT_REACH and math.abs(waypoint.y - feet.y) <= 1.85 then
         -- End of a (partial) path: straight for the goal, and a new path soon.
         nav.path = {}
         bot.steer.steerGoalY = goal.y
@@ -625,7 +649,7 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     bot.steer.steerGoalY = waypoint.y
 
     updateLane(nav, waypoint)
-    steerGoal = nav.laneTarget or waypoint
+    steerGoal = LocalNav.CornerLeadTarget(nav, feet, nav.laneTarget or waypoint)
     Steering.Steer(bot, transform, steerGoal, deltaTime, allowSprint, NavMesh:IsAvailable())
 end
 

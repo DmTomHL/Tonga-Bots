@@ -5,6 +5,7 @@ local Config = require('../Shared/Config')
 local Log = require('Log')
 local Stats = require('Stats')
 local Steering = require('Movement/Steering')
+local LocalNav = require('Movement/LocalNav')
 local Navigator = require('Movement/Navigator')
 local Bounds = require('Movement/Bounds')
 local Combat = require('Combat/Combat')
@@ -342,12 +343,12 @@ function Bot:Update(deltaTime, soldier, alive)
     Perf.Stop("inputPose", start)
 end
 
--- Personal space, after all movement: within 1.4 m of another soldier strafe away; with someone in front only one eases
--- off (humans never yield; between bots the lower id does), and under 0.9 m it steps back. Obstacle probes skip soldiers.
-local PERSONAL_SPACE = 1.4
+-- Context-aware personal space (1.35 m doorways, 2.5 m streets, 3.2 m live fire lines) to stop urban clumping and
+-- teammate line-of-fire blocking without jamming narrow doors.
 function Bot:ApplySeparation(transform, alive)
     local feet = transform.trans
     local myId = self.player.id
+    local space = LocalNav.SeparationRadius(self, feet)
     local pushX, pushZ, nearest, yieldAhead = 0, 0, math.huge, false
     for _, other in ipairs(alive) do
         local p = other.position
@@ -355,8 +356,8 @@ function Bot:ApplySeparation(transform, alive)
             local dx, dz = feet.x - p.x, feet.z - p.z
             local d = math.sqrt(dx * dx + dz * dz)
             nearest = math.min(nearest, d)
-            if d > 1e-3 and d < PERSONAL_SPACE then
-                local strength = (PERSONAL_SPACE - d) / PERSONAL_SPACE
+            if d > 1e-3 and d < space then
+                local strength = (space - d) / space
                 pushX += dx / d * strength
                 pushZ += dz / d * strength
                 if other.player.onlineId ~= 0 or myId < other.id then
@@ -373,11 +374,15 @@ function Bot:ApplySeparation(transform, alive)
     local move = self.move
     local alongRight = -(pushX * r.x + pushZ * r.z) / rowR
     local alongForward = (pushX * f.x + pushZ * f.z) / rowF
-    move.strafe = math.clamp(move.strafe + alongRight * 2.0, -1, 1)
+    local strafeGain = space > 2.0 and 1.35 or 2.0
+    move.strafe = math.clamp(move.strafe + alongRight * strafeGain, -1, 1)
     Stats.Add("separationTicks")
+    if space > 2.0 then
+        Stats.Add("navAntiClumpPushes")
+    end
     self.separationYield = alongForward < 0 and yieldAhead and Clock.now or self.separationYield
-    if alongForward < 0 and yieldAhead then
-        move.forward = math.max(move.forward + alongForward * 2.0, 0) -- someone in front: ease off
+    if alongForward < 0 and yieldAhead and nearest < 1.6 then
+        move.forward = math.max(move.forward + alongForward * 2.0, 0) -- someone right in front: ease off
         if nearest < 0.9 then
             move.forward = -0.5 -- body to body: step back to make room (a sidestep alone does nothing in a doorway)
         end
@@ -464,7 +469,7 @@ function Bot:IsCalm()
         and combat.suppression <= 0.1 and not (self.grenades and self.grenades.timer > 0)
         and not (self.supplies and self.supplies.action) and not (self.revive and self.revive.started)
         and not (self.antiTank and (self.antiTank.rocket or self.antiTank.lunge or self.antiTank.mine))
-        and steer.windowTimer <= 0 and steer.dropVaultTimer <= 0 and not steer.water.swimming and not self.passive
+        and steer.windowTimer <= 0 and steer.dropVaultTimer <= 0 and (steer.vaultHoldTimer or 0) <= 0 and not steer.water.swimming and not self.passive
         and not (self.drive and self.drive.phase == "driving")
 end
 

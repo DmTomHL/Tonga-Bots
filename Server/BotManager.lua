@@ -80,6 +80,9 @@ local SUMMARY_ORDER = { "bots", "alive", "botsMadeRoom", "botsRefilled", "spawns
     "movingTicks", "pathsReady", "pathsPartial", "pathsFailed", "pathsStale", "pathWaitTicks",
     "repathGoalMoved", "repathStuck", "repathRetry", "stuckMoves", "longStucks", "ledgeJumps", "dropHops", "backtracks",
     "obstacleBlocks", "chokepointBlocks", "obstaclesLifted", "roamArrivals", "sprintTicks", "sprintAllowedTicks", "jumps",
+    "navDoorAligns", "navTrafficYields", "navDoorBlocksAvoided", "navSquadPathsReused", "navOrcaYields", "navFloorLocks",
+    "navSmartVaults", "navHighMantles", "navVaultFailed",
+    "navAntiClumpPushes",
     "badGoals", "goalsUnreachableByPath", "goalsOffBad", "badGoalsNoMove", "badGoalHolds",
     -- Objectives (Objectives/*): flags, the director, Rush's MCOMs, sectors.
     "objectiveTicks", "attackChoices", "defendChoices", "directorChoices", "directorAssignments", "flagRescues", "flagChanges",

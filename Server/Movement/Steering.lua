@@ -9,6 +9,7 @@ local Water = require('Water')
 local Doors = require('Doors')
 local Windows = require('Windows')
 local BadGoals = require('BadGoals')
+local LocalNav = require('LocalNav')
 
 local Steering = {}
 
@@ -125,6 +126,9 @@ function Steering.NewState()
         windowInfo = nil,       -- the level's window volume (Windows.lua: width, depth, cosMax); nil for one found by rays
         dropVaultTimer = 0.0,   -- > 0: long-stuck above a lower navmesh waypoint - straight at it, vaulting
         dropVaultFromY = 0.0,   -- ... the height it started at (down 0.6 m+: it got over)
+        vaultHoldTimer = 0.0,   -- > 0: holding EIAJump+EIAVault briefly so Frostbite enters mantle reliably
+        vaultCommit = nil,      -- tracks progress after a smart vault to avoid re-jumping unvaultable props
+        vaultFailed = nil,      -- per-cell cooldown table for failed smart vaults
     }
 end
 
@@ -169,6 +173,12 @@ local function noteLongStuck(bot, feet, dx, dz)
         BadGoals.Note(goal)
     end
     local at = feet + vector.create(dx * 2.5, 0, dz * 2.5)
+    -- Never poison an interactive doorway as a 10-minute solid obstacle.
+    if Doors.Near(feet, 2.0) or Doors.Near(at, 2.0) then
+        Stats.Add("navDoorBlocksAvoided")
+        bot.nav.stuck = true
+        return
+    end
     -- (Near an MCOM too: without a mark every re-plan leads back into the same wedge.)
     bot.nav.stuck = true
     -- By the water an obstacle mark would lift the water's own block with it: a hard block there instead.
@@ -253,8 +263,17 @@ end
 -- detour (with a jump); block the cell ahead for paths; three windows at one spot is a long stuck.
 local function checkStuck(bot, state, feet, dx, dz, distance, trustPath)
     if state.progressMark and flatDistance(feet, state.progressMark) < STUCK_DISTANCE then
-        local ledge = probeBlocked(feet, dx, dz, KNEE_HEIGHT, 1.0) and not probeBlocked(feet, dx, dz, CHEST_HEIGHT, 1.2)
         local goalDy = state.steerGoalY and state.steerGoalY - feet.y or 0
+        local stuckKind, yieldSide = LocalNav.ClassifyStuck(bot, feet, dx, dz, goalDy)
+        if stuckKind == "traffic" then
+            -- Friendly soldier ahead in a corridor or doorway: sidestep cleanly without poisoning the NavMesh.
+            state.detourYaw = yieldSide * 0.95
+            state.detourTimer = 0.85
+            state.progressMark = feet
+            state.progressTimer = STUCK_PERIOD
+            return
+        end
+        local ledge = probeBlocked(feet, dx, dz, KNEE_HEIGHT, 1.0) and not probeBlocked(feet, dx, dz, CHEST_HEIGHT, 1.2)
         local dropHop = not ledge and goalDy < -0.4 and not probeBlocked(feet, dx, dz, KNEE_HEIGHT, 1.0)
             and not probeBlocked(feet, dx, dz, CHEST_HEIGHT, 1.2)
         if dropHop then
@@ -276,7 +295,9 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath)
             end
         end
         bot.nav.stuck = true
-        NavMesh:MarkBlocked(feet + vector.create(dx * 1.5, 0, dz * 1.5), 1.0, 20)
+        if stuckKind == "blocked" then
+            NavMesh:MarkBlocked(feet + vector.create(dx * 1.5, 0, dz * 1.5), 1.0, 20)
+        end
         Stats.Add("stuckMoves")
         -- Caught on an open gate's leaf, perhaps: the door step (Steering.DoorStep, after all movement) closes it and
         -- reopens it the other way.
@@ -521,6 +542,11 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
         end
     end
 
+    local doorAlignActive = false
+    if not exit and not windowMode and not backtracking and state.dropVaultTimer <= 0 then
+        goalX, goalZ, doorAlignActive = LocalNav.DoorCenterlineTarget(feet, goalX, goalZ, state.steerGoalY)
+    end
+
     local dx, dz = goalX - feet.x, goalZ - feet.z
     local distance = math.sqrt(dx * dx + dz * dz)
     if distance < 0.5 then
@@ -551,13 +577,28 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
     end
 
     state.water.holdTime = 0
+    LocalNav.TickVaultState(state, feet, deltaTime)
 
     -- (No "climb step" block for tall path steps: it closed real ways up. The stuck handling jumps them.)
 
+    -- Multi-band smart vault check runs BEFORE CHEST_HEIGHT detour so 1.2-1.6 m sandbags/fences and 1.6-2.05 m
+    -- high mantles are squared up and vaulted instead of triggering a sideways detour.
+    local smartVaultKind = nil
+    if not exit and not windowMode and not backtracking and state.dropVaultTimer <= 0 and state.detourTimer <= 0
+        and (state.vaultHoldTimer or 0) <= 0 and state.jumpCooldown <= 0 then
+        smartVaultKind = LocalNav.AnalyzeVault(
+            state, feet, dx, dz, state.steerGoalY, trustPath,
+            function(h, len) return cachedProbe(state, feet, dx, dz, h, len) end,
+            anyHit,
+            hasHeadroom
+        )
+    end
+    local vaultHolding = (state.vaultHoldTimer or 0) > 0
+
     -- Keep a detour going for its duration, otherwise check the straight line.
     local probeLength = trustPath and 1.2 or PROBE_LENGTH
-    if exit or windowMode or state.dropVaultTimer > 0 then
-        state.detourTimer = 0 -- straight at the ledge / the opening / over to the lower waypoint
+    if exit or windowMode or state.dropVaultTimer > 0 or smartVaultKind or vaultHolding then
+        state.detourTimer = 0 -- straight at the ledge / the opening / over to the lower waypoint / smart vault
     elseif backtracking then
         state.detourTimer = 0
     elseif state.detourTimer > 0 then
@@ -572,6 +613,17 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
                 dx, dz = tx, tz
                 break
             end
+        end
+    end
+
+    local yieldSpeedScale = 1.0
+    if not exit and not windowMode and not backtracking and state.dropVaultTimer <= 0 and state.detourTimer <= 0
+        and not smartVaultKind and not vaultHolding then
+        local nearDoor = doorAlignActive or Doors.Near(feet, 2.2)
+        local ydx, ydz, yielded, yscale = LocalNav.ApplyFriendlyYield(bot, feet, dx, dz, nearDoor)
+        if yielded and not probeBlocked(feet, ydx, ydz, CHEST_HEIGHT, math.min(probeLength, 1.1)) then
+            dx, dz = ydx, ydz
+            yieldSpeedScale = yscale
         end
     end
 
@@ -616,11 +668,13 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
             -- A window found by rays (the long-stuck escape): press within 1.3 m of the wall, facing along it.
             if math.sqrt(ox * ox + oz * oz) < 1.3 and along > 0.7 and state.jumpCooldown <= 0 then
                 move.jump = true
+                state.vaultHoldTimer = 0.20
                 state.jumpCooldown = 1.0
                 Stats.Add("windowVaults")
             end
-        elseif ahead > 0.1 and ahead < 0.95 and offLine < allowed - 0.03 and along > cosMax + 0.05 and state.jumpCooldown <= 0 then
+        elseif ahead > 0.1 and ahead < 1.10 and offLine < allowed - 0.03 and along > cosMax + 0.03 and state.jumpCooldown <= 0 then
             move.jump = true
+            state.vaultHoldTimer = 0.20
             state.jumpCooldown = 1.0
             Stats.Add("windowVaults")
             bot.windowVaults = (bot.windowVaults or 0) + 1
@@ -640,8 +694,19 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
             move.jump = true
             state.jumpCooldown = 1.0
         end
+    elseif vaultHolding then
+        -- Sustain EIAJump+EIAVault briefly (~0.20 s) while pushing forward so Frostbite's mantle catches cleanly.
+        move.jump = true
+    elseif smartVaultKind then
+        -- Square up toward the obstacle before pressing vault so we don't burn cooldown on a sideways plain jump.
+        if facing >= LocalNav.VaultAlignCos() and state.jumpCooldown <= 0 then
+            LocalNav.BeginVault(state, feet, dx, dz, smartVaultKind)
+            move.jump = true
+            Stats.Add("vaults")
+            bot.vaults = (bot.vaults or 0) + 1
+        end
     -- (Through cachedProbe: every tick for every walking bot is costly.)
-    elseif state.jumpCooldown <= 0 and cachedProbe(state, feet, dx, dz, 0.9, 0.9) and not cachedProbe(state, feet, dx, dz, 1.6, 1.0) then
+    elseif state.jumpCooldown <= 0 and facing >= 0.72 and cachedProbe(state, feet, dx, dz, 0.9, 0.9) and not cachedProbe(state, feet, dx, dz, 1.6, 1.0) then
         -- Vault a low obstacle (blocked at 0.9 m, clear at 1.6 m) with ground 1.8 m past it and headroom. On a path whose
         -- next point is lower, the landing may go down to that point's height (+0.6 m, at most 6 m).
         local pathDrop = trustPath and steerGoalY and feet.y - steerGoalY or 0
@@ -660,26 +725,33 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
             state.jumpCooldown = 0.5
         end
     end
-    move.forward = facing > 0.5 and 1.0 or 0.35 -- slow down while turning hard
-    -- Close to the point and not lined up: turn first, at no less than half speed and for at most 0.8 s (circling a
-    -- waypoint at full speed, or crawling for seconds, both happened).
-    if distance < 4 and facing < 0.9 and state.turnSlowTime < 0.8 then
-        move.forward = math.max(0.5, facing)
+    move.forward = (facing > 0.5 and 1.0 or 0.35) * yieldSpeedScale -- slow down while turning hard or yielding at doors
+    if vaultHolding then
+        move.forward = 1.0
+    elseif smartVaultKind and facing < LocalNav.VaultAlignCos() then
+        move.forward = 0.45
+    end
+    -- Close to the point and not lined up: turn first, at no less than half speed and for at most 0.8 s.
+    if distance < 3.5 and facing < 0.78 and state.turnSlowTime < 0.6 then
+        move.forward = math.max(0.55, facing)
         state.turnSlowTime += deltaTime
-    elseif facing >= 0.9 or distance >= 4 then
+    elseif facing >= 0.78 or distance >= 3.5 then
         state.turnSlowTime = 0
     end
 
-    -- Sprint with hysteresis, on what is left of the walk (along the path when on one).
+    -- Sprint with responsive hysteresis: keep bots moving energetically through streets & objectives instead of
+    -- jogging slowly every time an objective script passes allowSprint=false at 15-30 m or after a mild corner.
     local runDistance = math.max(distance, state.sprintRunDistance)
     state.sprintRunDistance = -1
-    if not allowSprint or facing < 0.6 or runDistance < 6 then
+    local engagedVisible = bot.combat ~= nil and bot.combat.targetVisible == true
+    local wantSprint = allowSprint or (not engagedVisible and runDistance > 5.5 and not backtracking)
+    if not wantSprint or facing < 0.50 or runDistance < 3.0 then
         state.sprinting = false
-    elseif facing > 0.9 and runDistance > 12 then
+    elseif facing > 0.78 and runDistance > 5.5 then
         state.sprinting = true
     end
     move.sprint = state.sprinting
-    if allowSprint then
+    if wantSprint then
         Stats.Add("sprintAllowedTicks")
         if state.sprinting then
             Stats.Add("sprintTicks")
@@ -710,6 +782,8 @@ function Steering.Reset(bot)
         return
     end
     state.dropVaultTimer = 0.0
+    state.vaultHoldTimer = 0.0
+    state.vaultCommit = nil
     state.viewYawKnown = false
 end
 
