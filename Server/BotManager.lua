@@ -526,6 +526,15 @@ function BotManager.StopAutoBots()
     autoBotTimer, autoBotsAdded = nil, false
 end
 
+-- Raise the maintained bot count to `n` (capped at MaxBots), so room-for-humans keeps bots an admin added with
+-- "!bots add" instead of trimming back to the mode's count. Without this, adding past the mode's player count made
+-- the extra bots leave one a second.
+function BotManager.RaiseTarget(n)
+    autoBotCount = math.min(math.max(autoBotCount, n), Config.MaxBots)
+    autoBotsAdded = true
+    return autoBotCount
+end
+
 -- Takes one bot off the server (as RemoveAll, for one).
 local function removeBot(bot)
     letGo(bot)

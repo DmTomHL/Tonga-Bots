@@ -159,7 +159,9 @@ function commands.add(player, args)
         return
     end
     local made = BotManager.Add(math.min(count, Config.MaxBots), team)
-    reply(player, string.format("%d bot(s) added", made))
+    -- Keep them: raise the maintained count so room-for-humans doesn't trim the ones just added.
+    local target = BotManager.RaiseTarget(#BotManager.GetBots())
+    reply(player, string.format("%d bot(s) added - keeping up to %d", made, target))
 end
 
 function commands.kickall(player)
