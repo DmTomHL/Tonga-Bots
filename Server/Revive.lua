@@ -148,8 +148,9 @@ function Revive.Assign(bots, alive, deltaTime)
             local target = downed[r.id]
             local me = bot:Soldier() and Perception.Find(alive, bot.player.id)
             if not me then
-                -- The reviver died or went down: end a started revive as failed.
-                if r.started and r.soldier.isValid then
+                -- The reviver died or went down: end a started direct revive as failed. The game cancels its own
+                -- interaction (native revive), and a player's health state is never ours to drive.
+                if r.direct and r.started and r.soldier.isValid then
                     r.soldier:EndRevive(false)
                 end
                 bot.revive = nil
@@ -246,7 +247,7 @@ function Revive.Assign(bots, alive, deltaTime)
                 best.revive = {
                     id = id, name = target.player.name, soldier = target.soldier, position = target.position,
                     started = false, elapsed = 0.0, tryTimer = 0.0, refusals = 0, retries = 0, best = nil, stall = 0.0,
-                    medic = bestMedic, direct = false,
+                    medic = bestMedic, direct = false, human = item.human,
                 }
                 incoming[id] = best.name
                 Stats.Add(bestMedic and "reviveAssignedMedic" or "reviveAssignedSquad")
@@ -312,6 +313,11 @@ function Revive.Update(bot, soldier, transform, deltaTime)
             Stats.Add(type == 1 and "revivesStartedMedic" or "revivesStartedSquad")
             Log.Limited("revive start", string.format("%s reviving %s - %s revive, %.1f m away", bot.name, r.name,
                 type == 1 and "medic" or "squad", distance))
+        elseif r.human then
+            -- Never drive a player's health state directly (it leaves them stuck in man-down); leave them for the
+            -- game's own revive from someone else.
+            Stats.Add("reviveRefusals")
+            drop(bot, "the game refused to revive a player", true)
         else
             Stats.Add("reviveRefusals")
             beginDirect(bot, r, "the game refused", distance)
@@ -326,7 +332,15 @@ function Revive.Update(bot, soldier, transform, deltaTime)
                 bot.revive = nil
                 return false
             end
-            if r.elapsed > 1.0 and target.isInteractiveManDown then
+            if r.human then
+                -- A player: only the game's own revive, never the direct health-state path (it leaves them stuck
+                -- down). Give the interaction its full window; if it never takes, let the player be.
+                if r.timer <= 0 then
+                    Stats.Add("reviveTimeouts")
+                    drop(bot, "the game's revive of a player didn't complete in time")
+                    return false
+                end
+            elseif r.elapsed > 1.0 and target.isInteractiveManDown then
                 Stats.Add("reviveDirectAfterNative")
                 beginDirect(bot, r, "the game's revive didn't take", distance)
             elseif r.timer <= 0 then
