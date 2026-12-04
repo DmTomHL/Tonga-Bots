@@ -509,15 +509,25 @@ local function humansByTeam()
     return counts, counts[1] + counts[2]
 end
 
--- Adds bots up to the automatic count, balanced over the teams; with Config.BotsMakeRoomForHumans humans count towards it.
+-- Bots created in one tick. More than a handful appearing at once floods joining clients with create-messages and
+-- crashed a tester's game (31 bots at once on TeamDeathMatch); creation spreads over ticks instead. The respawn timer
+-- still staggers where they spawn. shortcut: "!bots add <n>" (admin) still creates n at once; route it here if that bites.
+local CREATE_PER_BATCH = 4
+
+-- Adds bots up to the automatic count, balanced over the teams, a batch per call; with Config.BotsMakeRoomForHumans
+-- humans count towards it. Re-arms the auto-bot timer until the target is reached so creation spreads over ticks.
 local function addAutoBots()
     autoBotsAdded = true
     local humans = humansByTeam()
-    local count = autoBotCount - #bots - (Config.BotsMakeRoomForHumans and humans[1] + humans[2] or 0)
+    local target = math.min(autoBotCount - (Config.BotsMakeRoomForHumans and humans[1] + humans[2] or 0), Config.MaxBots)
+    local count = math.min(target - #bots, CREATE_PER_BATCH)
     if count > 0 then
         local made, first, second = BotManager.Add(count)
         Log.Notice(string.format("automatic bots: %d added (%d to team 1, %d to team 2; humans team 1 %d, team 2 %d)", made,
             first, second, humans[1], humans[2]))
+    end
+    if #bots < target then
+        autoBotTimer = 0.2 -- more to add: come back next tick
     end
 end
 
