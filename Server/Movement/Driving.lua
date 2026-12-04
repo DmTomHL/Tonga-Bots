@@ -1316,7 +1316,7 @@ function man(bot, deltaTime, alive)
     if not why and bot.player.inVehicle then
         local gunStart = Perf.Start()
         local towable = towableType(v.type)
-        local _, _, target = TankGun.Update(bot, v, alive, deltaTime, not towable)
+        local _, _, target = TankGun.Update(bot, v, alive, deltaTime, not towable, true)
         -- (A gunner on a built emplacement can read kilometres from the gun and die as a deserter: log the jump.)
         local soldier = bot.player.soldier
         local at = soldier and soldier.worldTransform and soldier.worldTransform.trans

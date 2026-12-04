@@ -349,7 +349,9 @@ end
 -- Each think of a crew: the driver of an armoured vehicle (its main gun), or a rider (gunner = true: the seat's MG).
 -- Sets the gun's aim and the fire key. Returns stop, turn - the driver stands for this target (turn: the hull's steering
 -- toward it, when the gun can't reach it in elevation), and target (the table, or nil).
-function TankGun.Update(bot, v, alive, deltaTime, gunner)
+-- fixedMount: the seat is a stationary emplacement (MG / AA / AT gun post), not a vehicle seat. Its seat.forward IS the
+-- gun the bot is turning, so aiming relative to it feeds back on itself and jitters; aim relative to the fixed base instead.
+function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
     local g = stateOf(bot)
     local mainGun = not gunner
     local seat = bot.player.seatTransform
@@ -407,8 +409,9 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner)
         if not target then
             return false, 0, nil
         end
-        -- The aim sent directly: hull-relative (the seat's forward is the hull's), 0 = the hull's front, yaw sign -1.
-        local forward = seat and seat.forward or v.forward
+        -- The aim sent directly: hull-relative, 0 = the hull's front, yaw sign -1. On a vehicle seat the seat's forward is
+        -- the hull's; on a fixed emplacement it's the moving gun, so use the base (v.forward), which doesn't turn with the aim.
+        local forward = (fixedMount and v.forward) or (seat and seat.forward) or v.forward
         local length = math.sqrt(forward.x ^ 2 + forward.z ^ 2)
         if length < 1e-3 then
             return false, 0, target
