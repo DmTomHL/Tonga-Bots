@@ -351,7 +351,23 @@ end
 -- Where the bot heads this tick, for Targeting's "gunfire toward the objective" (its spot, else the flag).
 function Conquest.Hint(bot, p)
     local flag = bot.objective.flag
-    return (flag.goalFor == p.key and flag.goal) or p.position
+    local center = (flag.goalFor == p.key and flag.goal) or p.position
+    -- Spread bots across the capture zone instead of stacking on its centre (Breakthrough funnels every attacker onto
+    -- one objective, so they pile up). A stable per-bot offset inside the radius, snapped to the navmesh and cached per
+    -- objective; still well within the zone so they capture. Tiny zones keep the centre.
+    local spread = math.min(Points.Radius(p) * 0.6, 7.0)
+    if spread < 2.0 then
+        return center
+    end
+    local o = bot.objective
+    if o.captureKey ~= p.key or not o.captureSpot then
+        local id = bot.player.id
+        local angle = (id * 2.39996) % (2 * math.pi)
+        local dist = spread * (0.35 + (id * 0.618 % 1) * 0.65)
+        local spot = vector.create(center.x + math.cos(angle) * dist, center.y, center.z + math.sin(angle) * dist)
+        o.captureSpot, o.captureKey = NavMesh:Snap(spot) or center, p.key
+    end
+    return o.captureSpot
 end
 
 -- A support spot just outside a full flag, not one another bot took in the last 15 s.
