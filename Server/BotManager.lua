@@ -867,6 +867,15 @@ function BotManager.OnPlayerLeft(player)
         end
     end
     indexBots()
+    -- A human leaving with none left (and bots set to wait for a human): clear the bots and re-arm, so they come back
+    -- when a human rejoins. Without this they linger on the server's player list - a listen host back at the menu keeps
+    -- its server up, so the bots from the match stay there.
+    if player.onlineId ~= 0 and Config.AutoBotsWaitForHuman and #bots > 0 and not BotManager.HumanPresent() then
+        Log.Notice("last human left - clearing bots until one returns")
+        BotManager.RemoveAll()
+        autoBotTimer = autoBotCount > 0 and Config.AutoBotDelay or nil
+        autoBotsAdded = false
+    end
 end
 
 return BotManager
