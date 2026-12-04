@@ -116,6 +116,11 @@ local function randomLook(kit, seed)
     end
     seed = (mul32(seed, 2654435761) + 1) % 4294967296
     local character = items[seed % #items + 1].Character
+    if not character then
+        -- Some CharacterList items have no Character asset (unresolved for this team/faction, e.g. "!bots add <n> <team>"):
+        -- a default look instead of indexing nil every tick and never finishing the loadout.
+        return {}
+    end
     local visual = { character.UnlockData }
     for _, slot in ipairs(character.Slots or {}) do
         local options = {}
