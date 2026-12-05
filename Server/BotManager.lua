@@ -512,31 +512,50 @@ local function humansByTeam()
     return counts, counts[1] + counts[2]
 end
 
--- Bots created in one tick. More than a handful appearing at once floods joining clients with create-messages and
--- crashed a tester's game (31 bots at once on TeamDeathMatch); creation spreads over ticks instead. The respawn timer
--- still staggers where they spawn. shortcut: "!bots add <n>" (admin) still creates n at once; route it here if that bites.
-local CREATE_PER_BATCH = 4
+-- Bots join one at a time, CREATE_EVERY s apart, on every path (automatic, room for humans, "!bots add"), as BF1's bot
+-- DLL does (one per 6 ticks). Several in one tick flood joining clients with create-messages: 31 at once crashed a
+-- tester's game on TeamDeathMatch, and 4 a tick still crashed players.
+local CREATE_EVERY = 0.2
+local nextCreate = 0.0
 
--- Adds bots up to the automatic count, balanced over the teams, a batch per call; with Config.BotsMakeRoomForHumans
--- humans count towards it. Re-arms the auto-bot timer until the target is reached so creation spreads over ticks.
+-- Creates one bot (on `team`, or balanced) unless one was created less than CREATE_EVERY s ago. Returns how many.
+local function createPaced(team)
+    if Clock.now < nextCreate then
+        return 0
+    end
+    nextCreate = Clock.now + CREATE_EVERY
+    return (BotManager.Add(1, team))
+end
+
+-- "!bots add": the teams (false = balanced) of bots still to create, one at a time.
+local addQueue = {}
+
+function BotManager.QueueAdd(count, team)
+    for _ = 1, count do
+        table.insert(addQueue, team or false)
+    end
+end
+
+-- Adds bots up to the automatic count, balanced over the teams, one per call; with Config.BotsMakeRoomForHumans
+-- humans count towards it. Re-arms the auto-bot timer until the target is reached.
 local function addAutoBots()
     autoBotsAdded = true
     local humans = humansByTeam()
     local target = math.min(autoBotCount - (Config.BotsMakeRoomForHumans and humans[1] + humans[2] or 0), Config.MaxBots)
-    local count = math.min(target - #bots, CREATE_PER_BATCH)
-    if count > 0 then
-        local made, first, second = BotManager.Add(count)
-        Log.Notice(string.format("automatic bots: %d added (%d to team 1, %d to team 2; humans team 1 %d, team 2 %d)", made,
-            first, second, humans[1], humans[2]))
+    if #bots < target then
+        createPaced(nil)
     end
     if #bots < target then
-        autoBotTimer = 0.2 -- more to add: come back next tick
+        autoBotTimer = CREATE_EVERY -- more to add
+    elseif target > 0 then
+        Log.Notice(string.format("automatic bots: %d in (humans team 1 %d, team 2 %d)", #bots, humans[1], humans[2]))
     end
 end
 
--- "!bots kickall": no automatic bots and no room-for-humans changes until the next level.
+-- "!bots kickall": no automatic bots, none still queued and no room-for-humans changes until the next level.
 function BotManager.StopAutoBots()
     autoBotTimer, autoBotsAdded = nil, false
+    addQueue = {}
 end
 
 -- Raise the maintained bot count to `n` (capped at MaxBots), so room-for-humans keeps bots an admin added with
@@ -619,7 +638,7 @@ local function makeRoomForHumans(deltaTime)
             end
             return
         elseif over < 0 and #bots < Config.MaxBots then
-            local made = BotManager.Add(1, team)
+            local made = createPaced(team)
             Stats.Add("botsRefilled")
             Log.Info(string.format("room for humans: team %d has %d humans and %d bots (its share %d) - %d bot added",
                 team, humans[team], botCounts[team], share[team], made))
@@ -677,6 +696,13 @@ function BotManager.OnEngineUpdate(deltaTime)
                 end
                 autoBotTimer = 1.0
             end
+        end
+    end
+    if #addQueue > 0 and Clock.now >= nextCreate then
+        if createPaced(addQueue[1] or nil) > 0 then
+            table.remove(addQueue, 1)
+        else
+            addQueue = {} -- MaxBots reached or the server is full
         end
     end
     if Config.BotsMakeRoomForHumans and autoBotsAdded and autoBotCount > 0 then
@@ -886,6 +912,7 @@ function BotManager.OnPlayerLeft(player)
     if player.onlineId ~= 0 and Config.AutoBotsWaitForHuman and #bots > 0 and not BotManager.HumanPresent() then
         Log.Notice("last human left - clearing bots until one returns")
         BotManager.RemoveAll()
+        addQueue = {}
         autoBotTimer = autoBotCount > 0 and Config.AutoBotDelay or nil
         autoBotsAdded = false
     end

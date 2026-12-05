@@ -158,10 +158,12 @@ function commands.add(player, args)
         reply(player, "usage: " .. PREFIX .. " add <count> [team 1 or 2]")
         return
     end
-    local made = BotManager.Add(math.min(count, Config.MaxBots), team)
-    -- Keep them: raise the maintained count so room-for-humans doesn't trim the ones just added.
-    local target = BotManager.RaiseTarget(#BotManager.GetBots())
-    reply(player, string.format("%d bot(s) added - keeping up to %d", made, target))
+    count = math.max(0, math.min(count, Config.MaxBots - #BotManager.GetBots()))
+    -- (They join one at a time: many at once crashes joining players' games.)
+    BotManager.QueueAdd(count, team)
+    -- Keep them: raise the maintained count so room-for-humans doesn't trim the ones being added.
+    local target = BotManager.RaiseTarget(#BotManager.GetBots() + count)
+    reply(player, string.format("%d bot(s) joining one at a time - keeping up to %d", count, target))
 end
 
 function commands.kickall(player)
