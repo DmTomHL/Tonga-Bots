@@ -574,18 +574,22 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
         Log.Limited("inside flag", string.format("%s inside %s (the game's list) at y %.1f, %.1f m from its spot - holding this level",
             bot.name, p.name, feet.y, distance))
     end
-    -- A far new flag: half the bots go via a flank point 25-50 m off the straight line, so the team spreads out.
+    -- A new flag 42 m+ away: two bots in three go via a flank point off the straight line, so the team spreads over
+    -- side streets instead of one lane (compact maps like Rotterdam have flags 50-95 m apart; the old 80 m rarely fired).
+    -- Even squads take one side, odd squads the other; the offset grows with the distance (18-42 m).
     if flag.flankFor ~= p.key then
         flag.flankFor = p.key
         flag.flankActive = false
-        if centreDistance > 80 and math.random() < 0.5 then
+        if centreDistance > 42 and math.random() < 0.65 then
             local ux, uz = (p.position.x - feet.x) / centreDistance, (p.position.z - feet.z) / centreDistance
-            local side = math.random() < 0.5 and -1 or 1
-            local out = (25 + math.random() * 25) * side
+            local squadId = bot.player.squadId or 0
+            local side = squadId > 0 and (squadId % 2 == 0 and 1 or -1) or (math.random() < 0.5 and -1 or 1)
+            local lateral = math.min(math.max(18, centreDistance * 0.34), 42)
+            local out = lateral * (0.75 + math.random() * 0.45) * side
             local query = vector.create(feet.x + ux * centreDistance * 0.5 - uz * out, (feet.y + p.position.y) * 0.5 + 2,
                 feet.z + uz * centreDistance * 0.5 + ux * out)
             local onMesh = NavMesh:Snap(query)
-            if onMesh and flat(onMesh, query) < 10 and not Game:IsOutsideCombatArea(onMesh, team) then
+            if onMesh and flat(onMesh, query) < 12 and not Game:IsOutsideCombatArea(onMesh, team) then
                 flag.flankPoint = onMesh
                 flag.flankActive = true
                 Stats.Add("flankRoutes")
