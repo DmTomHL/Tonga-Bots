@@ -380,6 +380,7 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints)
         if #waypoints > 0 and nearestDistance < 12 then
             nav.path = waypoints
             nav.index = nearest
+            nav.shortcutLastIdx = nil
             Stats.Add(state == "ready" and "pathsReady" or "pathsPartial")
             if Config.PathWallMarks then
                 checkPath(bot, nav, feet)
@@ -417,6 +418,17 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints)
             Log.Limited("lifted", string.format("%s: no path from [%.1f, %.1f, %.1f] - lifting %d blocked obstacle cell(s) near it",
                 bot.name, feet.x, feet.y, feet.z, lifted))
             nav.retryTimer = 0
+        elseif onMesh and not Water.IsDeep(onMesh) and bot.steer.backtrackTimer <= 0 and (nav.meshRecoverCooldown or 0) <= 0 then
+            local offD = flatDistance(onMesh, feet)
+            if offD >= 1.0 and offD <= 8.0 and math.abs(onMesh.y - feet.y) < 2.6 then
+                -- Off-mesh on a canal embankment or rubble pocket: step squarely inside the nearest dry navmesh.
+                local ux, uz = (onMesh.x - feet.x) / offD, (onMesh.z - feet.z) / offD
+                local deep = NavMesh:Snap(vector.create(onMesh.x + ux * 1.2, onMesh.y + 0.5, onMesh.z + uz * 1.2))
+                local dest = (deep and not Water.IsDeep(deep) and math.abs(deep.y - onMesh.y) < 1.5) and deep or onMesh
+                bot.steer.backtrackTo = dest
+                bot.steer.backtrackTimer = 2.5
+                nav.meshRecoverCooldown = 5.0
+            end
         end
     end
     Log.Limited("path", string.format("%s: path %s, %d waypoint(s) toward [%.1f, %.1f, %.1f]", bot.name,
@@ -430,7 +442,13 @@ local function updateLane(nav, waypoint)
         return
     end
     nav.laneIndex, nav.lanePath, nav.laneTarget = nav.index, nav.path, nil
+    if nav.onStairs then
+        return
+    end
     local from = nav.index > 1 and nav.path[nav.index - 1] or nav.requestFrom
+    if math.abs(waypoint.y - from.y) >= 0.45 then
+        return
+    end
     local sx, sz = waypoint.x - from.x, waypoint.z - from.z
     local length = math.sqrt(sx * sx + sz * sz)
     if length <= 2 then
@@ -502,6 +520,7 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     goal = Water.DryGoal(bot, feet, goal)
     nav.retryTimer -= deltaTime
     nav.requestCooldown -= deltaTime
+    nav.meshRecoverCooldown = math.max(0, (nav.meshRecoverCooldown or 0) - deltaTime)
 
     if nav.request ~= 0 then
         local state, waypoints = NavMesh:TakePath(nav.request)
@@ -512,11 +531,12 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     end
 
     -- Re-plan when the goal moved by more than 6 m or a quarter of the way to it; with a path to walk at most every 1.5 s,
-    -- with none (or stuck) at once.
+    -- with none (or stuck) at once (capped to ~1 Hz after repeated failures so an off-mesh bot never spams RequestPath).
     local goalDistance = flatDistance(goal, feet)
     local goalMoved = not nav.goal or flatDistance(goal, nav.goal) > math.max(GOAL_MOVED_REPATH, goalDistance * 0.25)
     local emptyRetry = #nav.path == 0 and nav.retryTimer <= 0
-    local throttled = #nav.path > 0 and not nav.stuck and nav.requestCooldown > 0
+    local throttled = (#nav.path > 0 and not nav.stuck and nav.requestCooldown > 0)
+        or (#nav.path == 0 and nav.failed >= 2 and nav.requestCooldown > 0.5)
     if nav.request == 0 and not throttled and (goalMoved or nav.stuck or emptyRetry) then
         -- Try reusing a fresh same-objective squad corridor before issuing a redundant NavMesh search.
         local reusedPath, reusedIdx = nil, nil
@@ -526,6 +546,7 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         if reusedPath then
             nav.path = reusedPath
             nav.index = reusedIdx
+            nav.shortcutLastIdx = nil
             nav.requestFrom = feet
             nav.goal = goal
             nav.goalBefore = goal
@@ -622,19 +643,28 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     -- Floor-locked monotonic waypoint advancement: never skip an upper/lower story waypoint just because flat 2D
     -- distance is small (Operation Underground, Rotterdam, Devastation).
     LocalNav.AdvanceFloorLockedCursor(nav, feet, WAYPOINT_REACH)
+    nav.onStairs = LocalNav.IsOnStairs(nav, feet)
 
-    -- Periodically scan ahead en-route (2 Hz) for fence/sandbag/window shortcuts instead of checking only once when
-    -- the path first arrived 30 m ago.
+    -- Periodically scan ahead en-route (~1.2 Hz) for fence/sandbag/window shortcuts, skipping on stairs or when the
+    -- bot is still on the same waypoint and has moved less than 2.5 m since the previous scan.
     nav.shortcutScanTimer = (nav.shortcutScanTimer or 0) - deltaTime
-    if nav.shortcutScanTimer <= 0 and nav.index < #nav.path then
-        nav.shortcutScanTimer = 0.50
-        considerWindow(bot, nav, feet)
+    if not nav.onStairs and nav.shortcutScanTimer <= 0 and nav.index < #nav.path then
+        nav.shortcutScanTimer = 0.85
+        local sx, sz = nav.shortcutLastX, nav.shortcutLastZ
+        local movedSq = sx and ((feet.x - sx) * (feet.x - sx) + (feet.z - sz) * (feet.z - sz)) or math.huge
+        if nav.shortcutLastIdx ~= nav.index or movedSq >= 6.25 then
+            nav.shortcutLastIdx = nav.index
+            nav.shortcutLastX, nav.shortcutLastZ = feet.x, feet.z
+            considerWindow(bot, nav, feet)
+        end
     end
 
     local waypoint = nav.path[nav.index]
     if nav.index == #nav.path and flatDistance(waypoint, feet) < WAYPOINT_REACH and math.abs(waypoint.y - feet.y) <= 1.85 then
         -- End of a (partial) path: straight for the goal, and a new path soon.
         nav.path = {}
+        nav.onStairs = false
+        bot.steer.onStairs = false
         bot.steer.steerGoalY = goal.y
         Steering.Steer(bot, transform, goal, deltaTime, allowSprint, false)
         return
@@ -647,6 +677,7 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     end
     bot.steer.sprintRunDistance = remaining
     bot.steer.steerGoalY = waypoint.y
+    bot.steer.onStairs = nav.onStairs
 
     updateLane(nav, waypoint)
     steerGoal = LocalNav.CornerLeadTarget(nav, feet, nav.laneTarget or waypoint)

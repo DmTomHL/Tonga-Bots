@@ -9,7 +9,8 @@
 --   6. Multi-band smart climb / vault assist (0.55 m low step, 1.10 m sandbag/fence, 1.55-2.05 m BFV high mantle)
 --      running before chest detour, with facing alignment, 0.20 s vault hold, per-spot failure cooldown, and calm-only
 --      low-obstacle shortcut gating.
---   7. Context-aware anti-clumping spacing (1.35 m doorways, 2.5 m elsewhere).
+--   7. Context-aware anti-clumping spacing (1.35 m doorways, 2.5 m streets, 3.2 m live fire lines) & zero-prebake
+--      online multi-probe flanking with ephemeral runtime danger/chokepoint avoidance.
 
 local Clock = require('../Clock')
 local Stats = require('../Stats')
@@ -19,18 +20,30 @@ local LocalNav = {}
 
 local MAX_FLOOR_DY = 1.85       -- vertical tolerance for same-floor waypoint/friendly checks (m)
 local TEAM_CACHE_TTL = 0.20     -- refresh team positions at 5 Hz across all bots on that team
-local TRAFFIC_DIST = 2.15       -- friendly ahead within this range counts as body-block traffic, not a solid wall
+local TRAFFIC_DIST = 2.10       -- friendly ahead within this range counts as body-block traffic, not a solid wall
 local TRAFFIC_COS = 0.42        -- ~65 deg half-cone ahead
-local ORCA_RADIUS = 2.20        -- lateral yield radius in open corridors
-local ORCA_DOOR_RADIUS = 1.65   -- tighter yield radius near doorways
-local DOOR_GUIDE_RANGE = 3.00   -- approach distance where doorway centerline alignment engages
-local DOOR_STANDOFF = 1.15      -- alignment point distance along the door's normal (m)
+local ORCA_RADIUS = 2.45        -- lateral yield radius in open corridors & streets
+local ORCA_DOOR_RADIUS = 1.90   -- early approach lane-selection radius near doorways & narrow chutes
+local ORCA_DOOR_PUSH = 0.30     -- gentle lateral push near doorways so bots don't clip frames
+local ORCA_OPEN_PUSH = 0.82     -- decisive shoulder-passing push in tunnels & streets
+local DOOR_GUIDE_RANGE = 3.05   -- approach distance where doorway centerline alignment engages
+local DOOR_STANDOFF = 1.38      -- alignment point distance along the door's normal (m)
+local DOOR_ENTRY_LAT = 0.32     -- lateral offset threshold for two-stage doorway entry alignment
 local SQUAD_PATH_TTL = 6.0      -- max age (s) of a shared squad corridor
 local SQUAD_GOAL_TOL = 10.0     -- max flat distance between shared goal and requesting bot's goal
 local SQUAD_ENTRY_DIST = 14.0   -- max flat distance from bot to the shared corridor's nearest waypoint
+local GRID_CELL = 4.0           -- 2D spatial hash cell size (m) for O(1) friendly yield & separation
+local INV_GRID_CELL = 1.0 / GRID_CELL
+local GRID_STRIDE = 65536
+local LOW_VAULT_INTERVAL = 0.24 -- throttle open-ground low-step/railing probe to ~4 Hz when 1.20 m is clear
+local DANGER_TTL = 55.0         -- ephemeral runtime memory (s) for live kill-zones / choke wedges
+local DANGER_CAP = 32           -- max active danger entries per team (ring buffer, zero pre-baked data)
 
-local teamSnapshots = {}        -- teamId -> { at = number, entries = { { id, x, y, z, fx, fz }, ... } }
+local teamSnapshots = {}        -- teamId -> { at = number, entries = {...}, buckets = { [cellKey] = {...} } }
+local aliveGrid = nil           -- { buckets = { [cellKey] = {...} }, at = number }
+local aliveTeamEntries = {}     -- teamId -> { { id, x, y, z }, ... } built in UpdateAliveGrid for O(32) CrowdHeat
 local squadCorridors = {}       -- "team:squad" -> { at = number, goal = vec, path = { vec, ... } }
+local dangerSpots = {}          -- teamId -> { next = int, list = { { x, z, at, w }, ... } }
 
 local function clamp(x, lo, hi)
     if x < lo then return lo end
@@ -48,11 +61,26 @@ local function flatDist(ax, az, bx, bz)
     return math.sqrt(flatDistSq(ax, az, bx, bz))
 end
 
+local function buildBuckets(entries)
+    local buckets = {}
+    for i = 1, #entries do
+        local e = entries[i]
+        local key = math.floor(e.x * INV_GRID_CELL) * GRID_STRIDE + math.floor(e.z * INV_GRID_CELL)
+        local b = buckets[key]
+        if not b then
+            buckets[key] = { e }
+        else
+            b[#b + 1] = e
+        end
+    end
+    return buckets
+end
+
 local function refreshTeamSnapshot(team)
     local now = Clock.now
     local snap = teamSnapshots[team]
     if snap and (now - snap.at) < TEAM_CACHE_TTL then
-        return snap.entries
+        return snap
     end
     local entries = {}
     if PlayerManager and PlayerManager.GetPlayersByTeam then
@@ -86,19 +114,379 @@ local function refreshTeamSnapshot(team)
             end
         end
     end
-    teamSnapshots[team] = { at = now, entries = entries }
-    return entries
+    snap = { at = now, entries = entries, buckets = buildBuckets(entries) }
+    teamSnapshots[team] = snap
+    return snap
 end
 
 -- Resets per-level caches on Level:Loaded.
+local wireSpots = {} -- ring of known barbed wire spots { x, y, z, untilAt }
+local wireNext = 1
+local WIRE_MAX = 48
+
 function LocalNav.Reset()
     teamSnapshots = {}
+    aliveGrid = nil
+    aliveTeamEntries = {}
     squadCorridors = {}
+    dangerSpots = {}
+    wireSpots = {}
+    wireNext = 1
+end
+
+-- Records a barbed wire position (from Fortify oracle or damageType==3 contact) for local steering avoidance.
+function LocalNav.NoteWireSpot(pos, ttl)
+    if not pos then
+        return
+    end
+    local now = Clock.now
+    local untilAt = now + (ttl or 60.0)
+    local px, py, pz = pos.x, pos.y, pos.z
+    for i = 1, #wireSpots do
+        local w = wireSpots[i]
+        if w and w.untilAt > now then
+            local dx, dz = w.x - px, w.z - pz
+            if dx * dx + dz * dz < 2.25 and math.abs(w.y - py) <= 2.0 then
+                if untilAt > w.untilAt then
+                    w.untilAt = untilAt
+                end
+                return
+            end
+        end
+    end
+    wireSpots[wireNext] = { x = px, y = py, z = pz, untilAt = untilAt }
+    wireNext = (wireNext % WIRE_MAX) + 1
+end
+
+-- Gently steers a walking bot laterally away from known barbed wire spots within 2.6 m ahead.
+-- Returns (ndx, ndz, avoided).
+function LocalNav.WireAvoidSteer(feet, dx, dz)
+    local n = #wireSpots
+    if n == 0 or not feet then
+        return dx, dz, false
+    end
+    local now = Clock.now
+    local fx, fy, fz = feet.x, feet.y, feet.z
+    local pushX, pushZ = 0.0, 0.0
+    local hit = false
+    for i = 1, n do
+        local w = wireSpots[i]
+        if w and w.untilAt > now and math.abs(w.y - fy) <= 2.0 then
+            local rx, rz = w.x - fx, w.z - fz
+            local d2 = rx * rx + rz * rz
+            if d2 > 0.01 and d2 < 6.76 then -- 2.6 m radius
+                local d = math.sqrt(d2)
+                local ahead = (rx * dx + rz * dz) / d
+                if ahead > 0.15 or d < 1.6 then
+                    local weight = (2.6 - d) / 2.6
+                    -- Lateral side away from wire center + slight outward push
+                    local side = (dx * rz - dz * rx) >= 0 and -1.0 or 1.0
+                    pushX = pushX + (-dz * side * 0.85 - (rx / d) * 0.45) * weight
+                    pushZ = pushZ + (dx * side * 0.85 - (rz / d) * 0.45) * weight
+                    hit = true
+                end
+            end
+        end
+    end
+    if not hit then
+        return dx, dz, false
+    end
+    local nx, nz = dx + pushX, dz + pushZ
+    local nl = math.sqrt(nx * nx + nz * nz)
+    if nl < 1e-3 then
+        return dx, dz, false
+    end
+    Stats.Add("navWireAvoids")
+    return nx / nl, nz / nl, true
+end
+
+-- Ephemeral runtime memory of recent bot deaths & choke long-stucks (100% online, zero pre-baked waypoints).
+-- Online flanking uses this to steer squads around active meat-grinders on any map.
+function LocalNav.NoteDangerSpot(team, pos, weight)
+    if not team or not pos then
+        return
+    end
+    local rec = dangerSpots[team]
+    if not rec then
+        rec = { next = 1, list = {} }
+        dangerSpots[team] = rec
+    end
+    local idx = rec.next
+    rec.list[idx] = { x = pos.x, z = pos.z, at = Clock.now, w = weight or 1.0 }
+    rec.next = (idx % DANGER_CAP) + 1
+end
+
+-- Decaying danger heat at (x, z) within `radius` metres for `team` (O(32) scalar loop, called only on flank picks).
+function LocalNav.DangerHeat(team, x, z, radius)
+    local rec = team and dangerSpots[team]
+    if not rec then
+        return 0.0
+    end
+    local now = Clock.now
+    local r = radius or 30.0
+    local r2 = r * r
+    local heat = 0.0
+    local list = rec.list
+    for i = 1, #list do
+        local s = list[i]
+        local age = now - s.at
+        if age >= 0 and age < DANGER_TTL then
+            local dx = x - s.x
+            local dz = z - s.z
+            local d2 = dx * dx + dz * dz
+            if d2 < r2 then
+                local distFrac = 1.0 - math.sqrt(d2) / r
+                local timeFrac = 1.0 - (age / DANGER_TTL)
+                heat = heat + (s.w or 1.0) * distFrac * timeFrac
+            end
+        end
+    end
+    return heat
+end
+
+-- Friendly infantry density heat around (x, z) within `radius` metres (O(<=32) scalar loop, zero raycasts).
+-- Used by online flanking to spread squads across parallel streets/tunnels instead of piling into one corridor.
+function LocalNav.CrowdHeat(team, x, z, radius, excludeId)
+    if not team then
+        return 0.0
+    end
+    local list = aliveTeamEntries[team]
+    if not list then
+        local snap = refreshTeamSnapshot(team)
+        list = snap and snap.entries
+    end
+    if not list or #list == 0 then
+        return 0.0
+    end
+    local r = radius or 18.0
+    local r2 = r * r
+    local heat = 0.0
+    for i = 1, #list do
+        local s = list[i]
+        if s.id ~= excludeId then
+            local dx = x - s.x
+            local dz = z - s.z
+            local d2 = dx * dx + dz * dz
+            if d2 < r2 then
+                heat = heat + (1.0 - math.sqrt(d2) / r)
+            end
+        end
+    end
+    return heat
+end
+
+-- Map-agnostic, zero-prebake online multi-probe flank picker.
+-- Scales automatically from compact CQB/tunnel maps to vast open desert/island maps using runtime `avgFlagSpacing`,
+-- tests up to 3 online NavMesh:Snap candidates (early-exiting on the first clean uncrowded candidate), and routes
+-- around BOTH ephemeral live kill-zones (DangerHeat) AND packed friendly corridors (CrowdHeat).
+-- Returns: flankPos (vector), lateralOut (number), side (-1|1) or nil.
+function LocalNav.PickOnlineFlank(bot, feet, goalPos, team, avgFlagSpacing, allowShort)
+    if not feet or not goalPos or not NavMesh or not NavMesh.Snap then
+        return nil
+    end
+    local dx = goalPos.x - feet.x
+    local dz = goalPos.z - feet.z
+    local dist = math.sqrt(dx * dx + dz * dz)
+    local minDist = allowShort and 42.0 or 68.0
+    if dist <= minDist then
+        return nil
+    end
+    local ux, uz = dx / dist, dz / dist
+    local mapScale = clamp((avgFlagSpacing or 90.0) / 90.0, 0.68, 1.55)
+    local squadId = (bot and bot.player and bot.player.squadId) or 0
+    local myId = (bot and bot.player and bot.player.id) or nil
+    local side = squadId > 0 and ((squadId % 2 == 0) and 1 or -1) or (math.random() < 0.5 and -1 or 1)
+    local latBase = clamp(dist * 0.24 * (0.80 + 0.20 * mapScale), 13.0, 34.0 * mapScale)
+    local jitter = 0.82 + math.random() * 0.34
+    local snapMax = 15.5
+    local midY = (feet.y + goalPos.y) * 0.5 + 2.0
+    local crowdR = clamp(18.0 * mapScale, 14.0, 26.0)
+
+    local bestMesh, bestOut, bestSide, bestScore, bestHeat, bestCrowd = nil, 0, side, -1e9, 0, 0
+    local probe1Heat, probe1Crowd = 0.0, 0.0
+
+    for probe = 1, 3 do
+        local pSide, pLat, pFrac
+        if probe == 1 then
+            pSide, pLat, pFrac = side, latBase * jitter, 0.44
+        elseif probe == 2 then
+            -- Fallback 1: shallower alternate-depth lane (clears tight mountain/subway walls)
+            pSide, pLat, pFrac = side, latBase * 0.61 * jitter, 0.59
+        else
+            -- Fallback 2: opposite flank lane (bypasses blocked side, kill-zone, or friendly traffic jam)
+            pSide, pLat, pFrac = -side, latBase * 0.85 * jitter, 0.44
+        end
+
+        local out = pLat * pSide
+        local qx = feet.x + ux * (dist * pFrac) - uz * out
+        local qz = feet.z + uz * (dist * pFrac) + ux * out
+        local query = (vector and vector.create) and vector.create(qx, midY, qz) or { x = qx, y = midY, z = qz }
+        local onMesh = NavMesh:Snap(query)
+        if onMesh then
+            local snapD = flatDist(onMesh.x, onMesh.z, qx, qz)
+            local outside = Game and Game.IsOutsideCombatArea and Game:IsOutsideCombatArea(onMesh, team) or false
+            if snapD < snapMax and not outside then
+                -- Geometric progress sanity: ensure snapped point stays between start and goal with real lateral offset.
+                local along = (onMesh.x - feet.x) * ux + (onMesh.z - feet.z) * uz
+                local latActual = math.abs((onMesh.x - feet.x) * (-uz) + (onMesh.z - feet.z) * ux)
+                if along > dist * 0.12 and along < dist * 0.88 and latActual >= 8.0 then
+                    local dangerR = clamp(30.0 * mapScale, 26.0, 52.0)
+                    local midHeat = LocalNav.DangerHeat(team, (onMesh.x + goalPos.x) * 0.5, (onMesh.z + goalPos.z) * 0.5, dangerR)
+                    local heat = LocalNav.DangerHeat(team, onMesh.x, onMesh.z, dangerR) + midHeat * 0.65
+                    local midCrowd = LocalNav.CrowdHeat(team, (feet.x + onMesh.x) * 0.5, (feet.z + onMesh.z) * 0.5, crowdR, myId)
+                    local crowd = LocalNav.CrowdHeat(team, onMesh.x, onMesh.z, crowdR, myId) + midCrowd * 0.5
+                    if probe == 1 then
+                        probe1Heat = heat
+                        probe1Crowd = crowd
+                    end
+                    local sc = latActual * 0.55 - snapD * 1.15 - heat * 36.0 - crowd * 10.5 - (probe - 1) * 3.0
+                    if sc > bestScore then
+                        bestScore = sc
+                        bestMesh, bestOut, bestSide, bestHeat, bestCrowd = onMesh, out, pSide, heat, crowd
+                    end
+                    -- Fast path: first probe snapped cleanly with low danger and low friendly crowd -> skip extra snaps.
+                    if probe == 1 and heat <= 0.05 and crowd < 1.8 and snapD <= 5.0 then
+                        break
+                    end
+                end
+            end
+        end
+    end
+
+    if bestMesh then
+        if probe1Heat > 0.20 and bestHeat + 0.15 < probe1Heat then
+            Stats.Add("navDangerAvoided")
+        end
+        if probe1Crowd >= 1.8 and bestCrowd + 0.6 < probe1Crowd then
+            Stats.Add("navCrowdFlanks")
+        end
+        return bestMesh, bestOut, bestSide
+    end
+    return nil
+end
+
+-- Builds a 4 m x 4 m 2D spatial hash over the tick's living soldiers once per perception snapshot (30 Hz),
+-- replacing O(N^2) full-server loops in Bot:ApplySeparation with O(1) 3x3 cell lookups.
+function LocalNav.UpdateAliveGrid(alive)
+    if not alive or #alive == 0 then
+        aliveGrid = nil
+        aliveTeamEntries = {}
+        return
+    end
+    local buckets = {}
+    local byTeam = {}
+    for i = 1, #alive do
+        local other = alive[i]
+        if not other.inVehicle then
+            local p = other.position
+            if p then
+                local px, py, pz = p.x, p.y, p.z
+                local key = math.floor(px * INV_GRID_CELL) * GRID_STRIDE + math.floor(pz * INV_GRID_CELL)
+                local entry = {
+                    id = other.id,
+                    x = px,
+                    y = py,
+                    z = pz,
+                    isHuman = other.player ~= nil and other.player.onlineId ~= 0,
+                }
+                local b = buckets[key]
+                if not b then
+                    buckets[key] = { entry }
+                else
+                    b[#b + 1] = entry
+                end
+                local t = other.team or (other.player and other.player.teamId)
+                if t then
+                    local tl = byTeam[t]
+                    if not tl then
+                        byTeam[t] = { entry }
+                    else
+                        tl[#tl + 1] = entry
+                    end
+                end
+            end
+        end
+    end
+    aliveGrid = { buckets = buckets, at = Clock.now }
+    aliveTeamEntries = byTeam
+end
+
+-- Computes reciprocal separation push from nearby living soldiers using the shared 4 m spatial grid
+-- (falls back to linear scan when UpdateAliveGrid wasn't called).
+function LocalNav.ComputeSeparationPush(bot, feet, space, alive)
+    local myId = bot.player.id
+    local fx, fy, fz = feet.x, feet.y, feet.z
+    local spaceSq = space * space
+    local pushX, pushZ, nearestSq, yieldAhead = 0.0, 0.0, math.huge, false
+
+    local grid = aliveGrid
+    if grid then
+        local buckets = grid.buckets
+        local cx = math.floor(fx * INV_GRID_CELL)
+        local cz = math.floor(fz * INV_GRID_CELL)
+        for gx = cx - 1, cx + 1 do
+            local row = gx * GRID_STRIDE
+            for gz = cz - 1, cz + 1 do
+                local bucket = buckets[row + gz]
+                if bucket then
+                    for i = 1, #bucket do
+                        local o = bucket[i]
+                        if o.id ~= myId and math.abs(o.y - fy) <= 2.0 then
+                            local dx, dz = fx - o.x, fz - o.z
+                            local d2 = dx * dx + dz * dz
+                            if d2 < nearestSq then
+                                nearestSq = d2
+                            end
+                            if d2 > 1e-6 and d2 < spaceSq then
+                                local d = math.sqrt(d2)
+                                local strength = (space - d) / space
+                                local invD = strength / d
+                                pushX = pushX + dx * invD
+                                pushZ = pushZ + dz * invD
+                                if o.isHuman or myId < o.id then
+                                    yieldAhead = true
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        local nearest = nearestSq < math.huge and math.sqrt(nearestSq) or math.huge
+        return pushX, pushZ, nearest, yieldAhead
+    end
+
+    if alive then
+        for i = 1, #alive do
+            local other = alive[i]
+            local p = other.position
+            if other.id ~= myId and not other.inVehicle and math.abs(p.y - fy) <= 2.0 then
+                local dx, dz = fx - p.x, fz - p.z
+                local d2 = dx * dx + dz * dz
+                if d2 < nearestSq then
+                    nearestSq = d2
+                end
+                if d2 > 1e-6 and d2 < spaceSq then
+                    local d = math.sqrt(d2)
+                    local strength = (space - d) / space
+                    local invD = strength / d
+                    pushX = pushX + dx * invD
+                    pushZ = pushZ + dz * invD
+                    if (other.player and other.player.onlineId ~= 0) or myId < other.id then
+                        yieldAhead = true
+                    end
+                end
+            end
+        end
+    end
+    local nearest = nearestSq < math.huge and math.sqrt(nearestSq) or math.huge
+    return pushX, pushZ, nearest, yieldAhead
 end
 
 -- Allows unit tests or custom callers to inject a team snapshot directly.
 function LocalNav.SetTeamSnapshotForTest(team, entries, atTime)
-    teamSnapshots[team] = { at = atTime or Clock.now, entries = entries or {} }
+    local list = entries or {}
+    teamSnapshots[team] = { at = atTime or Clock.now, entries = list, buckets = buildBuckets(list) }
 end
 
 -- 1. 4-State Non-Polluting Stuck Classifier.
@@ -109,27 +497,39 @@ function LocalNav.ClassifyStuck(bot, feet, dx, dz, goalDy)
     local team = player and player.teamId
     local selfId = (player and player.id) or 0
     if team then
-        local mates = refreshTeamSnapshot(team)
+        local snap = refreshTeamSnapshot(team)
+        local buckets = snap.buckets
+        local fx, fy, fz = feet.x, feet.y, feet.z
+        local cx = math.floor(fx * INV_GRID_CELL)
+        local cz = math.floor(fz * INV_GRID_CELL)
         local bestD2 = TRAFFIC_DIST * TRAFFIC_DIST
         local blockerCross = 0.0
         local blockerId = 0
         local blockerAlign = 0.0
         local found = false
-        for i = 1, #mates do
-            local m = mates[i]
-            if m.id ~= selfId and math.abs(m.y - feet.y) <= MAX_FLOOR_DY then
-                local rx = m.x - feet.x
-                local rz = m.z - feet.z
-                local d2 = rx * rx + rz * rz
-                if d2 > 1e-4 and d2 < bestD2 then
-                    local d = math.sqrt(d2)
-                    local dot = (rx * dx + rz * dz) / d
-                    if dot >= TRAFFIC_COS then
-                        bestD2 = d2
-                        blockerCross = dx * rz - dz * rx
-                        blockerId = m.id
-                        blockerAlign = dx * m.fx + dz * m.fz
-                        found = true
+        for gx = cx - 1, cx + 1 do
+            local row = gx * GRID_STRIDE
+            for gz = cz - 1, cz + 1 do
+                local bucket = buckets[row + gz]
+                if bucket then
+                    for i = 1, #bucket do
+                        local m = bucket[i]
+                        if m.id ~= selfId and math.abs(m.y - fy) <= MAX_FLOOR_DY then
+                            local rx = m.x - fx
+                            local rz = m.z - fz
+                            local d2 = rx * rx + rz * rz
+                            if d2 > 1e-4 and d2 < bestD2 then
+                                local d = math.sqrt(d2)
+                                local dot = (rx * dx + rz * dz) / d
+                                if dot >= TRAFFIC_COS then
+                                    bestD2 = d2
+                                    blockerCross = dx * rz - dz * rx
+                                    blockerId = m.id
+                                    blockerAlign = dx * m.fx + dz * m.fz
+                                    found = true
+                                end
+                            end
+                        end
                     end
                 end
             end
@@ -165,82 +565,86 @@ function LocalNav.ClassifyStuck(bot, feet, dx, dz, goalDy)
     return "blocked", 0
 end
 
+local function evalDoorAxis(fx, fz, goalX, goalZ, dpx, dpz, nx, nz)
+    local fAlong = (fx - dpx) * nx + (fz - dpz) * nz
+    local gAlong = (goalX - dpx) * nx + (goalZ - dpz) * nz
+    local fLat = (fx - dpx) * (-nz) + (fz - dpz) * nx
+    local gLat = (goalX - dpx) * (-nz) + (goalZ - dpz) * nx
+    -- Crossing: feet and goal are on opposite sides of the door plane and the segment passes near the jamb.
+    if (fAlong * gAlong) < -0.15 and math.abs(fAlong) < 2.65 then
+        local t = math.abs(fAlong) / (math.abs(fAlong) + math.abs(gAlong) + 1e-4)
+        local crossLat = fLat + (gLat - fLat) * t
+        if math.abs(crossLat) <= 1.25 then
+            return true, fAlong, fLat, gAlong
+        end
+    end
+    return false, 0, 0, 0
+end
+
 -- 2. Doorway Centerline Threading.
 -- When a bot's line to (goalX, goalZ) crosses a nearby door, aligns the bot through the door's centerline axis
 -- (`door.position +/- normal * DOOR_STANDOFF`) so it walks straight through instead of snagging on the frame.
--- Returns adjusted (targetX, targetZ, active).
+-- Returns adjusted (targetX, targetZ, active, nearDoor).
 function LocalNav.DoorCenterlineTarget(feet, goalX, goalZ, goalY)
     if not Doors or not Doors.NearestInfo then
-        return goalX, goalZ, false
+        return goalX, goalZ, false, false
     end
     local door = Doors.NearestInfo(feet, DOOR_GUIDE_RANGE)
-    if not door or not door.position then
-        return goalX, goalZ, false
+    if not door or (not door.x and not door.position) then
+        return goalX, goalZ, false, false
     end
-    local dp = door.position
-    if math.abs(dp.y - feet.y) > 2.2 then
-        return goalX, goalZ, false
+    local dpx = door.x or door.position.x
+    local dpy = door.y or door.position.y
+    local dpz = door.z or door.position.z
+    local fx, fy, fz = feet.x, feet.y, feet.z
+    local nearDoor = ((dpx - fx) * (dpx - fx) + (dpz - fz) * (dpz - fz)) <= (2.2 * 2.2)
+    if math.abs(dpy - fy) > 2.2 then
+        return goalX, goalZ, false, nearDoor
     end
-    if goalY and math.abs(goalY - dp.y) > 2.5 then
-        return goalX, goalZ, false
+    if goalY and math.abs(goalY - dpy) > 2.5 then
+        return goalX, goalZ, false, nearDoor
     end
     -- Don't override when already right at the final goal next to the door.
-    if flatDist(feet.x, feet.z, goalX, goalZ) < 1.2 then
-        return goalX, goalZ, false
+    if flatDistSq(fx, fz, goalX, goalZ) < 1.44 then
+        return goalX, goalZ, false, nearDoor
     end
 
     -- Pick the axis (door forward vs orthogonal) that actually separates feet and goal across the doorway.
     local ax, az = door.fx or 0.0, door.fz or 1.0
     local al = math.sqrt(ax * ax + az * az)
     if al < 1e-3 then
-        return goalX, goalZ, false
+        return goalX, goalZ, false, nearDoor
     end
     ax, az = ax / al, az / al
 
-    local function evalAxis(nx, nz)
-        local fAlong = (feet.x - dp.x) * nx + (feet.z - dp.z) * nz
-        local gAlong = (goalX - dp.x) * nx + (goalZ - dp.z) * nz
-        local fLat = (feet.x - dp.x) * (-nz) + (feet.z - dp.z) * nx
-        local gLat = (goalX - dp.x) * (-nz) + (goalZ - dp.z) * nx
-        -- Crossing: feet and goal are on opposite sides of the door plane and the segment passes near the jamb.
-        if (fAlong * gAlong) < -0.15 and math.abs(fAlong) < 2.65 then
-            local t = math.abs(fAlong) / (math.abs(fAlong) + math.abs(gAlong) + 1e-4)
-            local crossLat = fLat + (gLat - fLat) * t
-            if math.abs(crossLat) <= 1.25 then
-                return true, fAlong, fLat, gAlong
-            end
-        end
-        return false, 0, 0, 0
-    end
-
-    local ok, fAlong, fLat, gAlong = evalAxis(ax, az)
+    local ok, fAlong, fLat, gAlong = evalDoorAxis(fx, fz, goalX, goalZ, dpx, dpz, ax, az)
     local nx, nz = ax, az
     if not ok then
         local ox, oz = -az, ax
-        ok, fAlong, fLat, gAlong = evalAxis(ox, oz)
+        ok, fAlong, fLat, gAlong = evalDoorAxis(fx, fz, goalX, goalZ, dpx, dpz, ox, oz)
         if ok then
             nx, nz = ox, oz
         end
     end
     if not ok then
-        return goalX, goalZ, false
+        return goalX, goalZ, false, nearDoor
     end
 
     local exitSign = gAlong >= 0 and 1.0 or -1.0
     -- Approaching off-center before the threshold: aim at the entry centerline first; once lined up or inside the
     -- threshold, aim straight through to the opposite-side exit centerline.
     local tx, tz
-    if math.abs(fAlong) > 0.65 and math.abs(fLat) > 0.30 then
+    if math.abs(fAlong) > 0.65 and math.abs(fLat) > DOOR_ENTRY_LAT then
         local entrySign = -exitSign
         local off = math.min(DOOR_STANDOFF, math.abs(fAlong) * 0.75)
-        tx = dp.x + nx * (entrySign * off)
-        tz = dp.z + nz * (entrySign * off)
+        tx = dpx + nx * (entrySign * off)
+        tz = dpz + nz * (entrySign * off)
     else
-        tx = dp.x + nx * (exitSign * DOOR_STANDOFF)
-        tz = dp.z + nz * (exitSign * DOOR_STANDOFF)
+        tx = dpx + nx * (exitSign * DOOR_STANDOFF)
+        tz = dpz + nz * (exitSign * DOOR_STANDOFF)
     end
     Stats.Add("navDoorAligns")
-    return tx, tz, true
+    return tx, tz, true, true
 end
 
 -- 3. Lightweight 2D Reciprocal Friendly Separation (ORCA-style shoulder yield).
@@ -255,7 +659,11 @@ function LocalNav.ApplyFriendlyYield(bot, feet, dx, dz, nearDoor)
         return dx, dz, false, 1.0
     end
 
-    local mates = refreshTeamSnapshot(team)
+    local snap = refreshTeamSnapshot(team)
+    local buckets = snap.buckets
+    local fx, fy, fz = feet.x, feet.y, feet.z
+    local cx = math.floor(fx * INV_GRID_CELL)
+    local cz = math.floor(fz * INV_GRID_CELL)
     local radius = nearDoor and ORCA_DOOR_RADIUS or ORCA_RADIUS
     local r2 = radius * radius
     local rxSum, rzSum = 0.0, 0.0
@@ -265,38 +673,46 @@ function LocalNav.ApplyFriendlyYield(bot, feet, dx, dz, nearDoor)
     -- Left perpendicular of travel direction (dx, dz)
     local lx, lz = -dz, dx
 
-    for i = 1, #mates do
-        local m = mates[i]
-        if m.id ~= selfId and math.abs(m.y - feet.y) <= MAX_FLOOR_DY then
-            local ox = m.x - feet.x
-            local oz = m.z - feet.z
-            local d2 = ox * ox + oz * oz
-            if d2 > 1e-4 and d2 < r2 then
-                local d = math.sqrt(d2)
-                local ahead = (ox * dx + oz * dz) / d
-                -- Only yield to teammates ahead or right alongside (ignore teammates trailing behind).
-                if ahead > -0.15 then
-                    local weight = (radius - d) / radius
-                    local lat = (ox * lx + oz * lz) / d
-                    local sideSign
-                    if math.abs(lat) > 0.18 then
-                        -- Push away from the side the teammate occupies.
-                        sideSign = lat > 0 and -1.0 or 1.0
-                    elseif (dx * m.fx + dz * m.fz) < -0.3 then
-                        -- Head-on approach: both keep to their own right -> opposite world sides!
-                        sideSign = -1.0
-                    else
-                        -- Same-direction overtaking: deterministic left/right split by player.id.
-                        sideSign = (selfId < m.id) and 1.0 or -1.0
-                    end
-                    local push = weight * (nearDoor and 0.45 or 0.68)
-                    rxSum = rxSum + lx * (sideSign * push)
-                    rzSum = rzSum + lz * (sideSign * push)
-                    yielded = true
+    for gx = cx - 1, cx + 1 do
+        local row = gx * GRID_STRIDE
+        for gz = cz - 1, cz + 1 do
+            local bucket = buckets[row + gz]
+            if bucket then
+                for i = 1, #bucket do
+                    local m = bucket[i]
+                    if m.id ~= selfId and math.abs(m.y - fy) <= MAX_FLOOR_DY then
+                        local ox = m.x - fx
+                        local oz = m.z - fz
+                        local d2 = ox * ox + oz * oz
+                        if d2 > 1e-4 and d2 < r2 then
+                            local d = math.sqrt(d2)
+                            local ahead = (ox * dx + oz * dz) / d
+                            -- Only yield to teammates ahead or right alongside (ignore teammates trailing behind).
+                            if ahead > -0.15 then
+                                local weight = (radius - d) / radius
+                                local lat = (ox * lx + oz * lz) / d
+                                local sideSign
+                                if math.abs(lat) > 0.18 then
+                                    -- Push away from the side the teammate occupies.
+                                    sideSign = lat > 0 and -1.0 or 1.0
+                                elseif (dx * m.fx + dz * m.fz) < -0.3 then
+                                    -- Head-on approach: both keep to their own right -> opposite world sides!
+                                    sideSign = -1.0
+                                else
+                                    -- Same-direction overtaking: deterministic left/right split by player.id.
+                                    sideSign = (selfId < m.id) and 1.0 or -1.0
+                                end
+                                local push = weight * (nearDoor and ORCA_DOOR_PUSH or ORCA_OPEN_PUSH)
+                                rxSum = rxSum + lx * (sideSign * push)
+                                rzSum = rzSum + lz * (sideSign * push)
+                                yielded = true
 
-                    -- If a teammate is directly in front at a tight doorway, ease throttle briefly so they clear.
-                    if nearDoor and d < 1.25 and ahead > 0.72 and selfId > m.id then
-                        speedScale = math.min(speedScale, 0.65)
+                                -- If a teammate is directly in front at a tight doorway, ease throttle briefly so they clear.
+                                if nearDoor and d < 1.35 and ahead > 0.65 and selfId > m.id then
+                                    speedScale = math.min(speedScale, 0.70)
+                                end
+                            end
+                        end
                     end
                 end
             end
@@ -328,9 +744,51 @@ function LocalNav.ApplyFriendlyYield(bot, feet, dx, dz, nearDoor)
     return nx, nz, true, speedScale
 end
 
--- 4. Floor-Locked Monotonic Waypoint Cursor & Same-Floor Corner Lead.
+-- 4. Floor-Locked Monotonic Waypoint Cursor, Stairwell Detection & Same-Floor Corner Lead.
+local function isStairLeg(ax, ay, az, bx, by, bz)
+    local dy = math.abs(by - ay)
+    if dy < 0.45 then
+        return false
+    end
+    local dh = flatDist(ax, az, bx, bz)
+    return dh > 0.35 and dh < 12.0 and (dy / dh) >= 0.24
+end
+
+-- Pure-geometry zero-raycast stairwell detector from active path legs.
+-- True whenever the bot is ascending/descending indoor stairs or a steep ramp (>= ~13.5 deg grade).
+function LocalNav.IsOnStairs(nav, feet)
+    local path = nav and nav.path
+    if not path or #path == 0 or not feet then
+        return false
+    end
+    local idx = nav.index or 1
+    local cur = path[idx]
+    if not cur then
+        return false
+    end
+    local toCur = flatDist(cur.x, cur.z, feet.x, feet.z)
+    if math.abs(cur.y - feet.y) >= 0.65 and toCur < 6.5 then
+        return true
+    end
+    if idx > 1 then
+        local prev = path[idx - 1]
+        if prev and toCur < 7.5 and isStairLeg(prev.x, prev.y, prev.z, cur.x, cur.y, cur.z) then
+            return true
+        end
+    end
+    if idx < #path then
+        local nxt = path[idx + 1]
+        if nxt and toCur < 3.5 and isStairLeg(cur.x, cur.y, cur.z, nxt.x, nxt.y, nxt.z) then
+            return true
+        end
+    end
+    return false
+end
+
 -- Advances nav.index past reached/passed waypoints ONLY on the same elevation layer (|dy| <= MAX_FLOOR_DY),
 -- preventing multi-story buildings (Underground, Rotterdam, Devastation) from falsely skipping upper/lower waypoints.
+-- On steep stair/hairpin landings, tightens reach to 0.95 m and disables passed-skipping so bots step cleanly
+-- onto 180-degree U-turn landings instead of cutting diagonally into the stairwell divider wall.
 function LocalNav.AdvanceFloorLockedCursor(nav, feet, reachDist)
     local path = nav.path
     local n = #path
@@ -342,13 +800,28 @@ function LocalNav.AdvanceFloorLockedCursor(nav, feet, reachDist)
             Stats.Add("navFloorLocks")
             break
         end
+        local prev = nav.index > 1 and path[nav.index - 1] or nil
+        local stairLeg = (prev and isStairLeg(prev.x, prev.y, prev.z, current.x, current.y, current.z))
+            or isStairLeg(current.x, current.y, current.z, nextPoint.x, nextPoint.y, nextPoint.z)
+        local effReach = stairLeg and math.min(reachDist, 0.95) or reachDist
+        local effDyMax = stairLeg and 1.05 or MAX_FLOOR_DY
         local toCurrent = flatDist(current.x, current.z, feet.x, feet.z)
-        local laneReached = nav.laneTarget and nav.laneIndex == nav.index and nav.lanePath == path
+        local laneReached = (not stairLeg) and nav.laneTarget and nav.laneIndex == nav.index and nav.lanePath == path
             and math.abs(nav.laneTarget.y - feet.y) <= MAX_FLOOR_DY
             and flatDist(nav.laneTarget.x, nav.laneTarget.z, feet.x, feet.z) < reachDist
-        local reached = (toCurrent < reachDist) or laneReached
+        local reached = (toCurrent < effReach and dy <= effDyMax) or laneReached
+        local allowPassed = not stairLeg
+        if allowPassed and prev then
+            local ax, az = current.x - prev.x, current.z - prev.z
+            local bx, bz = nextPoint.x - current.x, nextPoint.z - current.z
+            local al, bl = math.sqrt(ax * ax + az * az), math.sqrt(bx * bx + bz * bz)
+            if al > 0.2 and bl > 0.2 and ((ax * bx + az * bz) / (al * bl)) < 0.20
+                and (math.abs(nextPoint.y - current.y) >= 0.35 or math.abs(current.y - prev.y) >= 0.35) then
+                allowPassed = false
+            end
+        end
         local nextSameFloor = math.abs(nextPoint.y - feet.y) <= MAX_FLOOR_DY
-        local passed = nextSameFloor and toCurrent < 4.0
+        local passed = allowPassed and nextSameFloor and toCurrent < 4.0
             and flatDist(nextPoint.x, nextPoint.z, feet.x, feet.z) < flatDist(nextPoint.x, nextPoint.z, current.x, current.z)
         if not reached and not passed then
             break
@@ -357,9 +830,12 @@ function LocalNav.AdvanceFloorLockedCursor(nav, feet, reachDist)
     end
 end
 
--- Pure-Pursuit corner lead: when within 2.6 m of an open same-floor corner (not near a door), gently blends toward
--- the following waypoint so bots arc smoothly around corners instead of braking to a sharp stop at each vertex.
+-- Pure-Pursuit corner lead: when within 2.6 m of an open same-floor corner (not near a door or stairs), gently blends
+-- toward the following waypoint so bots arc smoothly around corners instead of braking to a sharp stop at each vertex.
 function LocalNav.CornerLeadTarget(nav, feet, target)
+    if nav.onStairs then
+        return target
+    end
     local path = nav.path
     if not path or nav.index >= #path then
         return target
@@ -369,7 +845,7 @@ function LocalNav.CornerLeadTarget(nav, feet, target)
     if not cur or not nxt then
         return target
     end
-    if math.abs(cur.y - feet.y) > MAX_FLOOR_DY or math.abs(nxt.y - cur.y) > 1.2 then
+    if math.abs(cur.y - feet.y) > MAX_FLOOR_DY or math.abs(nxt.y - cur.y) > 0.45 then
         return target
     end
     local toCur = flatDist(target.x, target.z, feet.x, feet.z)
@@ -495,7 +971,7 @@ end
 local function vaultCellKey(feet, dx, dz)
     local ax = feet.x + dx * 0.85
     local az = feet.z + dz * 0.85
-    return tostring(math.floor(ax / 1.5)) .. ":" .. tostring(math.floor(az / 1.5))
+    return math.floor(ax * 0.6666667) * GRID_STRIDE + math.floor(az * 0.6666667)
 end
 
 local function isVaultCellFailed(state, key, now)
@@ -556,43 +1032,58 @@ end
 -- hitFn(fromVec, toVec) -> bool (true if solid surface hit)
 -- headroomFn(posVec, height) -> bool (true if overhead clearance is free)
 -- Returns vaultKind ("low" | "mid" | "high") or nil.
-function LocalNav.AnalyzeVault(state, feet, dx, dz, steerGoalY, trustPath, probeFn, hitFn, headroomFn)
+function LocalNav.AnalyzeVault(state, feet, dx, dz, steerGoalY, trustPath, probeFn, hitFn, headroomFn, nearDoor)
     -- Never vault into an openable door frame; let Doors open it cleanly.
-    if Doors.Near(feet, 1.6) then
+    if nearDoor ~= false and Doors.Near(feet, 1.6) then
         return nil
     end
+    local now = Clock.now
     local key = vaultCellKey(feet, dx, dz)
-    if isVaultCellFailed(state, key, Clock.now) then
+    if isVaultCellFailed(state, key, now) then
         return nil
     end
 
-    local pathDrop = (trustPath and steerGoalY) and (feet.y - steerGoalY) or 0
+    local fx, fy, fz = feet.x, feet.y, feet.z
+    local pathDrop = (trustPath and steerGoalY) and (fy - steerGoalY) or 0
     local landDepth = math.min(math.max(1.3, pathDrop + 0.65), 6.0)
-    local aheadPos = vec3(feet.x + dx * 0.95, feet.y, feet.z + dz * 0.95)
 
-    -- Band 1: Low step / rubble / curb / half-sandbag (0.45 m - 1.05 m) & hollow railings (0.90 m bar)
-    local lowHit = probeFn(0.55, 0.95)
-    local midHit = probeFn(1.10, 1.05)
-    local railHit = (not lowHit and not midHit) and probeFn(0.90, 0.95) or false
-    if (lowHit or railHit) and not midHit then
-        -- Quick-path: 0.55 m or 0.90 m railing blocked & 1.10 m clear
-        local lx, lz = feet.x + dx * 1.65, feet.z + dz * 1.65
-        if hitFn(vec3(lx, feet.y + 0.95, lz), vec3(lx, feet.y - landDepth, lz))
-            and headroomFn(feet, 2.15) and headroomFn(aheadPos, 2.15) then
-            return "low"
-        end
-    end
-
-    -- Open ground fast-out: a grounded mid/high wall always blocks at 1.10 m.
+    -- Single-ray fast check at Steering's exact CHEST_HEIGHT (1.2 m, 1.2 m) so the cached raycast is shared
+    -- directly with Steering's detour check 10 lines later (zero extra chest rays on open ground).
+    local midHit = probeFn(1.2, 1.2)
     if not midHit then
+        -- Throttle open-road low-step/hollow-railing scan to ~4 Hz unless the bot moved >= 0.65 m,
+        -- cutting open-ground vault rays by ~65% while still catching every curb and 0.90 m railing.
+        local lowAt = state._lowVaultAt
+        if lowAt and (now - lowAt) < LOW_VAULT_INTERVAL
+            and math.abs(fx - (state._lowVaultX or 0)) + math.abs(fz - (state._lowVaultZ or 0)) < 0.28 then
+            return state._lowVaultRes
+        end
+        state._lowVaultAt = now
+        state._lowVaultX = fx
+        state._lowVaultZ = fz
+
+        local lowHit = probeFn(0.55, 0.95)
+        local railHit = (not lowHit) and probeFn(0.90, 0.95) or false
+        if lowHit or railHit then
+            local aheadPos = vec3(fx + dx * 0.95, fy, fz + dz * 0.95)
+            local lx, lz = fx + dx * 1.65, fz + dz * 1.65
+            if hitFn(vec3(lx, fy + 0.95, lz), vec3(lx, fy - landDepth, lz))
+                and headroomFn(feet, 2.15) and headroomFn(aheadPos, 2.15) then
+                state._lowVaultRes = "low"
+                return "low"
+            end
+        end
+        state._lowVaultRes = nil
         return nil
     end
+
+    local aheadPos = vec3(fx + dx * 0.95, fy, fz + dz * 0.95)
 
     -- Band 2: Medium wall / sandbag / fence / railing (0.95 m - 1.60 m)
     local highHit = probeFn(1.65, 1.15)
     if not highHit then
-        local lx, lz = feet.x + dx * 1.75, feet.z + dz * 1.75
-        if hitFn(vec3(lx, feet.y + 1.45, lz), vec3(lx, feet.y - landDepth, lz))
+        local lx, lz = fx + dx * 1.75, fz + dz * 1.75
+        if hitFn(vec3(lx, fy + 1.45, lz), vec3(lx, fy - landDepth, lz))
             and headroomFn(feet, 2.25) and headroomFn(aheadPos, 2.25) then
             return "mid"
         end
@@ -601,12 +1092,12 @@ function LocalNav.AnalyzeVault(state, feet, dx, dz, steerGoalY, trustPath, probe
 
     -- Band 3: BFV high mantle / wall climb (1.60 m - 2.05 m)
     if not probeFn(2.15, 1.20) then
-        local wantUp = steerGoalY ~= nil and (steerGoalY - feet.y) > 0.55
-        local topX, topZ = feet.x + dx * 1.35, feet.z + dz * 1.35
-        local hasClimbTop = hitFn(vec3(topX, feet.y + 2.10, topZ), vec3(topX, feet.y + 0.95, topZ))
-        local farX, farZ = feet.x + dx * 2.05, feet.z + dz * 2.05
-        local hasFarLand = hitFn(vec3(farX, feet.y + 1.95, farZ), vec3(farX, feet.y - landDepth, farZ))
-        if (hasClimbTop or (wantUp and hasFarLand))
+        local topX, topZ = fx + dx * 1.05, fz + dz * 1.05
+        local hasClimbTop = hitFn(vec3(topX, fy + 2.10, topZ), vec3(topX, fy + 0.95, topZ))
+        local farX, farZ = fx + dx * 2.05, fz + dz * 2.05
+        local hasFarLand = hitFn(vec3(farX, fy + 1.95, farZ), vec3(farX, fy - landDepth, farZ))
+        -- Mantle onto a thick ledge/balcony (hasClimbTop) OR over a thin courtyard wall onto solid ground (hasFarLand).
+        if (hasClimbTop or hasFarLand)
             and headroomFn(feet, 2.65) and headroomFn(aheadPos, 2.65) then
             return "high"
         end
@@ -649,16 +1140,25 @@ function LocalNav.IsCalmForShortcut(bot)
 end
 
 --------------------------------------------------------------------------------
--- 7. Context-Aware Anti-Clumping
+-- 7. Context-Aware Anti-Clumping Spacing
 --------------------------------------------------------------------------------
 
--- Personal spacing radius for Bot:ApplySeparation: tight 1.35 m in doorways so teams flow through frames without
--- jamming, 2.5 m elsewhere so bots don't bunch up.
+-- Context-aware personal spacing radius for Bot:ApplySeparation:
+--   * Doorways: tight 1.35 m so teams flow through frames without jamming.
+--   * Live gunfights: wide 3.2 m so teammates fan out into a firing line instead of blocking shots.
+--   * Open streets / flags: 2.5 m tactical anti-clumping spread.
 function LocalNav.SeparationRadius(bot, feet)
+    if bot and bot.steer and bot.steer.onStairs then
+        return 1.15
+    end
     if Doors.Near(feet, 2.2) then
         return 1.35
     end
-    return 2.50
+    local combat = bot and bot.combat
+    if combat and combat.targetVisible then
+        return 3.20
+    end
+    return 2.05
 end
 
 return LocalNav

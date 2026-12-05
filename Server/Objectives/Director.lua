@@ -52,8 +52,36 @@ local function updateTeam(team, units, objectives, logNow)
     local function contested(f)
         return objectives[f].contested
     end
+    local heldCount = nf - hostile
+    -- Identify the frontline held flag nearest the lone hostile objective when hostile == 1 and heldCount >= 1
+    -- (Conquest single-flag stalemate: avoid dumping 16-20 attackers into one meatgrinder tunnel while under-guarding the frontline).
+    local singleFrontHeld = nil
+    if hostile == 1 and heldCount >= 1 then
+        local enemyIdx = nil
+        for f = 1, nf do
+            if not held(f) then
+                enemyIdx = f
+                break
+            end
+        end
+        if enemyIdx then
+            local bestD = math.huge
+            for f = 1, nf do
+                if held(f) then
+                    local d = flat(objectives[f].position, objectives[enemyIdx].position)
+                    if d < bestD then
+                        bestD = d
+                        singleFrontHeld = f
+                    end
+                end
+            end
+        end
+    end
     local function guardCap(f)
         local cap = objectives[f].maxCapture
+        if singleFrontHeld and f == singleFrontHeld then
+            return math.max(cap, 8)
+        end
         return contested(f) and math.max(cap, 6) or math.min(cap, 4)
     end
     local n = #units
@@ -76,7 +104,12 @@ local function updateTeam(team, units, objectives, logNow)
         end
     else
         -- Guards: keep posted guards on flags still held (within the caps), then fill contested / nearby held flags.
+        -- On a single-hostile Conquest front (heldCount >= 1), cap the assault blob so excess bots screen the frontline flag.
         local budget = math.min(n // 3, n - 1)
+        if singleFrontHeld and n >= 12 then
+            local maxAssault = math.max(10, math.min(13, math.ceil(n * 0.52)))
+            budget = math.min(n - 1, math.max(budget, n - maxAssault))
+        end
         for _, u in ipairs(units) do
             local o = u.bot.objective
             local f = indexOf(o.directorKey)
@@ -91,11 +124,13 @@ local function updateTeam(team, units, objectives, logNow)
             local bestUnit, bestFlag, bestScore = nil, nil, math.huge
             for f = 1, nf do
                 if held(f) and guards[f] < guardCap(f) then
+                    local maxGuardDist = (singleFrontHeld and f == singleFrontHeld) and 220 or 150
                     for _, u in ipairs(units) do
                         if not u.used then
                             local d = flat(objectives[f].position, u.position)
-                            if d <= 150 then
+                            if d <= maxGuardDist then
                                 local score = d - (guards[f] > 0 and 250 or 0) - (contested(f) and 300 or 0)
+                                    - ((singleFrontHeld and f == singleFrontHeld) and 180 or 0)
                                 if score < bestScore then
                                     bestUnit, bestFlag, bestScore = u, f, score
                                 end
@@ -119,7 +154,7 @@ local function updateTeam(team, units, objectives, logNow)
         for _, u in ipairs(units) do
             attackers += u.used and 0 or 1
         end
-        local share = (attackers + hostile - 1) // hostile + 1
+        local share = hostile > 1 and ((attackers + hostile - 1) // hostile) or (attackers + 1)
         for _, u in ipairs(units) do
             if not u.used then
                 local o = u.bot.objective

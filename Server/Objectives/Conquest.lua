@@ -6,6 +6,7 @@ local Clock = require('../Clock')
 local Log = require('../Log')
 local Stats = require('../Stats')
 local Steering = require('../Movement/Steering')
+local LocalNav = require('../Movement/LocalNav')
 local Navigator = require('../Movement/Navigator')
 local BadGoals = require('../Movement/BadGoals')
 local Vehicles = require('../Vehicles')
@@ -23,9 +24,50 @@ local TEAMMATE_PENALTY = 60.0 -- metres of extra cost per teammate bot already g
 -- Spots bots picked lately on and around flags ({ x, y, z, at }, the newest 64): patrol and support picks keep apart.
 local patrolSpots = {}
 local patrolNext = 1
+-- Online-learned multi-floor capture cache (flagKey -> { topY, lowerY, at }, zero map names):
+-- populated ONLY when a bot actually triggers Points.IsInside on a lower level >= 3 m below topY.
+local floorCache = {}
+local cachedFlagCount = -1
+local cachedFirstKey = nil
+local cachedFlagSpacing = 90.0
 
 local function flat(a, b)
     return math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2)
+end
+
+-- Online runtime map scale from live capture points (zero map names, zero pre-baked waypoints).
+local function runtimeFlagSpacing()
+    local points = Points.List()
+    if not points or #points < 2 then
+        return 90.0
+    end
+    local firstKey = points[1].key
+    if #points == cachedFlagCount and firstKey == cachedFirstKey then
+        return cachedFlagSpacing
+    end
+    local sum, n = 0.0, 0
+    for i = 1, #points do
+        local pi = points[i].position
+        if pi then
+            local best = math.huge
+            for j = 1, #points do
+                if i ~= j and points[j].position then
+                    local d = flat(pi, points[j].position)
+                    if d > 15.0 and d < best then
+                        best = d
+                    end
+                end
+            end
+            if best < math.huge then
+                sum += best
+                n += 1
+            end
+        end
+    end
+    cachedFlagCount = #points
+    cachedFirstKey = firstKey
+    cachedFlagSpacing = n > 0 and (sum / n) or 90.0
+    return cachedFlagSpacing
 end
 
 local function notePatrolSpot(spot)
@@ -92,13 +134,48 @@ end
 BadGoals.OnBadGoal = Conquest.GoalUnreachable
 Steering.OnLongStuck = Conquest.LongStuck
 
+-- Spreads a resolved flag surface so bots never stack onto 1 millimetre point on narrow viaducts/platforms.
+local function spreadOnSurface(p, surface, offsetX, offsetZ, radius)
+    local sx, sz = p.position.x + offsetX * radius, p.position.z + offsetZ * radius
+    local hit = snapAt(sx, surface.y + 0.5, sz)
+    if hit then
+        return hit
+    end
+    -- Narrow deck/bridge: probe shortened offsets on the same elevation before falling back to `surface`.
+    local baseAng = math.atan2(offsetZ, offsetX)
+    local baseR = math.max(0.22, math.sqrt(offsetX * offsetX + offsetZ * offsetZ)) * radius
+    for _, step in ipairs({
+        { 0.0, 0.50 }, { 1.05, 0.48 }, { -1.05, 0.48 }, { 2.09, 0.45 }, { -2.09, 0.45 },
+    }) do
+        local a = baseAng + step[1]
+        local r = baseR * step[2]
+        local alt = snapAt(p.position.x + math.cos(a) * r, surface.y + 0.5, p.position.z + math.sin(a) * r)
+        if alt then
+            return alt
+        end
+    end
+    return surface
+end
+
 -- The walkable spot on a flag's own level. The flag's transform is its marker, 4-11 m up, so scan down in 1.5 m steps
--- and take the first navmesh found (a bridge deck before the ground below). Returns the bot's offset spot on it.
-local function resolveGoal(p, offsetX, offsetZ)
+-- and take the first navmesh found (a bridge deck before the ground below). When a lower floor has been online-verified
+-- to capture (via Points.IsInside), ~35% of bots (or those arriving from below) split onto the lower floor to stop jams.
+local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
     local radius = Points.Radius(p)
     local spot = vector.create(p.position.x + offsetX * radius, p.position.y, p.position.z + offsetZ * radius)
     if not NavMesh:IsAvailable() then
         return spot
+    end
+    local fc = p.key and floorCache[p.key] or nil
+    if fc and fc.lowerY and (Clock.now - fc.at) < 300.0 and flat(fc, p.position) < 2.0 then
+        local wantLower = (botId and (botId % 3 == 0)) or (feetY ~= nil and feetY < fc.lowerY + 1.8)
+        if wantLower then
+            local lowSpot = snapAt(spot.x, fc.lowerY + 0.5, spot.z)
+                or snapAt(p.position.x, fc.lowerY + 0.5, p.position.z)
+            if lowSpot then
+                return spreadOnSurface(p, lowSpot, offsetX, offsetZ, radius)
+            end
+        end
     end
     local drop = -0.5
     while drop <= 13.0 do
@@ -116,7 +193,15 @@ local function resolveGoal(p, offsetX, offsetZ)
             ring += 2.5
         end
         if surface then
-            return snapAt(spot.x, surface.y + 0.5, spot.z) or surface
+            if p.key then
+                local rec = floorCache[p.key]
+                if not rec or (Clock.now - rec.at) >= 300.0 or flat(rec, p.position) > 2.0 then
+                    floorCache[p.key] = { x = p.position.x, z = p.position.z, topY = surface.y, lowerY = nil, at = Clock.now }
+                elseif surface.y > rec.topY then
+                    rec.topY = surface.y
+                end
+            end
+            return spreadOnSurface(p, surface, offsetX, offsetZ, radius)
         end
         drop += 1.5
     end
@@ -512,23 +597,36 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
     local inside = Points.IsInside(p, bot.player)
     local radius = Points.Radius(p)
     if flag.goalFor ~= p.key then
-        flag.goal = resolveGoal(p, flag.offsetX, flag.offsetZ)
+        flag.goal = resolveGoal(p, flag.offsetX, flag.offsetZ, bot.player and bot.player.id or nil, feet.y)
         flag.goalFor = p.key
         Log.Limited("flag goal", string.format("%s flag %s at y %.1f -> goal [%.1f, %.1f, %.1f] (%.1f m below the flag marker)", bot.name,
             p.name, p.position.y, flag.goal.x, flag.goal.y, flag.goal.z, p.position.y - flag.goal.y))
+    end
+    -- Online two-floor learning: if a bot is verified INSIDE the capture zone on a lower level >= 3 m below topY,
+    -- record that lower floor so subsequent squads can split across both floors without choking a single staircase.
+    if inside and p.key then
+        local fc = floorCache[p.key]
+        if fc and fc.topY and flat(fc, p.position) < 2.0 and feet.y <= fc.topY - 3.0 and feet.y >= fc.topY - 11.0 then
+            if not fc.lowerY then
+                Stats.Add("navMultiFloorLearned")
+            end
+            fc.lowerY = feet.y
+            fc.at = Clock.now
+        end
     end
     local goal = flag.goal
     local distance = flat(goal, feet)
     local centreDistance = flat(p.position, feet)
 
-    -- Enough teammates inside (MaxCaptureMultiplier - more capture no faster): wait at a support spot outside instead.
-    if not inside then
+    -- Enough teammates inside an unsecured flag (MaxCaptureMultiplier): only park close extra bots briefly on a wider
+    -- perimeter (never trap bots outside an already-owned flag or 3 radii away getting farmed from elevated bridges).
+    if not inside and not Points.Secured(p, team) then
         local mates = tick.insideByTeam[p.key] and tick.insideByTeam[p.key][team] or 0
-        if mates >= p.maxCapture and centreDistance < radius * 3 then
+        if mates >= p.maxCapture and centreDistance < radius * 1.8 then
             flag.supportTimer -= deltaTime
             if flag.supportFor ~= p.key or flag.supportTimer <= 0 then
                 flag.supportFor = p.key
-                flag.supportTimer = 10 + math.random() * 8
+                flag.supportTimer = 4 + math.random() * 3
                 pickSupportSpot(flag, p, feet)
                 Stats.Add("supportSpots")
                 Log.Limited("support spot", string.format("%s (team %d): %d teammates already inside %s (MaxCaptureMultiplier %d) - support spot %.1f m from it, outside the area",
@@ -536,7 +634,7 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
             end
             bot.objective.activity = "support outside " .. p.name
             if flat(flag.supportSpot, feet) > 2.5 then
-                Navigator.NavigateTo(bot, transform, flag.supportSpot, deltaTime, centreDistance > radius * 2)
+                Navigator.NavigateTo(bot, transform, flag.supportSpot, deltaTime, centreDistance > radius * 1.4)
                 return
             end
             -- There: watch the approach (the threat side), else the flag; now and then a step sideways.
@@ -550,11 +648,14 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
     end
     flag.supportFor = nil
 
-    -- Under or over the goal on another level for 3 s: that level is unreachable, so use the bot's own level.
+    -- Under or over the goal on another level: give bots 8 s to find stairs up onto elevated bridges (e.g. elevated
+    -- railways) before resolving the mismatch; widen horizontal match zone so bots under a multi-floor flag never stall.
     local sameLevel = math.abs(feet.y - goal.y) < 3
-    if not sameLevel and distance < 3 then
-        flag.levelMismatchTimer += deltaTime
-        if flag.levelMismatchTimer > 3 then
+    local mismatchRange = math.max(5.0, radius * 0.40)
+    if not sameLevel and distance < mismatchRange then
+        local stuckBoost = (bot.nav and bot.nav.stuck) and 2.0 or 1.0
+        flag.levelMismatchTimer += deltaTime * stuckBoost
+        if flag.levelMismatchTimer > (inside and 2.5 or 8.0) then
             flag.goal = vector.create(goal.x, feet.y, goal.z)
             goal = flag.goal
             flag.levelMismatchTimer = 0
@@ -574,25 +675,26 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
         Log.Limited("inside flag", string.format("%s inside %s (the game's list) at y %.1f, %.1f m from its spot - holding this level",
             bot.name, p.name, feet.y, distance))
     end
-    -- A new flag 42 m+ away: two bots in three go via a flank point off the straight line, so the team spreads over
-    -- side streets instead of one lane (compact maps like Rotterdam have flags 50-95 m apart; the old 80 m rarely fired).
-    -- Even squads take one side, odd squads the other; the offset grows with the distance (18-42 m).
+    -- Map-agnostic online multi-probe flanking (zero pre-baked waypoints): adapts lateral spread automatically to
+    -- runtime flag spacing and splits crowded corridors onto parallel lanes using CrowdHeat + DangerHeat.
     if flag.flankFor ~= p.key then
         flag.flankFor = p.key
         flag.flankActive = false
-        if centreDistance > 42 and math.random() < 0.65 then
-            local ux, uz = (p.position.x - feet.x) / centreDistance, (p.position.z - feet.z) / centreDistance
-            local squadId = bot.player.squadId or 0
-            local side = squadId > 0 and (squadId % 2 == 0 and 1 or -1) or (math.random() < 0.5 and -1 or 1)
-            local lateral = math.min(math.max(18, centreDistance * 0.34), 42)
-            local out = lateral * (0.75 + math.random() * 0.45) * side
-            local query = vector.create(feet.x + ux * centreDistance * 0.5 - uz * out, (feet.y + p.position.y) * 0.5 + 2,
-                feet.z + uz * centreDistance * 0.5 + ux * out)
-            local onMesh = NavMesh:Snap(query)
-            if onMesh and flat(onMesh, query) < 12 and not Game:IsOutsideCombatArea(onMesh, team) then
+        local straightCrowd = 0.0
+        if centreDistance > 60 and LocalNav.CrowdHeat then
+            local mx = (feet.x + p.position.x) * 0.5
+            local mz = (feet.z + p.position.z) * 0.5
+            straightCrowd = LocalNav.CrowdHeat(team, mx, mz, 18.0, bot.player and bot.player.id or nil)
+        end
+        local crowdedLane = straightCrowd >= 2.8
+        local flankProb = crowdedLane and 0.65 or 0.50
+        if (centreDistance > 68 or (crowdedLane and centreDistance > 60)) and math.random() < flankProb then
+            local onMesh, out, side = LocalNav.PickOnlineFlank(bot, feet, p.position, team, runtimeFlagSpacing(), crowdedLane)
+            if onMesh then
                 flag.flankPoint = onMesh
                 flag.flankActive = true
                 Stats.Add("flankRoutes")
+                Stats.Add("navUrbanFlanks")
                 Log.Limited("flank", string.format("%s flanking: by a point %.0f m to the %s of the straight line to %s %.0f m away",
                     bot.name, math.abs(out), side < 0 and "left" or "right", p.name, centreDistance))
             end

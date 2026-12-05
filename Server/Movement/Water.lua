@@ -16,8 +16,9 @@ local SWIM_EXIT_DEPTH = 0.8 -- ExitSwimStateDepth
 local GROUND_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll,
     RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
 
--- Out to 20 m (10 m mostly found nothing).
+-- Out to 20 m first (cheap); far fallback rings only searched when a wide sheer-walled canal has no exit within 20 m.
 local EXIT_DISTANCES = { 1.2, 2.0, 3.0, 4.5, 6.0, 8.0, 10.0, 12.5, 15.0, 17.5, 20.0 }
+local EXIT_FAR_DISTANCES = { 25.0, 32.0 }
 
 -- The ground under the water at (x, z): cell (0.5 m) -> ground y, per level. Water doesn't move.
 local groundCache = {}
@@ -99,22 +100,33 @@ local function headroom(at, height)
     return ray(at + vector.create(0, 0.3, 0), at + vector.create(0, height, 0)) == nil
 end
 
--- A spot to climb out: land 0.25-1.9 m above the swimmer's feet, flat, with no wall above the ledge on the way and room
--- to stand on it, within 20 m - the nearest one each of 16 ways, then the one most toward the goal (goalDir).
-local function findExit(feet, state, gdx, gdz)
+local function isBadExit(state, x, landY, z)
+    local ring = state.badExits
+    if ring then
+        for i = 1, #ring do
+            local bad = ring[i]
+            if bad and math.sqrt((x - bad.x) ^ 2 + (z - bad.z) ^ 2) < 2.8 and math.abs(landY - bad.y) < 1.0 then
+                return true
+            end
+        end
+    end
+    local bad = state.badExit
+    return bad ~= nil and math.sqrt((x - bad.x) ^ 2 + (z - bad.z) ^ 2) < 2.8 and math.abs(landY - bad.y) < 1.0
+end
+
+local function scanExits(feet, state, gdx, gdz, distances)
     local best, bestScore = nil, math.huge
     for k = 0, 15 do
         local angle = 0.3926991 * k
         local dx, dz = math.cos(angle), math.sin(angle)
-        for _, distance in ipairs(EXIT_DISTANCES) do
+        for _, distance in ipairs(distances) do
             local x, z = feet.x + dx * distance, feet.z + dz * distance
             local hit = ray(vector.create(x, feet.y + 2.5, z), vector.create(x, feet.y - 0.3, z))
             if hit and hit.normal.y >= 0.65 then
                 local landY = hit.position.y
                 local rise = landY - feet.y
                 if rise >= 0.25 and rise <= 1.9 and not Water.InWater(x, landY, z) then
-                    local bad = state.badExit
-                    if bad and math.sqrt((x - bad.x) ^ 2 + (z - bad.z) ^ 2) < 2.5 and math.abs(landY - bad.y) < 1.0 then
+                    if isBadExit(state, x, landY, z) then
                         break -- tried it and didn't get out there
                     end
                     -- Room for the body above the ledge all the way: rays run 1 m past the spot, and a hit short of it
@@ -131,22 +143,31 @@ local function findExit(feet, state, gdx, gdz)
                     if walled or not headroom(land, 1.8) then
                         break -- a wall above the ledge this way: nothing further out either
                     end
-                    -- Only navmesh land out of the water (under ExitSwimStateDepth): bots on a submerged sandbar have no
-                    -- path on and drown. Look further out.
-                    if not Water.OnLand(land) or Water.Depth(x, landY, z) >= SWIM_EXIT_DEPTH then
+                    -- Only navmesh land out of the water (under ExitSwimStateDepth), with dry footing 0.9 m past the
+                    -- lip so bots don't climb onto a narrow wet coping stone and immediately fall back into the canal.
+                    if not Water.OnLand(land) or Water.Depth(x, landY, z) >= SWIM_EXIT_DEPTH
+                        or Water.IsWaterAt(x + dx * 0.9, landY, z + dz * 0.9) then
                         Stats.Add("swimExitsOffMesh")
-                        continue
+                    else
+                        -- Strongly prefer low slipways/stairs (rise <= 1.35 m) over steep sheer canal walls (~1.85 m).
+                        local climbPenalty = rise > 1.35 and (rise - 1.35) * 20.0 or 0.0
+                        local score = distance - 3.0 * (dx * gdx + dz * gdz) + climbPenalty
+                        if score < bestScore then
+                            best, bestScore = land, score
+                        end
+                        break -- the nearest land this way
                     end
-                    local score = distance - 3.0 * (dx * gdx + dz * gdz)
-                    if score < bestScore then
-                        best, bestScore = land, score
-                    end
-                    break -- the nearest land this way
                 end
             end
         end
     end
     return best
+end
+
+-- A spot to climb out: land 0.25-1.9 m above the swimmer's feet, flat, with no wall above the ledge on the way and room
+-- to stand on it, within 20 m (falling back to 25-32 m for wide sheer-walled canals).
+local function findExit(feet, state, gdx, gdz)
+    return scanExits(feet, state, gdx, gdz, EXIT_DISTANCES) or scanExits(feet, state, gdx, gdz, EXIT_FAR_DISTANCES)
 end
 
 -- The game's water at a ground point or within 1.5 m of it: a spot a bot can't stand on, or whose last step on the way
@@ -247,6 +268,10 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
         water.exitTime += deltaTime
         if feet.y > exit.y - 0.3 or not inWater then
             water.exit = nil
+            if not inWater then
+                water.badExits = nil
+                water.badExit = nil
+            end
             bot.nav.stuck = true -- re-plan from the land
             Stats.Add("swimExitsOut")
             Log.Limited("swim out", string.format("%s climbed out of the water at [%.1f, %.1f, %.1f] after %.1f s (%d jumps, %s)", bot.name,
@@ -256,6 +281,10 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
             water.exit = nil
             water.exitSearch = 0
             water.badExit = exit
+            water.badExits = water.badExits or {}
+            local bidx = ((water.badExitIdx or 0) % 4) + 1
+            water.badExits[bidx] = exit
+            water.badExitIdx = bidx
             Stats.Add("swimExitsGivenUp")
             Log.Limited("swim give up", string.format("%s: no way out of the water at [%.1f, %.1f, %.1f] after 8 s (%.1f m from it, %d jumps) - trying another",
                 bot.name, exit.x, exit.y, exit.z, math.sqrt((exit.x - feet.x) ^ 2 + (exit.z - feet.z) ^ 2), water.exitJumps))

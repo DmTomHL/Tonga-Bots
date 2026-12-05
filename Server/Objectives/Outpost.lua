@@ -131,16 +131,20 @@ local function scanTowers()
             -- who may build it (TeamRestriction: 0 neutral, else the team's id - BuildTest) and what it is.
             local d = ReconstructionEntityData(piece.data)
             local category = fortCategory(d)
-            local nearest, nearestDistance = nil, SUPPLY_PRIORITY[category] and SUPPLY_RANGE or FORT_RANGE
-            for _, t in ipairs(list) do
-                local distance = flat(transform.trans, t.position)
-                if distance <= nearestDistance then
-                    nearest, nearestDistance = t, distance
+            if not SUPPLY_PRIORITY[category] and Build.IsWire(category, d) then
+                Stats.Add("navWireBuildsSkipped")
+            else
+                local nearest, nearestDistance = nil, SUPPLY_PRIORITY[category] and SUPPLY_RANGE or FORT_RANGE
+                for _, t in ipairs(list) do
+                    local distance = flat(transform.trans, t.position)
+                    if distance <= nearestDistance then
+                        nearest, nearestDistance = t, distance
+                    end
                 end
-            end
-            if nearest then
-                table.insert(nearest.forts, { entity = piece, restriction = d.TeamRestriction or 0, distance = nearestDistance,
-                    category = category })
+                if nearest then
+                    table.insert(nearest.forts, { entity = piece, restriction = d.TeamRestriction or 0, distance = nearestDistance,
+                        category = category })
+                end
             end
         end
         entity = iterator:Next()

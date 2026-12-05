@@ -7,6 +7,7 @@ local Clock = require('../Clock')
 local Log = require('../Log')
 local Stats = require('../Stats')
 local Steering = require('../Movement/Steering')
+local LocalNav = require('../Movement/LocalNav')
 local Water = require('../Movement/Water')
 local BadGoals = require('../Movement/BadGoals')
 local Perception = require('Perception')
@@ -149,6 +150,7 @@ function Combat.Reset(bot)
     combat.humanHit = nil
     -- A new life isn't behind the old one's cover.
     bot.cover.active, bot.cover.cooldown = false, 0.0
+    bot.wireBackoff = nil
     -- The grenade and launcher are the new loadout's; the shared 15-25 s throw cooldown is kept.
     local grenades, fresh = bot.grenades, Grenades.NewState()
     fresh.cooldown = grenades.cooldown
@@ -461,6 +463,19 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
             return "owned", "defuse first"
         end
     end
+    -- Stepping back off barbed wire it just walked into (onDamage), so it doesn't stand in it taking repeated hits.
+    if bot.wireBackoff then
+        local wb = bot.wireBackoff
+        if Clock.now >= wb.untilAt then
+            bot.wireBackoff = nil
+        else
+            local dx, dz = me.feet.x - wb.point.x, me.feet.z - wb.point.z
+            local wd = math.sqrt(dx * dx + dz * dz)
+            local ax, az = wd > 0.1 and dx / wd or -me.fwdX, wd > 0.1 and dz / wd or -me.fwdZ
+            moveOnRows(bot, transform, vector.create(wb.point.x + ax * 3.5, me.feet.y, wb.point.z + az * 3.5))
+            return "hold"
+        end
+    end
     if Grenades.Consider(bot, soldier, combat, me, alive, deltaTime) then
         Grenades.Update(bot, soldier, me, deltaTime)
         return "hold"
@@ -532,12 +547,15 @@ local function onDamage(soldier, info, giverInfo)
             Stats.Add("botHitsNoGiver")
             Stats.Add("botHitsNoGiver_" .. tostring(weapon))
             local at = soldier.worldTransform.trans
-            -- Barbed wire (damage type 3, no bullet or blast): block the spot for paths for 2 minutes and re-path, so the
-            -- bot goes round it. Not for a builder at its piece: it builds from there.
+            -- Barbed wire (damage type 3, no bullet or blast): hard-block the spot for paths for 5 minutes, mark it for
+            -- local steering, step back off it for 0.65 s and re-path, so the bot goes round it instead of standing in it.
+            -- Not for a builder at its piece: it builds from there.
             if giverInfo and giverInfo.damageType == 3 and not info.isBulletDamage and not info.isExplosionDamage
                 and not victim.build and Clock.now - (victim.wireMarkAt or -1e9) > 1.0 then
                 victim.wireMarkAt = Clock.now
-                NavMesh:MarkBlocked(at, 2.0, 120)
+                LocalNav.NoteWireSpot(at, 300.0)
+                victim.wireBackoff = { point = at, untilAt = Clock.now + 0.65 }
+                NavMesh:MarkHardBlocked(at, 2.2, 300)
                 if victim.nav then
                     victim.nav.stuck = true
                 end

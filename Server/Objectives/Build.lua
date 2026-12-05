@@ -112,6 +112,23 @@ function Build.Category(data)
     return ""
 end
 
+-- True for barbed/razor wire fortifications so bots never build wire that traps their own team,
+-- and so Fortify can proactively mark constructed wire as a NavMesh obstacle before bots walk into it.
+function Build.IsWire(category, data)
+    local lower = string.lower(tostring(category or ""))
+    if lower:find("wire", 1, true) or lower:find("barbed", 1, true) or lower:find("razor", 1, true) then
+        return true
+    end
+    local unlock = data and data.ReconstructionCategorization
+    if unlock and unlock:Is("UnlockAsset") then
+        local name = string.lower(tostring(UnlockAsset(unlock).name or ""))
+        if name:find("wire", 1, true) or name:find("barbed", 1, true) or name:find("razor", 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
 -- Whether the build tool would work on `piece` for `team` (the game's own checks): not locked, build team 0 or ours.
 function Build.ToolCanBuild(piece, team)
     local buildTeam = piece.buildTeam or 0

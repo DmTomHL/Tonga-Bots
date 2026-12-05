@@ -6,6 +6,7 @@ local Log = require('../Log')
 local Stats = require('../Stats')
 local Navigator = require('../Movement/Navigator')
 local Steering = require('../Movement/Steering')
+local LocalNav = require('../Movement/LocalNav')
 local Points = require('Points')
 local Build = require('Build')
 local Perception = require('../Combat/Perception')
@@ -25,7 +26,7 @@ local FORT_RANGE = 30.0
 local TEAM_FORT_JOBS = 4
 local FLAG_FORT_JOBS = 1
 local FORT_MAX_HEALTH = 300.0
-local FORT_SKIP = { StatsUnlockWindow = true, StatsUnlockLadder = true }
+local FORT_SKIP = { StatsUnlockWindow = true, StatsUnlockLadder = true, StatsUnlockBarbedWire = true, StatsUnlockWire = true }
 local SUPPORT_BONUS = 30.0    -- metres a support counts nearer when builders are picked (BFV's builder class)
 local ASSIGN_RANGE = 150.0    -- a builder comes from no further than this
 local STAND_DISTANCE = 1.4    -- from the station's base (the build tool reaches 3 m)
@@ -39,15 +40,16 @@ local JOB_TIMEOUT = 45.0      -- a builder not building at its station this long
 local RELEASE_TIME = 60.0     -- ... and not given that station again for this long
 
 local stations = {}   -- { entity, key (flag), category, restriction, distance }
+local wirePieces = {} -- { entity, pos } for proactive NavMesh obstacle marking while constructed
 local jobs = {}       -- player id -> { station, at, stand, gainAt, lastHealth, sides, glanceAt, finishedLogged }
 local progress = {}   -- station uniqueId -> { health, at, builtOn, skipUntil }
 local released = {}   -- player id -> { station uniqueId -> until } (JOB_TIMEOUT)
-local refreshTimer, scanTimer = 0.0, 0.0
+local refreshTimer, scanTimer, wireMarkTimer = 0.0, 0.0, 0.0
 local surveyed = false
 
 function Fortify.Reset()
-    stations, jobs, progress, released = {}, {}, {}, {}
-    refreshTimer, scanTimer = 0.0, 0.0
+    stations, wirePieces, jobs, progress, released = {}, {}, {}, {}, {}
+    refreshTimer, scanTimer, wireMarkTimer = 0.0, 0.0, 0.0
     surveyed = false
 end
 
@@ -68,7 +70,9 @@ end
 local function scan()
     local points = flagPoints()
     local list = {}
+    local wires = {}
     if #points == 0 then
+        wirePieces = wires
         return list
     end
     local iterator = EntityManager:GetIterator("ServerReconstructionEntity")
@@ -80,7 +84,12 @@ local function scan()
             local d = ReconstructionEntityData(piece.data)
             local category = Build.Category(d)
             local isStation = Build.SUPPLY_PRIORITY[category] ~= nil
-            local isFort = not isStation and not FORT_SKIP[category] and (piece.maxHealth or 0) < FORT_MAX_HEALTH
+            local isWire = not isStation and Build.IsWire(category, d)
+            if isWire then
+                table.insert(wires, { entity = piece, pos = transform.trans })
+                Stats.Add("navWireBuildsSkipped")
+            end
+            local isFort = not isStation and not isWire and not FORT_SKIP[category] and (piece.maxHealth or 0) < FORT_MAX_HEALTH
             if isStation or isFort then
                 local nearest, nearestDistance = nil, isStation and STATION_RANGE or FORT_RANGE
                 for _, p in ipairs(points) do
@@ -97,6 +106,7 @@ local function scan()
         end
         entity = iterator:Next()
     end
+    wirePieces = wires
     table.sort(list, function(a, b)
         local pa, pb = Build.SUPPLY_PRIORITY[a.category] or 99, Build.SUPPLY_PRIORITY[b.category] or 99
         if pa ~= pb then
@@ -285,7 +295,21 @@ function Fortify.Update(deltaTime, alive, botsById)
     if scanTimer <= 0 or not valid(stations) then
         scanTimer = SCAN_EVERY
         stations = scan()
+        wireMarkTimer = 0
         Stats.Add("fortifyScans")
+    end
+    -- Proactive barbed wire oracle: mark every currently constructed wire piece on NavMesh every 5 s (12 s TTL),
+    -- so bots route around wire BEFORE getting pricked; once destroyed, the lane reopens automatically.
+    wireMarkTimer -= REFRESH
+    if wireMarkTimer <= 0 and #wirePieces > 0 then
+        wireMarkTimer = 5.0
+        for _, w in ipairs(wirePieces) do
+            if w.entity and w.entity.isValid and w.entity.isConstructed then
+                NavMesh:MarkObstacle(w.pos, 1.8, 12)
+                LocalNav.NoteWireSpot(w.pos, 12.0)
+                Stats.Add("navWireOracleMarks")
+            end
+        end
     end
     assign(alive, botsById)
 end

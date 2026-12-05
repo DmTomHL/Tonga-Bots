@@ -22,6 +22,7 @@ local Combat = require('Combat/Combat')
 local Mcoms = require('Objectives/Mcoms')
 local Driving = require('Movement/Driving')
 local Navigator = require('Movement/Navigator')
+local LocalNav = require('Movement/LocalNav')
 
 local AIRBORNE_DEFENDER_GIVE_UP = 25.0 -- seconds a downed Airborne defender waits for a revive (Config.GiveUpSeconds 15 elsewhere)
 
@@ -82,7 +83,8 @@ local SUMMARY_ORDER = { "bots", "alive", "botsMadeRoom", "botsRefilled", "spawns
     "obstacleBlocks", "chokepointBlocks", "obstaclesLifted", "roamArrivals", "sprintTicks", "sprintAllowedTicks", "jumps",
     "navDoorAligns", "navTrafficYields", "navDoorBlocksAvoided", "navSquadPathsReused", "navOrcaYields", "navFloorLocks",
     "navSmartVaults", "navHighMantles", "navVaultFailed",
-    "navAntiClumpPushes",
+    "navAntiClumpPushes", "navUrbanFlanks", "navDangerAvoided", "navStairTicks",
+    "navWireBuildsSkipped", "navWireOracleMarks", "navWireAvoids", "navWireBlastsStarted",
     "badGoals", "goalsUnreachableByPath", "goalsOffBad", "badGoalsNoMove", "badGoalHolds",
     -- Objectives (Objectives/*): flags, the director, Rush's MCOMs, sectors.
     "objectiveTicks", "attackChoices", "defendChoices", "directorChoices", "directorAssignments", "flagRescues", "flagChanges",
@@ -747,6 +749,7 @@ function BotManager.OnEngineUpdate(deltaTime)
     local start = Perf.Start()
     if even or not lastAlive then
         lastAlive = #bots > 0 and Perception.Snapshot() or {}
+        LocalNav.UpdateAliveGrid(lastAlive)
         ShotTracer.Update() -- (rounds resolved against the fresh snapshot)
     end
     local alive = lastAlive
@@ -820,6 +823,12 @@ function BotManager.OnEngineUpdate(deltaTime)
             -- reviver is on its way.
             bot.downTime += bot.thinkTime
             bot.thinkTime = 0.0
+            if not bot.wasDown then
+                local tf = body.worldTransform
+                if tf and tf.trans then
+                    LocalNav.NoteDangerSpot(bot.player.teamId, tf.trans, 1.0)
+                end
+            end
             bot.wasDown = true
             -- (Final Stand: no respawn, so a downed bot never gives up; the game's own man-down time ends it.)
             local giveUpAfter = GameMode.IsFinalStand() and math.huge or Config.GiveUpSeconds

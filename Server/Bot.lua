@@ -347,25 +347,8 @@ end
 -- teammate line-of-fire blocking without jamming narrow doors.
 function Bot:ApplySeparation(transform, alive)
     local feet = transform.trans
-    local myId = self.player.id
     local space = LocalNav.SeparationRadius(self, feet)
-    local pushX, pushZ, nearest, yieldAhead = 0, 0, math.huge, false
-    for _, other in ipairs(alive) do
-        local p = other.position
-        if other.id ~= myId and not other.inVehicle and math.abs(p.y - feet.y) <= 2.0 then
-            local dx, dz = feet.x - p.x, feet.z - p.z
-            local d = math.sqrt(dx * dx + dz * dz)
-            nearest = math.min(nearest, d)
-            if d > 1e-3 and d < space then
-                local strength = (space - d) / space
-                pushX += dx / d * strength
-                pushZ += dz / d * strength
-                if other.player.onlineId ~= 0 or myId < other.id then
-                    yieldAhead = true
-                end
-            end
-        end
-    end
+    local pushX, pushZ, nearest, yieldAhead = LocalNav.ComputeSeparationPush(self, feet, space, alive)
     local f, r = transform.forward, transform.right
     local rowF, rowR = math.sqrt(f.x * f.x + f.z * f.z), math.sqrt(r.x * r.x + r.z * r.z)
     if (pushX == 0 and pushZ == 0) or rowF < 1e-3 or rowR < 1e-3 then
@@ -466,7 +449,7 @@ end
 function Bot:IsCalm()
     local combat, steer = self.combat, self.steer
     return combat ~= nil and steer ~= nil and not combat.targetVisible and combat.lastSeenTimer <= 0 and combat.attackerTimer <= 0
-        and combat.suppression <= 0.1 and not (self.grenades and self.grenades.timer > 0)
+        and combat.suppression <= 0.1 and not (self.grenades and self.grenades.timer > 0) and not self.wireClear and not self.wireBackoff
         and not (self.supplies and self.supplies.action) and not (self.revive and self.revive.started)
         and not (self.antiTank and (self.antiTank.rocket or self.antiTank.lunge or self.antiTank.mine))
         and steer.windowTimer <= 0 and steer.dropVaultTimer <= 0 and (steer.vaultHoldTimer or 0) <= 0 and not steer.water.swimming and not self.passive

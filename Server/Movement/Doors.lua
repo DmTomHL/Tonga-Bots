@@ -12,16 +12,24 @@ local REACH = 2.8        -- the door handle interaction's UseWithinRadius
 local STUCK_REACH = 1.5  -- bots caught on an open leaf stand 0.5-1.1 m from the door
 -- Doors don't move (their leaf does): refreshed every 10 s for doors streamed in later; every second cost up to 12 ms.
 local REFRESH = 10.0
+local CELL = 10.0        -- spatial grid cell size (m); matches Windows.lua so Near/NearestInfo are O(1)
+local INV_CELL = 1.0 / CELL
+local KEY_STRIDE = 65536
 
-local doors = {}         -- { entity, position, fx, fz, id }
+local doors = {}         -- { entity, position, x, y, z, fx, fz, id }
+local grid = {}          -- (cx * KEY_STRIDE + cz) -> { door, ... }
 local refreshTimer = 0.0
 -- Doors whose open side is flipped (a bot got stuck on the open leaf). Which open state is which side isn't in the data.
 local flipped = {}
 -- Re-swings per door: after both ways (2 within 15 s) with a bot still stuck, it isn't the door - left alone for 30 s.
 local reswings = {}
 
+local function cellKey(cx, cz)
+    return cx * KEY_STRIDE + cz
+end
+
 function Doors.Reset()
-    doors, flipped, reswings = {}, {}, {}
+    doors, grid, flipped, reswings = {}, {}, {}, {}
     refreshTimer = 0.0
 end
 
@@ -33,25 +41,41 @@ function Doors.Update(deltaTime)
     end
     refreshTimer = REFRESH
     local list = {}
+    local newGrid = {}
     local iterator = EntityManager:GetIterator("ServerAnimatedBarrierEntity")
     local entity = iterator:Next()
     while entity do
         local barrier = BarrierEntity(entity)
         local transform = barrier and barrier.transform
         if transform then
+            local pos = transform.trans
             local forward = transform.forward
-            local length = math.sqrt(forward.x ^ 2 + forward.z ^ 2)
-            table.insert(list, {
+            local length = math.sqrt(forward.x * forward.x + forward.z * forward.z)
+            local px, py, pz = pos.x, pos.y, pos.z
+            local entry = {
                 entity = barrier,
                 id = barrier.uniqueId,
-                position = transform.trans,
+                position = pos,
+                x = px,
+                y = py,
+                z = pz,
                 fx = length > 1e-3 and forward.x / length or 0,
                 fz = length > 1e-3 and forward.z / length or 1,
-            })
+            }
+            list[#list + 1] = entry
+            local key = cellKey(math.floor(px * INV_CELL), math.floor(pz * INV_CELL))
+            local bucket = newGrid[key]
+            if not bucket then
+                bucket = { entry }
+                newGrid[key] = bucket
+            else
+                bucket[#bucket + 1] = entry
+            end
         end
         entity = iterator:Next()
     end
     doors = list
+    grid = newGrid
 end
 
 -- The current state's edge destinations: lowest and highest, and whether they all go to one state (an open door: its
@@ -66,30 +90,44 @@ end
 
 -- A walking bot: a closed door within reach ahead (along dx, dz) is opened, away from the bot. True when one swung.
 function Doors.OpenAhead(bot, feet, dx, dz)
-    for _, door in ipairs(doors) do
-        local ox, oz = door.position.x - feet.x, door.position.z - feet.z
-        local barrier = door.entity
-        if math.abs(door.position.y - feet.y) <= 2.5 and ox * ox + oz * oz <= REACH * REACH and ox * dx + oz * dz >= -0.5
-            and not barrier.isMoving then
-            local maxDistance = barrier.maxDistance
-            local edges = barrier.edges
-            local low, high = destinations(edges)
-            if #edges > 0 and low ~= high and not (maxDistance and maxDistance > 0 and ox * ox + oz * oz > maxDistance * maxDistance) then
-                -- Swing it away from the bot: which open state is which side isn't in the data, so it follows the side
-                -- of the door's forward the bot stands on, flipped where a bot got caught on the leaf.
-                local inFront = -(ox * door.fx + oz * door.fz) > 0
-                local wanted = (inFront ~= (flipped[door.id] == true)) and high or low
-                for _, edge in ipairs(edges) do -- the first edge to it is the normal-speed one
-                    if edge.destination == wanted then
-                        local before = barrier.state
-                        local after = barrier:FollowEdge(edge.id, bot.player)
-                        if after and after ~= before then
-                            Stats.Add("doorsOpened")
-                            Log.Limited("door open", string.format("%s opened a door at [%.1f, %.1f, %.1f], %.1f m (state %d -> %d, %s its forward%s)",
-                                bot.name, door.position.x, door.position.y, door.position.z, math.sqrt(ox * ox + oz * oz), before, after,
-                                inFront and "in front of" or "behind", flipped[door.id] and ", flipped" or ""))
+    local fx, fy, fz = feet.x, feet.y, feet.z
+    local cx, cz = math.floor(fx * INV_CELL), math.floor(fz * INV_CELL)
+    local reachSq = REACH * REACH
+    for gx = cx - 1, cx + 1 do
+        local row = gx * KEY_STRIDE
+        for gz = cz - 1, cz + 1 do
+            local bucket = grid[row + gz]
+            if bucket then
+                for i = 1, #bucket do
+                    local door = bucket[i]
+                    local ox, oz = door.x - fx, door.z - fz
+                    local d2 = ox * ox + oz * oz
+                    if d2 <= reachSq and math.abs(door.y - fy) <= 2.5 and ox * dx + oz * dz >= -0.5 then
+                        local barrier = door.entity
+                        if not barrier.isMoving then
+                            local maxDistance = barrier.maxDistance
+                            local edges = barrier.edges
+                            local low, high = destinations(edges)
+                            if #edges > 0 and low ~= high and not (maxDistance and maxDistance > 0 and d2 > maxDistance * maxDistance) then
+                                -- Swing it away from the bot: which open state is which side isn't in the data, so it follows the side
+                                -- of the door's forward the bot stands on, flipped where a bot got caught on the leaf.
+                                local inFront = -(ox * door.fx + oz * door.fz) > 0
+                                local wanted = (inFront ~= (flipped[door.id] == true)) and high or low
+                                for _, edge in ipairs(edges) do -- the first edge to it is the normal-speed one
+                                    if edge.destination == wanted then
+                                        local before = barrier.state
+                                        local after = barrier:FollowEdge(edge.id, bot.player)
+                                        if after and after ~= before then
+                                            Stats.Add("doorsOpened")
+                                            Log.Limited("door open", string.format("%s opened a door at [%.1f, %.1f, %.1f], %.1f m (state %d -> %d, %s its forward%s)",
+                                                bot.name, door.x, door.y, door.z, math.sqrt(d2), before, after,
+                                                inFront and "in front of" or "behind", flipped[door.id] and ", flipped" or ""))
+                                        end
+                                        return after ~= nil and after ~= before -- (the first door acted on is the answer)
+                                    end
+                                end
+                            end
                         end
-                        return after ~= nil and after ~= before -- (the first door acted on is the answer)
                     end
                 end
             end
@@ -100,9 +138,23 @@ end
 
 -- Whether one of the level's doors is within radius metres (flat) of position (Navigator's path check leaves doors alone).
 function Doors.Near(position, radius)
-    for _, door in ipairs(doors) do
-        if (door.position.x - position.x) ^ 2 + (door.position.z - position.z) ^ 2 < radius * radius then
-            return true
+    local px, pz = position.x, position.z
+    local cx, cz = math.floor(px * INV_CELL), math.floor(pz * INV_CELL)
+    local span = radius <= CELL and 1 or math.ceil(radius * INV_CELL)
+    local r2 = radius * radius
+    for gx = cx - span, cx + span do
+        local row = gx * KEY_STRIDE
+        for gz = cz - span, cz + span do
+            local bucket = grid[row + gz]
+            if bucket then
+                for i = 1, #bucket do
+                    local door = bucket[i]
+                    local ox, oz = door.x - px, door.z - pz
+                    if ox * ox + oz * oz < r2 then
+                        return true
+                    end
+                end
+            end
         end
     end
     return false
@@ -115,13 +167,26 @@ function Doors.Nearest(position, radius)
     return info and info.position or nil
 end
 
--- Full descriptor of the nearest door within radius metres on the same floor: { position, fx, fz, id }, or nil.
+-- Full descriptor of the nearest door within radius metres on the same floor: { position, x, y, z, fx, fz, id }, or nil.
 function Doors.NearestInfo(position, radius)
+    local px, py, pz = position.x, position.y, position.z
+    local cx, cz = math.floor(px * INV_CELL), math.floor(pz * INV_CELL)
+    local span = radius <= CELL and 1 or math.ceil(radius * INV_CELL)
     local best, bestDistance = nil, radius * radius
-    for _, door in ipairs(doors) do
-        local d = (door.position.x - position.x) ^ 2 + (door.position.z - position.z) ^ 2
-        if d < bestDistance and math.abs(door.position.y - position.y) <= 2.5 then
-            best, bestDistance = door, d
+    for gx = cx - span, cx + span do
+        local row = gx * KEY_STRIDE
+        for gz = cz - span, cz + span do
+            local bucket = grid[row + gz]
+            if bucket then
+                for i = 1, #bucket do
+                    local door = bucket[i]
+                    local ox, oz = door.x - px, door.z - pz
+                    local d = ox * ox + oz * oz
+                    if d < bestDistance and math.abs(door.y - py) <= 2.5 then
+                        best, bestDistance = door, d
+                    end
+                end
+            end
         end
     end
     return best
@@ -131,35 +196,50 @@ end
 -- True when one closed.
 function Doors.Reswing(bot, feet)
     local now = Clock.now
-    for _, door in ipairs(doors) do
-        local ox, oz = door.position.x - feet.x, door.position.z - feet.z
-        local barrier = door.entity
-        if math.abs(door.position.y - feet.y) <= 2.5 and ox * ox + oz * oz <= STUCK_REACH * STUCK_REACH and not barrier.isMoving then
-            local tries = reswings[door.id]
-            if not tries or now - tries.first > 15 then
-                tries = { count = 0, first = now, blockedUntil = tries and tries.blockedUntil or 0 }
-                reswings[door.id] = tries
-            end
-            if now >= tries.blockedUntil then
-                if tries.count >= 2 then
-                    tries.blockedUntil = now + 30
-                    tries.count = 0
-                    Log.Limited("door leave", string.format("door at [%.1f, %.1f] re-swung both ways and a bot is still stuck there - not the door, left alone for 30 s",
-                        door.position.x, door.position.z))
-                else
-                    local edges = barrier.edges
-                    local low, high = destinations(edges)
-                    if #edges > 0 and low == high then -- open: its edges all go back to closed
-                        local before = barrier.state
-                        local after = barrier:FollowEdge(edges[1].id, bot.player)
-                        if after and after ~= before then
-                            flipped[door.id] = not flipped[door.id]
-                            tries.count += 1
-                            Stats.Add("doorReswings")
-                            Log.Limited("door reswing", string.format("%s stuck %.1f m from an open door at [%.1f, %.1f] - closed it (state %d -> %d), it now opens the %s way",
-                                bot.name, math.sqrt(ox * ox + oz * oz), door.position.x, door.position.z, before, after,
-                                flipped[door.id] and "flipped" or "default"))
-                            return true
+    local fx, fy, fz = feet.x, feet.y, feet.z
+    local cx, cz = math.floor(fx * INV_CELL), math.floor(fz * INV_CELL)
+    local stuckSq = STUCK_REACH * STUCK_REACH
+    for gx = cx - 1, cx + 1 do
+        local row = gx * KEY_STRIDE
+        for gz = cz - 1, cz + 1 do
+            local bucket = grid[row + gz]
+            if bucket then
+                for i = 1, #bucket do
+                    local door = bucket[i]
+                    local ox, oz = door.x - fx, door.z - fz
+                    local d2 = ox * ox + oz * oz
+                    if d2 <= stuckSq and math.abs(door.y - fy) <= 2.5 then
+                        local barrier = door.entity
+                        if not barrier.isMoving then
+                            local tries = reswings[door.id]
+                            if not tries or now - tries.first > 15 then
+                                tries = { count = 0, first = now, blockedUntil = tries and tries.blockedUntil or 0 }
+                                reswings[door.id] = tries
+                            end
+                            if now >= tries.blockedUntil then
+                                if tries.count >= 2 then
+                                    tries.blockedUntil = now + 30
+                                    tries.count = 0
+                                    Log.Limited("door leave", string.format("door at [%.1f, %.1f] re-swung both ways and a bot is still stuck there - not the door, left alone for 30 s",
+                                        door.x, door.z))
+                                else
+                                    local edges = barrier.edges
+                                    local low, high = destinations(edges)
+                                    if #edges > 0 and low == high then -- open: its edges all go back to closed
+                                        local before = barrier.state
+                                        local after = barrier:FollowEdge(edges[1].id, bot.player)
+                                        if after and after ~= before then
+                                            flipped[door.id] = not flipped[door.id]
+                                            tries.count += 1
+                                            Stats.Add("doorReswings")
+                                            Log.Limited("door reswing", string.format("%s stuck %.1f m from an open door at [%.1f, %.1f] - closed it (state %d -> %d), it now opens the %s way",
+                                                bot.name, math.sqrt(d2), door.x, door.z, before, after,
+                                                flipped[door.id] and "flipped" or "default"))
+                                            return true
+                                        end
+                                    end
+                                end
+                            end
                         end
                     end
                 end
@@ -172,11 +252,25 @@ end
 -- Out through the nearest door within `range` with navmesh 1.5 m past it on the far side (OpenAhead opens it on the way).
 -- Returns { door, point } or nil and why not.
 function Doors.FindExit(feet, range)
+    local fx, fy, fz = feet.x, feet.y, feet.z
+    local cx, cz = math.floor(fx * INV_CELL), math.floor(fz * INV_CELL)
+    local span = math.max(1, math.ceil(range * INV_CELL))
+    local r2 = range * range
     local near = {}
-    for _, door in ipairs(doors) do
-        local d = math.sqrt((door.position.x - feet.x) ^ 2 + (door.position.z - feet.z) ^ 2)
-        if math.abs(door.position.y - feet.y) <= 2.5 and d < range then
-            table.insert(near, { door = door, distance = d })
+    for gx = cx - span, cx + span do
+        local row = gx * KEY_STRIDE
+        for gz = cz - span, cz + span do
+            local bucket = grid[row + gz]
+            if bucket then
+                for i = 1, #bucket do
+                    local door = bucket[i]
+                    local ox, oz = door.x - fx, door.z - fz
+                    local d2 = ox * ox + oz * oz
+                    if d2 < r2 and math.abs(door.y - fy) <= 2.5 then
+                        near[#near + 1] = { door = door, distance = math.sqrt(d2) }
+                    end
+                end
+            end
         end
     end
     if #near == 0 then

@@ -14,6 +14,7 @@ local Perf = require('Perf')
 local Perception = require('Combat/Perception')
 local Water = require('Movement/Water')
 local Flying = require('Movement/Flying')
+local Driving = require('Movement/Driving')
 
 local onLand = Water.OnLand
 
@@ -658,6 +659,7 @@ local function spawnTransform(bot)
     local player = bot.player
     local teamId = player.teamId
     bot.shipBorneAt = nil -- (set below for a spawn on the HQ ships: Driving's swim ashore)
+    bot._pendingSpawnBoat = nil
     -- Airborne's attackers have no ground spawn: they deploy into the transport planes (Objectives/Airborne.lua).
     if GameMode.IsAirborne() then
         local spawned, why = Airborne.SpawnAttacker(bot)
@@ -722,6 +724,12 @@ local function spawnTransform(bot)
             Stats.Add("squadSpawnsAshore")
             Log.Limited("ashore spawn", string.format("%s deploys beside %s, who got ashore", bot.name, tostring(mate)))
             return transform, "beside squadmate " .. tostring(mate) .. " ashore"
+        end
+    end
+    if shipBorne then
+        local boatV, boatSeat = Driving.PickSpawnBoat(teamId)
+        if boatV and boatSeat ~= nil then
+            bot._pendingSpawnBoat = { v = boatV, seat = boatSeat }
         end
     end
     local squadSpawn = not firstSectorDefender and (#flags > 0 or sectorMode) and math.random() < Config.SquadSpawnChance
@@ -922,6 +930,13 @@ function BotSpawner.SpawnSteps(bot)
     bot.loadoutNames = names
     mark = step("spawnLoadout", mark)
     bot:ResetLife()
+    local pendingBoat = bot._pendingSpawnBoat
+    bot._pendingSpawnBoat = nil
+    if pendingBoat then
+        if Driving.AttachSpawnBoat(bot, pendingBoat.v, pendingBoat.seat) then
+            where = string.format("%s (seat %d)", (pendingBoat.v.type or "?"):match("[^/]+$") or "boat", pendingBoat.seat)
+        end
+    end
     step("spawnReset", mark)
     Stats.Add("spawns")
     -- Per team: each spawn after the first costs the team a ticket (a revive doesn't) - with the round-end line, how fast
