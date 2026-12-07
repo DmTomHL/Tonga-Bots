@@ -125,14 +125,14 @@ local function scanExits(feet, state, gdx, gdz, distances)
             if hit and hit.normal.y >= 0.65 then
                 local landY = hit.position.y
                 local rise = landY - feet.y
-                if rise >= 0.15 and rise <= 2.1 and not Water.InWater(x, landY, z) then
+                if rise >= 0.25 and rise <= 1.9 and not Water.InWater(x, landY, z) then
                     if isBadExit(state, x, landY, z) then
                         break -- tried it and didn't get out there
                     end
                     -- Room for the body above the ledge all the way: rays run 1 m past the spot, and a hit short of it
                     -- counts (a wall just in front of the land blocks the climb).
                     local walled = false
-                    for _, above in ipairs({ 0.5, 1.15 }) do
+                    for _, above in ipairs({ 0.5, 1.2 }) do
                         local from = vector.create(feet.x, landY + above, feet.z)
                         local wall = ray(from, from + vector.create(dx * (distance + 1.0), 0, dz * (distance + 1.0)))
                         if wall and math.sqrt((wall.position.x - feet.x) ^ 2 + (wall.position.z - feet.z) ^ 2) < distance + 0.3 then
@@ -140,9 +140,7 @@ local function scanExits(feet, state, gdx, gdz, distances)
                         end
                     end
                     local land = vector.create(x, landY, z)
-                    -- Allow crouch-passable ceiling headroom (1.35 m) so flooded metro tunnels with 1.5-1.7 m ceilings
-                    -- still expose valid dry platform exits instead of looping swimExitNone!
-                    if walled or not headroom(land, 1.35) then
+                    if walled or not headroom(land, 1.8) then
                         break -- a wall above the ledge this way: nothing further out either
                     end
                     -- Only navmesh land out of the water (under ExitSwimStateDepth), with dry footing 0.9 m past the

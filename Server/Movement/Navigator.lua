@@ -386,7 +386,6 @@ local function clearLevelState(nav)
     nav.floorLockCount = 0
     nav.floorLockAnchor = nil
     nav.floorLockAt = nil
-    nav.liftCooldown = 0
     nav.meshRecoverCooldown = 0
     nav.levelGen = levelGen
 end
@@ -490,7 +489,7 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints)
     nav.request = 0
     if state == "ready" or state == "partial" then
         local deadEnd = false
-        if #waypoints > 0 then
+        if state == "partial" and #waypoints > 0 then
             local finish = waypoints[#waypoints]
             if flatDistance(finish, feet) < 3.0 and flatDistance(goal, feet) > 12.0 and flatDistance(finish, goal) > 10.0 then
                 deadEnd = true
@@ -507,13 +506,13 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints)
             end
         end
         if deadEnd then
-            -- NavMesh returned a 1-wp / micro path ending right next to the bot while the goal is still far away
-            -- (e.g. wedged in a dead-end pocket or disconnected island): do NOT clear nav.failed or spam 30 Hz
+            -- NavMesh returned a 1-wp / micro partial path ending right next to the bot while the goal is still far
+            -- away (e.g. wedged in a dead-end pocket or disconnected island): do NOT clear nav.failed or spam 30 Hz
             -- re-requests while walking straight into the wall.
             nav.path = {}
             nav.failed += 1
             nav.retryTimer = math.min(1.5 + nav.failed * 0.75, 4.0)
-            Stats.Add(state == "ready" and "pathsReady" or "pathsPartial")
+            Stats.Add("pathsPartial")
             Stats.Add("pathsPartialDeadEnd")
             -- (No obstacle lifting here: the marks near the bot are what its stuck handling just placed.)
             if nav.failed >= 2 then
@@ -580,15 +579,9 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints)
         Log.Limited("path failed", string.format("%s: no path from [%.1f, %.1f, %.1f] (%s) to [%.1f, %.1f, %.1f] %.0f m away", bot.name,
             feet.x, feet.y, feet.z, onMesh and string.format("navmesh %.1f m off", math.sqrt((onMesh.x - feet.x) ^ 2 + (onMesh.z - feet.z) ^ 2 + (onMesh.y - feet.y) ^ 2))
                 or "off the navmesh", goal.x, goal.y, goal.z, flatDistance(goal, feet)))
-        -- No path at all: obstacles blocked by repeated long stucks next to the bot left it no way out - lift them
-        -- within baseline 4.0 m radius on a cooldown so trapped bots recover without wiping blocks every tick.
-        local lifted = 0
-        if (nav.liftCooldown or 0) <= 0 then
-            lifted = NavMesh:ClearObstaclesNear(feet, 4.0)
-            if lifted > 0 then
-                nav.liftCooldown = 15.0
-            end
-        end
+        -- No path at all: obstacles blocked by repeated long stucks next to the bot left it no way out - lift them.
+        -- (A parked vehicle's block is renewed within 2 s.)
+        local lifted = NavMesh:ClearObstaclesNear(feet, 4.0)
         if lifted > 0 then
             Stats.Add("obstaclesLifted")
             Log.Limited("lifted", string.format("%s: no path from [%.1f, %.1f, %.1f] - lifting %d blocked obstacle cell(s) near it",
@@ -725,7 +718,6 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     nav.retryTimer -= deltaTime
     nav.requestCooldown -= deltaTime
     nav.meshRecoverCooldown = math.max(0, (nav.meshRecoverCooldown or 0) - deltaTime)
-    nav.liftCooldown = math.max(0, (nav.liftCooldown or 0) - deltaTime)
 
     if nav.request ~= 0 then
         local state, waypoints = NavMesh:TakePath(nav.request)

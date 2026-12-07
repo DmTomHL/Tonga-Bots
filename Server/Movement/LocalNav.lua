@@ -789,9 +789,11 @@ function LocalNav.IsOnStairs(nav, feet)
     if idx > 1 then
         local prev = path[idx - 1]
         if prev and toCur < 7.5 and isStairLeg(prev.x, prev.y, prev.z, cur.x, cur.y, cur.z) then
-            local minY = math.min(prev.y, cur.y) - 0.8
-            local maxY = math.max(prev.y, cur.y) + 0.8
-            if feet.y >= minY and feet.y <= maxY then
+            -- The leg's height where the bot stands (feet projected onto prev->cur, clamped): the floor under a landing
+            -- sits in the leg's whole height band but not at this height.
+            local lx, lz = cur.x - prev.x, cur.z - prev.z
+            local t = math.clamp(((feet.x - prev.x) * lx + (feet.z - prev.z) * lz) / (lx * lx + lz * lz), 0, 1)
+            if math.abs(feet.y - (prev.y + (cur.y - prev.y) * t)) <= 0.8 then
                 return true
             end
         end
@@ -1181,42 +1183,23 @@ function LocalNav.SeparationRadius(bot, feet)
     return 2.05
 end
 
-local function hasGroundAt(fx, fy, fz, wx, wz, dist)
-    local gx, gz = fx + wx * dist, fz + wz * dist
-    local gFrom = vec3(gx, fy + 0.8, gz)
-    local gTo = vec3(gx, fy - 1.35, gz)
-    if RaycastManager.RaycastHits then
-        return RaycastManager:RaycastHits(HOLD_STRAFE_FLAGS, gFrom, gTo, 0.98) ~= false
-    elseif RaycastManager.Raycast then
-        return RaycastManager:Raycast(gFrom, gTo, HOLD_STRAFE_FLAGS, 0.98) ~= nil
-    end
-    return true
-end
-
 -- Module-level edge/wall/water safety check for sustained hold-strafes (zero per-tick closures/tables):
 -- blocks strafing into a wall, off a roof/bridge/quay/ship-deck drop-off (> 1.35 m), or into deep water.
 local function isHoldStrafeUnsafe(feet, wx, wz, len)
     if not feet then
         return false
     end
-    if RaycastManager then
-        local fx, fy, fz = feet.x, feet.y, feet.z
-        local chestFrom = vec3(fx, fy + 1.1, fz)
-        local chestTo = vec3(fx + wx * len, fy + 1.1, fz + wz * len)
-        local wallHit
-        if RaycastManager.RaycastHits then
-            wallHit = RaycastManager:RaycastHits(HOLD_STRAFE_FLAGS, chestFrom, chestTo, 0.98) ~= false
-        elseif RaycastManager.Raycast then
-            wallHit = RaycastManager:Raycast(chestFrom, chestTo, HOLD_STRAFE_FLAGS, 0.98) ~= nil
-        end
-        if wallHit then
-            return true
-        end
-        -- Check ground support at mid-stride and full-stride so bots holding roofs, bridges, quays, or ship decks
-        -- do not walk off edges during a 0.65-1.10 s lateral strafe.
-        if not hasGroundAt(fx, fy, fz, wx, wz, 0.85) or not hasGroundAt(fx, fy, fz, wx, wz, len) then
-            return true
-        end
+    -- One call: the chest ray to the side, then ground support at mid-stride and full-stride (roofs, bridges, quays,
+    -- ship decks) during a 0.65-1.10 s lateral strafe.
+    local fx, fy, fz = feet.x, feet.y, feet.z
+    local midX, midZ = fx + wx * 0.85, fz + wz * 0.85
+    local endX, endZ = fx + wx * len, fz + wz * len
+    local wall, midGround, endGround = RaycastManager:RaycastHits(HOLD_STRAFE_FLAGS,
+        vec3(fx, fy + 1.1, fz), vec3(endX, fy + 1.1, endZ),
+        vec3(midX, fy + 0.8, midZ), vec3(midX, fy - 1.35, midZ),
+        vec3(endX, fy + 0.8, endZ), vec3(endX, fy - 1.35, endZ), 0.98)
+    if wall ~= false or midGround == false or endGround == false then
+        return true
     end
     if Water and Water.StepIntoWater then
         if Water.StepIntoWater(feet, wx, wz, nil, nil, false) then
@@ -1228,7 +1211,7 @@ end
 
 -- Natural alert footwork while holding/capturing/defending a flag or support spot: sustained 0.65-1.10 s wall-,
 -- drop-off-, and water-safe lateral shifts alternating with brief 0.35-0.70 s pauses.
-function LocalNav.ApplyHoldStrafe(bot, transform, deltaTime, sideBlockedFn)
+function LocalNav.ApplyHoldStrafe(bot, transform, deltaTime)
     local move = bot and bot.move
     if not move or move.prone or not transform then
         return
@@ -1265,7 +1248,7 @@ function LocalNav.ApplyHoldStrafe(bot, transform, deltaTime, sideBlockedFn)
     state.holdStrafeCheckTimer = (state.holdStrafeCheckTimer or 0) - deltaTime
     local shouldProbe = dirChanged or (not state.holdStrafeBlocked and state.holdStrafeCheckTimer <= 0)
     if shouldProbe then
-        state.holdStrafeCheckTimer = 0.25
+        state.holdStrafeCheckTimer = 1.0
         if dirChanged then
             state.holdStrafeBlocked = false
         end
@@ -1278,22 +1261,10 @@ function LocalNav.ApplyHoldStrafe(bot, transform, deltaTime, sideBlockedFn)
             rx, rz = 1, 0
         end
         local feet = transform.trans
-        local blocked
-        if sideBlockedFn then
-            blocked = sideBlockedFn(-dir * rx, -dir * rz, 1.5)
-        else
-            blocked = isHoldStrafeUnsafe(feet, -dir * rx, -dir * rz, 1.5)
-        end
-        if blocked then
+        if isHoldStrafeUnsafe(feet, -dir * rx, -dir * rz, 1.5) then
             dir = -dir
             state.holdStrafeDir = dir
-            local oppBlocked
-            if sideBlockedFn then
-                oppBlocked = sideBlockedFn(-dir * rx, -dir * rz, 1.5)
-            else
-                oppBlocked = isHoldStrafeUnsafe(feet, -dir * rx, -dir * rz, 1.5)
-            end
-            if oppBlocked then
+            if isHoldStrafeUnsafe(feet, -dir * rx, -dir * rz, 1.5) then
                 state.holdStrafeBlocked = true
             end
         end
