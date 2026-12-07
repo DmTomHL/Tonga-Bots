@@ -633,8 +633,51 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
     local dx, dz = goalX - feet.x, goalZ - feet.z
     local distance = math.sqrt(dx * dx + dz * dz)
     if distance < 0.5 then
+        -- Only trigger floor-lock stall recovery when the active path goal is genuinely on another floor (|dy| > 1.85 m),
+        -- never on same-floor lane, corner-lead, or doorway-centreline goals. Once capped, still run checkStuck so
+        -- stuck detection is never silently disabled.
+        local floorMismatch = trustPath and bot.nav ~= nil and state.steerGoalY ~= nil
+            and math.abs(state.steerGoalY - feet.y) > 1.85
+        if floorMismatch then
+            state.floorLockStall = (state.floorLockStall or 0) + deltaTime
+            if state.floorLockStall >= 0.6 then
+                state.floorLockStall = 0
+                local sameSpot = state.floorLockStallAnchor and Clock.now - (state.floorLockStallAt or -1e9) < 15.0
+                    and flatDistance(state.floorLockStallAnchor, feet) < 2.5
+                state.floorLockStallCount = sameSpot and ((state.floorLockStallCount or 0) + 1) or 1
+                state.floorLockStallAnchor = feet
+                state.floorLockStallAt = Clock.now
+                if state.floorLockStallCount <= 2 then
+                    bot.nav.path = {}
+                    bot.nav.index = 1
+                    bot.nav.failed = (bot.nav.failed or 0) + 1
+                    bot.nav.stuck = true
+                    bot.nav.requestCooldown = state.floorLockStallCount >= 2 and 2.5 or 0
+                    Stats.Add("navFloorLockRepaths")
+                end
+            end
+            if (state.floorLockStallCount or 0) > 2 then
+                state.progressTimer -= deltaTime
+                if state.progressTimer <= 0 then
+                    local fdx, fdz = transform.forward.x, transform.forward.z
+                    local fl = math.sqrt(fdx * fdx + fdz * fdz)
+                    if fl > 1e-3 then
+                        fdx, fdz = fdx / fl, fdz / fl
+                    else
+                        fdx, fdz = 0.0, 1.0
+                    end
+                    checkStuck(bot, state, feet, fdx, fdz, distance, trustPath)
+                    state.progressMark, state.progressTimer = feet, STUCK_PERIOD
+                end
+            end
+        else
+            state.floorLockStall = 0
+        end
+        state.steerGoalY = nil
+        state.onStairs = false
         return
     end
+    state.floorLockStall = 0
     dx, dz = dx / distance, dz / distance
     activeSlopeRise = (trustPath and state.steerGoalY and distance > 0.6)
         and math.clamp((state.steerGoalY - feet.y) / math.max(distance, 1.5), -0.25, 0.55) or 0.0
@@ -944,6 +987,13 @@ function Steering.Reset(bot)
     state.vaultHoldTimer = 0.0
     state.vaultCommit = nil
     state.viewYawKnown = false
+    state.floorLockStall = 0.0
+    state.floorLockStallCount = 0
+    state.floorLockStallAnchor = nil
+    state.floorLockStallAt = nil
+    state.trafficStuckStreak = 0
+    state.trafficAnchor = nil
+    state.lastTrafficStuckAt = nil
 end
 
 -- Timed for TEST PERF ("steer": the probes, detours, stuck checks and vaults - also counted in "navigator" when the

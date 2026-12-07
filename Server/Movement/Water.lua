@@ -213,12 +213,15 @@ function Water.DryGoal(bot, feet, goal)
     if length < 1 then
         return goal
     end
+    -- Pull bad goals on roofs/upper floors back to the bot's floor while rejecting deep/nearby water spots;
+    -- water-adjacent goals stay at goal.y.
     local levelY = bad and feet.y or goal.y
+    local maxDy = bad and 3.0 or 1.6
     for step = 1, math.min(bad and 16 or 8, length) do
         local query = vector.create(goal.x + dx / length * step, levelY + 0.5, goal.z + dz / length * step)
         local onMesh = NavMesh:Snap(query)
-        if onMesh and math.abs(onMesh.y - levelY) <= (bad and 3.0 or 1.6) and math.sqrt((onMesh.x - query.x) ^ 2 + (onMesh.z - query.z) ^ 2) <= 1.0
-            and not waterNear(onMesh) and not BadGoals.Near(onMesh) then
+        if onMesh and math.abs(onMesh.y - levelY) <= maxDy and math.sqrt((onMesh.x - query.x) ^ 2 + (onMesh.z - query.z) ^ 2) <= 1.0
+            and not Water.IsDeep(onMesh) and not waterNear(onMesh) and not BadGoals.Near(onMesh) then
             cache.dry = onMesh
             Stats.Add(bad and "goalsOffBad" or "goalsOffWater")
             Log.Limited(bad and "bad goal moved" or "dry goal", string.format("%s: goal [%.1f, %.1f, %.1f] is %s - moved %d m toward the bot, to [%.1f, %.1f, %.1f]",
@@ -266,7 +269,15 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
     local exit = water.exit
     if exit then
         water.exitTime += deltaTime
-        if feet.y > exit.y - 0.3 or not inWater then
+        local flatToExit = math.sqrt((exit.x - feet.x) ^ 2 + (exit.z - feet.z) ^ 2)
+        local isSwimming = (water.swimTime or 0) >= 1.0
+        local onExitLedge = not isSwimming and flatToExit <= 1.2 and feet.y >= exit.y - 0.25
+        local aboveExitLedge = not isSwimming and not Water.InWater(feet.x, feet.y, feet.z) and feet.y > exit.y + 0.15
+        -- Require actually stepping onto the exit ledge (not swimming, horizontally on it, at ledge height) so
+        -- shallow flooded ramps don't clear on tick 1 far away, while holding on a shallow wet ledge where
+        -- Water.InWater stays true still counts as climbed out instead of blacklisting the exit after 8 s.
+        local climbedOut = not inWater or onExitLedge or aboveExitLedge
+        if climbedOut then
             water.exit = nil
             if not inWater then
                 water.badExits = nil
@@ -275,19 +286,24 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
             bot.nav.stuck = true -- re-plan from the land
             Stats.Add("swimExitsOut")
             Log.Limited("swim out", string.format("%s climbed out of the water at [%.1f, %.1f, %.1f] after %.1f s (%d jumps, %s)", bot.name,
-                feet.x, feet.y, feet.z, water.exitTime, water.exitJumps, feet.y > exit.y - 0.3 and "up on the exit's height" or "out elsewhere"))
+                feet.x, feet.y, feet.z, water.exitTime, water.exitJumps, not inWater and "out elsewhere" or "up on the exit's height"))
             -- (no return: still in the water by the 5 s rule, the search below runs this same tick)
         elseif water.exitTime > 8 then
             water.exit = nil
             water.exitSearch = 0
-            water.badExit = exit
-            water.badExits = water.badExits or {}
-            local bidx = ((water.badExitIdx or 0) % 4) + 1
-            water.badExits[bidx] = exit
-            water.badExitIdx = bidx
-            Stats.Add("swimExitsGivenUp")
-            Log.Limited("swim give up", string.format("%s: no way out of the water at [%.1f, %.1f, %.1f] after 8 s (%.1f m from it, %d jumps) - trying another",
-                bot.name, exit.x, exit.y, exit.z, math.sqrt((exit.x - feet.x) ^ 2 + (exit.z - feet.z) ^ 2), water.exitJumps))
+            -- Never blacklist a valid swim exit if the bot reached the ledge and is no longer swimming.
+            if not isSwimming and flatToExit <= 1.6 and feet.y >= exit.y - 0.30 then
+                bot.nav.stuck = true
+            else
+                water.badExit = exit
+                water.badExits = water.badExits or {}
+                local bidx = ((water.badExitIdx or 0) % 4) + 1
+                water.badExits[bidx] = exit
+                water.badExitIdx = bidx
+                Stats.Add("swimExitsGivenUp")
+                Log.Limited("swim give up", string.format("%s: no way out of the water at [%.1f, %.1f, %.1f] after 8 s (%.1f m from it, %d jumps) - trying another",
+                    bot.name, exit.x, exit.y, exit.z, flatToExit, water.exitJumps))
+            end
         else
             return exit
         end
