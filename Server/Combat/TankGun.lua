@@ -99,6 +99,19 @@ local GUNNER_BURST_MIN = 2.2        -- s minimum MG burst length
 local GUNNER_BURST_VAR = 1.2        -- s random extra burst length (2.2-3.4 s total)
 local GUNNER_PAUSE_MIN = 0.40       -- s minimum pause between MG bursts
 local GUNNER_PAUSE_VAR = 0.35       -- s random extra pause (0.40-0.75 s total)
+local GUNNER_WOBBLE_EVERY = 0.40    -- s minimum between new wobble goals
+local GUNNER_WOBBLE_EVERY_VAR = 0.35 -- s random extra time between new wobble goals
+local GUNNER_WOBBLE_NEAR = 25.0     -- m up to which the wobble has no range part
+local GUNNER_WOBBLE_RAMP = 75.0     -- m over which the range part grows to GUNNER_WOBBLE_RANGE_MAX (full at 100 m)
+local GUNNER_WOBBLE_FIRING = 1.25   -- wobble multiplier during a burst
+local GUNNER_WOBBLE_PITCH = 0.70    -- pitch wobble as a share of the yaw wobble
+local GUNNER_RECOIL_CLIMB = 0.003   -- rad added to the pitch goal during a burst
+local GUNNER_WOBBLE_SMOOTH = 4.5    -- 1/s rate the wobble follows its goal
+local GUNNER_REACT_BASE = 0.50      -- s reaction to a new target, vehicle MG
+local STATIONARY_REACT_BASE = 0.70  -- s reaction to a new target, stationary HMG
+local GUNNER_REACT_VAR = 0.45       -- s random extra reaction
+local GUNNER_REACT_PER_100M = 0.50  -- s extra reaction per 100 m to the target
+local GUNNER_ON_AIM = 0.14          -- rad between the sent and the wanted aim (yaw and pitch) under which the MG fires
 local GUNNER_LINE_EVERY = 0.2       -- the line is checked this often
 local GUNNER_LINE_HEIGHT = 2.5      -- metres above or below the line a teammate still counts as in it
 local GUNNER_PAST = 15.0            -- ... and this far past the target
@@ -342,7 +355,7 @@ end
 local function teamNearBlast(bot, at, alive)
     local team = bot.player.teamId
     local function close(p)
-        return (p.x - at.x) ^ 2 + (p.z - at.z) ^ 2 < SHELL_BLAST_RADIUS * SHELL_BLAST_RADIUS and math.abs(p.y - at.y) < 3.5
+        return (p.x - at.x) ^ 2 + (p.z - at.z) ^ 2 < SHELL_BLAST_RADIUS * SHELL_BLAST_RADIUS and math.abs(p.y - at.y) < 4
     end
     for _, entry in ipairs(alive) do
         if entry.team == team and entry.id ~= bot.player.id and not entry.inVehicle and close(entry.position) then
@@ -536,21 +549,21 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
             targetRel = math.clamp(rawRel, -mMaxYaw, mMaxYaw)
             targetPitch = math.clamp(rawPitch, mMinPitch, mMaxPitch)
         end
-        -- Humanized aim wobble + recoil climb (smoothly drifting wander so tracers suppress realistically instead of
-        -- 0.000-rad laser-beaming prone/sprinting infantry at 100 m!).
+        -- Aim wobble and recoil climb: the aim drifts toward a random offset that grows with range and during a burst,
+        -- so rounds spread around the target instead of all on one point.
         g.wobbleTimer = (g.wobbleTimer or 0.0) - deltaTime
         local firingNow = (g.burstActive == true)
         if g.wobbleTimer <= 0 then
-            g.wobbleTimer = 0.40 + math.random() * 0.35
-            local rangeScale = math.clamp((targetDist - 25.0) / 75.0, 0.0, 1.0)
+            g.wobbleTimer = GUNNER_WOBBLE_EVERY + math.random() * GUNNER_WOBBLE_EVERY_VAR
+            local rangeScale = math.clamp((targetDist - GUNNER_WOBBLE_NEAR) / GUNNER_WOBBLE_RAMP, 0.0, 1.0)
             local baseSpread = (fixedMount and STATIONARY_WOBBLE_BASE or GUNNER_WOBBLE_BASE) + rangeScale * GUNNER_WOBBLE_RANGE_MAX
             if firingNow then
-                baseSpread *= 1.25
+                baseSpread *= GUNNER_WOBBLE_FIRING
             end
             g.wobbleGoalYaw = (math.random() * 2.0 - 1.0) * baseSpread
-            g.wobbleGoalPitch = (math.random() * 2.0 - 1.0) * (baseSpread * 0.70) + (firingNow and 0.003 or 0.0)
+            g.wobbleGoalPitch = (math.random() * 2.0 - 1.0) * (baseSpread * GUNNER_WOBBLE_PITCH) + (firingNow and GUNNER_RECOIL_CLIMB or 0.0)
         end
-        local wAlpha = math.min(1.0, deltaTime * 4.5)
+        local wAlpha = math.min(1.0, deltaTime * GUNNER_WOBBLE_SMOOTH)
         g.wobbleYaw = (g.wobbleYaw or 0.0) + ((g.wobbleGoalYaw or 0.0) - (g.wobbleYaw or 0.0)) * wAlpha
         g.wobblePitch = (g.wobblePitch or 0.0) + ((g.wobbleGoalPitch or 0.0) - (g.wobblePitch or 0.0)) * wAlpha
         local aimedRel = targetRel + g.wobbleYaw
@@ -559,7 +572,7 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
             aimedRel = math.clamp(aimedRel, -mMaxYaw, mMaxYaw)
             aimedPitch = math.clamp(aimedPitch, mMinPitch, mMaxPitch)
         end
-        -- Slew smoothly at realistic tripod / pintle traverse speed instead of instant teleporting onto every new target!
+        -- The sent aim turns toward the wanted aim at the mount's traverse rate, not in one step.
         local wantYaw = -aimedRel
         local yRate = fixedMount and STATIONARY_YAW_RATE or GUNNER_YAW_RATE
         local pRate = fixedMount and STATIONARY_PITCH_RATE or GUNNER_PITCH_RATE
@@ -567,12 +580,12 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
         g.pitch = (g.pitch or aimedPitch) + math.clamp(aimedPitch - (g.pitch or aimedPitch), -pRate * deltaTime, pRate * deltaTime)
         g.sentYaw, g.sentPitch = g.yaw < 0 and g.yaw + TWO_PI or g.yaw, g.pitch
         bot.input:SetVehicleAim(g.sentYaw, g.sentPitch)
-        -- Human target-acquisition & target-switch reaction (distance-scaled + swing time; resets burst state).
+        -- A new target: a reaction time (base, random, distance, and the swing from the last aim) and the burst restarts.
         if target.id ~= g.engagedId then
             g.engagedId = target.id
             local swing = g.gunnerYaw and math.abs(wrapPi(targetRel - g.gunnerYaw)) or 0
-            local baseReact = fixedMount and 0.70 or 0.50
-            g.reaction = baseReact + math.random() * 0.45 + (targetDist / 100.0) * 0.50 + swing / GUNNER_TRAVERSE
+            local baseReact = fixedMount and STATIONARY_REACT_BASE or GUNNER_REACT_BASE
+            g.reaction = baseReact + math.random() * GUNNER_REACT_VAR + (targetDist / 100.0) * GUNNER_REACT_PER_100M + swing / GUNNER_TRAVERSE
             g.burstActive, g.burstTimer = false, 0.0
             g.lineTimer = 0 -- (check the new line now, not the last target's)
             Stats.Add("tankTargets")
@@ -592,9 +605,9 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
                 g.lineBlocker))
         end
         local maxFireRange = fixedMount and STATIONARY_MG_RANGE or GUNNER_FIRE_RANGE
-        local slewedOn = math.abs(wrapPi(wantYaw - g.yaw)) < 0.14 and math.abs(aimedPitch - g.pitch) < 0.14
+        local slewedOn = math.abs(wrapPi(wantYaw - g.yaw)) < GUNNER_ON_AIM and math.abs(aimedPitch - g.pitch) < GUNNER_ON_AIM
         if inArc and slewedOn and targetDist < maxFireRange and g.reaction <= 0 and not g.lineBlocker then
-            -- High suppression volume: sustained MG bursts (2.2-3.4 s) with short cool pauses (0.40-0.75 s).
+            -- Bursts of 2.2-3.4 s with pauses of 0.40-0.75 s.
             g.burstTimer = (g.burstTimer or 0.0) - deltaTime
             if g.burstTimer <= 0 then
                 g.burstActive = not g.burstActive
@@ -695,21 +708,11 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
     local wantYaw, wantPitch, reachable = 0.0, 0.0, false
     local horizontal = 0.0
     if target then
-        -- Track target XZ velocity for main-gun lead (uses live vehicle velocity for moving enemy armour, or smoothed
-        -- position delta for sprinting soldiers so long-range shots on open beaches/airstrips lead cleanly).
+        -- The target's XZ velocity for the main gun's lead: armour's from Vehicles (velocityX / velocityZ), a soldier's
+        -- smoothed from its position change.
         if target.vehicle then
             local other = Vehicles.Find(target.vehicleId)
-            if other and other.velocityX and other.velocityZ then
-                g.mainLeadVel = vector.create(other.velocityX, 0, other.velocityZ)
-            elseif g.mainLeadId == target.id and g.mainLeadPos and deltaTime > 0 then
-                local raw = (target.position - g.mainLeadPos) / deltaTime
-                if vector.magnitude(raw) < 22 then
-                    g.mainLeadVel = (g.mainLeadVel or vector.create(0, 0, 0))
-                        + (vector.create(raw.x, 0, raw.z) - (g.mainLeadVel or vector.create(0, 0, 0))) * math.min(1, deltaTime * 4)
-                end
-            else
-                g.mainLeadVel = vector.create(0, 0, 0)
-            end
+            g.mainLeadVel = other and vector.create(other.velocityX, 0, other.velocityZ) or vector.create(0, 0, 0)
         elseif g.mainLeadId == target.id and g.mainLeadPos and deltaTime > 0 then
             local raw = (target.position - g.mainLeadPos) / deltaTime
             if vector.magnitude(raw) < 15 then
@@ -725,8 +728,8 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
         horizontal = math.max(math.sqrt(tx * tx + tz * tz), 0.5)
         local flight = horizontal / g.shell.speed
         local lead = (g.mainLeadVel or vector.create(0, 0, 0)) * flight
-        -- For infantry >35 m away on open flat ground, aim at lower torso/splash zone (+0.55 m) so slight overshoots
-        -- detonate at their feet instead of sailing past into open water.
+        -- A soldier past 35 m: aim 0.55 m up (lower torso), so a slightly high shell lands near the feet instead of
+        -- passing over.
         local bodyH = target.vehicle and 1.4 or (horizontal > 35.0 and 0.55 or 0.95)
         local aimY = target.position.y + bodyH + 0.5 * g.shell.gravity * flight * flight
         local point = vector.create(target.position.x + lead.x, aimY, target.position.z + lead.z)
@@ -805,6 +808,7 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
             Stats.Add("tankLineBlocked")
         end
     end
+    -- A teammate near the shell's line or landing spot holds the shot (not counted toward driving on).
     local teamHold = nil
     if laid and g.fireTimer <= 0 and horizontal < SHELL_MIN_RANGE then
         teamHold = "its own crew (the target is too close for a shell)"
@@ -821,21 +825,19 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
         Log.Limited("tank team hold", string.format("%s holds the main gun on %s (%.0f m) - %s", bot.name, target.name, horizontal,
             horizontal < SHELL_MIN_RANGE and teamHold or (teamHold .. " near the line or the blast")))
     end
-    -- No shot possible (out of reach, line of fire blocked, too close, or teammates persistently blocking the shot):
-    -- counted toward driving on so tanks reposition after DRIVE_ON_AFTER s instead of turning into static roadblocks.
+    -- No shot possible (out of reach, or on aim but the line blocked): counted toward driving on.
     do
         local lineBlocked = not fixed and g.onAim > SETTLE and not laid
-        local teamBlocked = not fixed and g.onAim > SETTLE and teamHold ~= nil
         local before = g.fightBlocked
-        if g.pitchBlocked or lineBlocked or teamBlocked then
+        if g.pitchBlocked or lineBlocked then
             g.fightBlocked += deltaTime
-        elseif laid and not teamHold then
+        elseif laid then
             g.fightBlocked = 0.0
         end
         if before <= DRIVE_ON_AFTER and g.fightBlocked > DRIVE_ON_AFTER then
             Stats.Add("tankDriveOns")
-            Log.Limited("tank drive on", string.format("%s: no main-gun shot at %s (%.0f m) for %.1f s (%s) - driving on", bot.name, target.name,
-                horizontal, DRIVE_ON_AFTER, g.pitchBlocked and "beyond the gun's elevation" or (teamBlocked and "teammates in line" or "line of fire blocked")))
+            Log.Limited("tank drive on", string.format("%s: no main-gun shot at %s (%.0f m) for 6 s (%s) - driving on", bot.name, target.name,
+                horizontal, g.pitchBlocked and "beyond the gun's elevation" or "line of fire blocked"))
         end
     end
     if laid and g.fireTimer <= 0 and not teamHold then
