@@ -167,13 +167,23 @@ local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
         return spot
     end
     local fc = p.key and floorCache[p.key] or nil
-    if fc and fc.lowerY and (Clock.now - fc.at) < 300.0 and flat(fc, p.position) < 2.0 then
-        local wantLower = (botId and (botId % 3 == 0)) or (feetY ~= nil and feetY < fc.lowerY + 1.8)
-        if wantLower then
-            local lowSpot = snapAt(spot.x, fc.lowerY + 0.5, spot.z)
-                or snapAt(p.position.x, fc.lowerY + 0.5, p.position.z)
-            if lowSpot then
-                return spreadOnSurface(p, lowSpot, offsetX, offsetZ, radius)
+    if fc and (Clock.now - fc.at) < 300.0 and flat(fc, p.position) < 2.0 then
+        if fc.lowerY then
+            local wantLower = (botId and (botId % 3 == 0)) or (feetY ~= nil and feetY < fc.lowerY + 1.8)
+            if wantLower then
+                local lowSpot = snapAt(spot.x, fc.lowerY + 0.5, spot.z)
+                    or snapAt(p.position.x, fc.lowerY + 0.5, p.position.z)
+                if lowSpot then
+                    return spreadOnSurface(p, lowSpot, offsetX, offsetZ, radius)
+                end
+            end
+        end
+        -- Fast path: reuse cached topY surface (1 NavMesh:Snap instead of rescanning 10 vertical levels x 17 snaps!)
+        if fc.topY then
+            local topSpot = snapAt(spot.x, fc.topY + 0.5, spot.z)
+                or snapAt(p.position.x, fc.topY + 0.5, p.position.z)
+            if topSpot then
+                return spreadOnSurface(p, topSpot, offsetX, offsetZ, radius)
             end
         end
     end
@@ -513,6 +523,17 @@ local function defenseScore(spot, threat, indoors)
     return spot, score, cover, windowSpot
 end
 
+-- Cached 8 m overhead indoors check per bot (~1.0 s or 3 m movement) so bots on a flag don't raycast every think.
+local function isBotIndoors(flag, feet)
+    if not flag.indoorsAt or (Clock.now - flag.indoorsAt) >= 1.0
+        or not flag.indoorsPos or flat(flag.indoorsPos, feet) > 3.0 then
+        flag.indoorsCached = rayHits(feet + vector.create(0, 1.8, 0), feet + vector.create(0, 10.0, 0))
+        flag.indoorsAt = Clock.now
+        flag.indoorsPos = feet
+    end
+    return flag.indoorsCached
+end
+
 -- A new spot on the flag within 70% of the radius, best of 4 (defending 6): prefers the open, away from other bots'
 -- picks; defenders also score cover and view.
 local function pickPatrolSpot(bot, flag, p, feet, inside, defensive)
@@ -520,13 +541,19 @@ local function pickPatrolSpot(bot, flag, p, feet, inside, defensive)
     local radius = Points.Radius(p)
     local bestScore, bestSpot, bestCover, bestWindow = math.huge, flag.goal, false, false
     local skips = 0
+    -- Only treat elevation differences as "another floor" when under a ceiling/bridge OR when the vertical jump is
+    -- steep (> 19 deg); never block bots from climbing open outdoor beaches/hills inside large sloped capture zones!
+    local botIndoors = inside and isBotIndoors(flag, feet)
     for _ = 1, defensive and 6 or 4 do
         local angle = math.random() * TWO_PI
         local fraction = 0.7 * math.sqrt(math.random())
         local offsetX, offsetZ = math.cos(angle) * fraction, math.sin(angle) * fraction
         local spot = resolveGoal(p, offsetX, offsetZ)
         local usable = true
-        if inside and math.abs(spot.y - feet.y) > 2.0 then
+        local dy = math.abs(spot.y - feet.y)
+        local horiz = flat(spot, feet)
+        local otherFloor = (botIndoors and dy > 2.0) or (not botIndoors and dy > math.max(2.2, horiz * 0.35))
+        if inside and otherFloor then
             -- A spot on another floor: that spot on the bot's own level instead (or skip it).
             local onMesh = NavMesh:Snap(vector.create(p.position.x + offsetX * radius, feet.y + 0.5, p.position.z + offsetZ * radius))
             if not onMesh or math.abs(onMesh.y - feet.y) > 1.6 then
@@ -637,10 +664,12 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
                 Navigator.NavigateTo(bot, transform, flag.supportSpot, deltaTime, centreDistance > radius * 1.4)
                 return
             end
-            -- There: watch the approach (the threat side), else the flag; now and then a step sideways.
+            -- There: watch the approach (the threat side), else the flag, with alert micro-patrol footwork.
             local look = flag.hasThreat and flag.threat or p.position
             Steering.Face(bot, transform, look.x - feet.x, look.z - feet.z, deltaTime)
-            if math.random() < deltaTime then
+            if LocalNav.ApplyHoldStrafe then
+                LocalNav.ApplyHoldStrafe(bot, transform, deltaTime)
+            elseif math.random() < deltaTime then
                 move.strafe = math.random() < 0.5 and -0.6 or 0.6
             end
             return
@@ -769,16 +798,21 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
         Steering.Face(bot, transform, wx * c - wz * s, wx * s + wz * c, deltaTime)
         -- Crouch behind cover only under fire: a crouched eye (1.0 m) is below waist-high cover and sees nothing.
         bot.wantCrouch = flag.defenseCover and bot.combat ~= nil and (bot.combat.suppression or 0) > 0.3
-        if not flag.defenseCover and math.random() < deltaTime then
-            move.strafe = math.random() < 0.5 and -0.6 or 0.6 -- in the open: shift a step now and then
+        if not flag.defenseCover then
+            if LocalNav.ApplyHoldStrafe then
+                LocalNav.ApplyHoldStrafe(bot, transform, deltaTime)
+            elseif math.random() < deltaTime then
+                move.strafe = math.random() < 0.5 and -0.6 or 0.6 -- in the open: shift a step now and then
+            end
         end
         Stats.Add("defendTicks")
         return
     end
     bot.objective.activity = (heldByUs and "holding " or "capturing ") .. p.name
     Steering.LookAround(bot, transform, flag.lookAround, deltaTime)
-    -- 0.9 a second (per second, so the tick rate doesn't change how often).
-    if math.random() < 0.9 * deltaTime then
+    if LocalNav.ApplyHoldStrafe then
+        LocalNav.ApplyHoldStrafe(bot, transform, deltaTime)
+    elseif math.random() < 0.9 * deltaTime then
         move.strafe = math.random() < 0.5 and -0.6 or 0.6
     end
     Stats.Add(heldByUs and "holdTicks" or "captureTicks")
