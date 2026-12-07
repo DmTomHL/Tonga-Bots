@@ -554,15 +554,13 @@ local function besideTeammate(player, squadOnly, atArmed, ashoreOnly)
     if atArmed then
         local best, bestDistance = nil, math.huge
         for _, mate in ipairs(mates) do
-            if mate.soldier.isAlive then
-                local at = mate.soldier.worldTransform.trans
-                local armed = Mcoms.NearestArmedOwn(player.teamId, at, 80)
-                    or (GameMode.IsAirborne() and Airborne.ThreatenedGunNear(at, 80))
-                    or (GameMode.IsAirborne() and atArmed == "anyGun" and Airborne.LiveGunNear(at, 80))
-                local d = armed and math.sqrt((armed.position.x - at.x) ^ 2 + (armed.position.z - at.z) ^ 2) or math.huge
-                if d < bestDistance then
-                    best, bestDistance = mate, d
-                end
+            local at = mate.soldier.worldTransform.trans
+            local armed = Mcoms.NearestArmedOwn(player.teamId, at, 80)
+                or (GameMode.IsAirborne() and Airborne.ThreatenedGunNear(at, 80))
+                or (GameMode.IsAirborne() and atArmed == "anyGun" and Airborne.LiveGunNear(at, 80))
+            local d = armed and math.sqrt((armed.position.x - at.x) ^ 2 + (armed.position.z - at.z) ^ 2) or math.huge
+            if d < bestDistance then
+                best, bestDistance = mate, d
             end
         end
         if not best then
