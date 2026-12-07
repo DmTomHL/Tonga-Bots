@@ -24,8 +24,9 @@ local function hits(from, to)
 end
 
 -- Enemy-relative candidate rings spanning 2.0-7.8 m (RING_NEAR when the waist scan hit walls, RING_OPEN on open
--- ground). Candidates are sorted nearest-first and capped at MAX_RAY_EVALS (14) on-mesh cover checks: 12 waist rays
--- plus up to 28 two-ray cover checks (40 base ray segments; up to ~96 in the worst case when corner-peek probes run).
+-- ground). Candidates are sorted nearest-first and capped at MAX_RAY_EVALS (14) on-mesh cover checks when the waist
+-- scan hit walls, #RING_OPEN (9) on open ground: 12 waist rays plus up to 28 two-ray cover checks (40 base ray segments;
+-- up to ~96 in the worst case when corner-peek probes run).
 local RING_NEAR = {
     { r = 2.0, a = 0.00 }, { r = 2.0, a = 1.25 }, { r = 2.0, a = -1.25 }, { r = 2.0, a = 2.60 },
     { r = 3.6, a = 0.45 }, { r = 3.6, a = -0.45 }, { r = 3.6, a = 1.85 }, { r = 3.6, a = -1.85 },
@@ -38,7 +39,7 @@ local RING_OPEN = {
     { r = 6.2, a = 1.75 }, { r = 7.8, a = 2.35 }, { r = 7.8, a = -2.35 },
 }
 local MAX_RAY_EVALS = 14 -- max on-mesh cover raycast checks (off-mesh snaps do not count toward this cap)
-local MAX_SNAPS = 22
+local MAX_SNAPS = 22 -- max NavMesh snaps per search with walls (#RING_OPEN + 4 on open ground)
 local DEDUP_DIST_SQ = 1.10 * 1.10
 
 -- Candidates: 0.7 m behind what waist-high rays in 12 enemy-aligned directions hit within 8 m, interleaved nearest-first
