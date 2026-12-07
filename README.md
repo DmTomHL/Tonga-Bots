@@ -24,6 +24,8 @@ Only the server needs the plugin. Players who join don't need to install anythin
 Running the server with `-Server.InstancePath`? Then the plugin goes in the `plugins` folder inside that instance
 folder instead.
 
+Always use the latest TONGA DLL. New bot features need it.
+
 ## Maps and modes
 
 Every map works. Pick a mode the map really has. If you pick one it doesn't have, the map loads with no flags and
@@ -110,3 +112,14 @@ Delete that file, or use `!bots reset all`, to go back to `Config.lua`'s values.
 
 **I want to see everything the bots do.** Set `DebugLog = true`. The TONGA log, in `%APPDATA%\TONGA\logs\`, then
 lists every bot decision. This is meant for developers, and the log gets very long.
+
+## Credits
+
+- **[xOnlyFadi](https://github.com/xOnlyFadi)**: creator and main developer.
+- **[dm_tomhe](https://github.com/DmTomHL)**: contributor (spawn and navigation fixes, cover search, tank and gun-post gunners).
+- **[fun-bots](https://github.com/Joe91/fun-bots)** (Venice Unleashed): the idea of server bots that play like real players.
+- **[TONGA](https://marne.io)**: the server platform the bots run on.
+
+## AI use
+
+AI was used in making Tonga-Bots. Every change is tested on a real server before it is released.
