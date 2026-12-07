@@ -13,6 +13,7 @@ local Clock = require('Clock')
 local Perf = require('Perf')
 local Perception = require('Combat/Perception')
 local Water = require('Movement/Water')
+local Navigator = require('Movement/Navigator')
 local Flying = require('Movement/Flying')
 local Driving = require('Movement/Driving')
 
@@ -535,12 +536,15 @@ local function besideTeammate(player, squadOnly, atArmed, ashoreOnly)
     local candidates = squadOnly and PlayerManager:GetPlayersBySquad(player.teamId, player.squadId)
         or PlayerManager:GetPlayersByTeam(player.teamId)
     for _, mate in ipairs(candidates) do
-        -- (A living teammate not in combat (fired or hit in the last 5 s): BFV won't let a squadmate deploy on it. Not a
-        -- man-down one: defenders spawning beside their downed mates made a push impossible, as players reported.)
-        if mate ~= player and mate.soldier and mate.soldier.isAlive then
-            if Perception.InCombat(mate.id) then
+        -- Living teammate on foot inside the combat area, not in combat (game's own 5 s rule; never block
+        -- enemy-flag / proximity spawns, which starved Breakthrough/Frontlines attackers).
+        if mate ~= player and mate.soldier and mate.soldier.isAlive and not mate.inVehicle then
+            local at = mate.soldier.worldTransform and mate.soldier.worldTransform.trans
+            if not at or Game:IsOutsideCombatArea(at, player.teamId) then
+                -- Skip teammates outside the combat area (prevents instant deserter spawns).
+            elseif Perception.InCombat(mate.id) then
                 Stats.Add("squadSpawnSkippedInCombat")
-            elseif not ashoreOnly or ashore(mate.soldier.worldTransform.trans, ashoreOnly) then
+            elseif not ashoreOnly or ashore(at, ashoreOnly) then
                 table.insert(mates, mate)
             end
         end
@@ -550,13 +554,15 @@ local function besideTeammate(player, squadOnly, atArmed, ashoreOnly)
     if atArmed then
         local best, bestDistance = nil, math.huge
         for _, mate in ipairs(mates) do
-            local at = mate.soldier.worldTransform.trans
-            local armed = Mcoms.NearestArmedOwn(player.teamId, at, 80)
-                or (GameMode.IsAirborne() and Airborne.ThreatenedGunNear(at, 80))
-                or (GameMode.IsAirborne() and atArmed == "anyGun" and Airborne.LiveGunNear(at, 80))
-            local d = armed and math.sqrt((armed.position.x - at.x) ^ 2 + (armed.position.z - at.z) ^ 2) or math.huge
-            if d < bestDistance then
-                best, bestDistance = mate, d
+            if mate.soldier.isAlive then
+                local at = mate.soldier.worldTransform.trans
+                local armed = Mcoms.NearestArmedOwn(player.teamId, at, 80)
+                    or (GameMode.IsAirborne() and Airborne.ThreatenedGunNear(at, 80))
+                    or (GameMode.IsAirborne() and atArmed == "anyGun" and Airborne.LiveGunNear(at, 80))
+                local d = armed and math.sqrt((armed.position.x - at.x) ^ 2 + (armed.position.z - at.z) ^ 2) or math.huge
+                if d < bestDistance then
+                    best, bestDistance = mate, d
+                end
             end
         end
         if not best then
@@ -577,10 +583,14 @@ local function besideTeammate(player, squadOnly, atArmed, ashoreOnly)
             Stats.Add("rushSquadSpawnsNearObjective")
         end
     end
-    -- Drop teammates currently swimming/submerged (prevents spawning squadmates into flooded pits or under-map water).
+    -- Drop teammates currently swimming/submerged or trapped in a NavMesh dead-end (prevents spawning squadmates
+    -- into flooded pits or turning a long-stuck teammate into a corner spawn-magnet).
     for i = #mates, 1, -1 do
         local mPos = mates[i].soldier and mates[i].soldier.worldTransform and mates[i].soldier.worldTransform.trans
         if not mPos or Water.InWater(mPos.x, mPos.y, mPos.z) then
+            table.remove(mates, i)
+        elseif Navigator.IsTrapped and Navigator.IsTrapped(mates[i].id) then
+            Stats.Add("squadSpawnSkippedTrapped")
             table.remove(mates, i)
         end
     end
@@ -592,7 +602,7 @@ local function besideTeammate(player, squadOnly, atArmed, ashoreOnly)
     local mate = first or mates[math.random(#mates)]
     if first then
         local fPos = first.soldier and first.soldier.worldTransform and first.soldier.worldTransform.trans
-        if not fPos or Water.InWater(fPos.x, fPos.y, fPos.z) then
+        if not fPos or Water.InWater(fPos.x, fPos.y, fPos.z) or (Navigator.IsTrapped and Navigator.IsTrapped(first.id)) then
             mate = mates[math.random(#mates)]
         end
     end
