@@ -1,6 +1,6 @@
 -- Real-health vehicle self-repair, defensive countermeasures, and critical-hit cover retreat (armour & planes).
 -- Reads VehicleEntity.health / maxHealth directly (real damage tracking, no timer-only guessing):
---   * holds self-repair below 60% health during safe windows, keeping the hold while health rises and stopping near
+--   * holds self-repair (EIAFireCountermeasure, BFV's X) below 60% health during safe windows, keeping the hold while health rises and stopping near
 --     full (>= 98%), on attrition cap / stall (5.5 s without rise), or immediately on fresh damage / combat;
 --   * counts repairs done strictly from real HP gained;
 --   * triggers smoke / quick-repair gadgets only when damaged AND recently hit (never looping every 25 s for life);
@@ -29,6 +29,7 @@ local PLANE_COUNTER_FRAC = 0.70    -- pop plane quick-repair / smoke when under 
 local COUNTER_HIT_WINDOW = 2.0     -- s after a hit during which countermeasures may trigger
 local COUNTER_PULSE_DUR = 0.20     -- s per gadget1 / gadget2 pulse
 local COUNTER_COOLDOWN = 25.0      -- s between smoke / quick-repair pulses
+local COUNTER_REPAIR_GAP = 3.0     -- s after a pulse before a repair hold (both press EIAFireCountermeasure)
 
 local GROUND_CRIT_FRAC = 0.45      -- critical health: brief rear reverse into smoke/cover when clear
 local GROUND_RETREAT_DUR = 1.6     -- s gentle reverse into smoke/behind crest
@@ -182,7 +183,8 @@ end
 -- never press gadget2 because Pacific fighters carry bombs on gadget2).
 local function tickCountermeasure(bot, s, triggerNow, hp, maxHp, statPrefix, label, allowGadget2)
     local now = Clock.now
-    if not s.counterStartedAt and triggerNow and now >= s.counterCooldownUntil then
+    -- (Never during a repair hold: the pulse's EIAFireCountermeasure is the hold's key.)
+    if not s.counterStartedAt and not s.repairing and triggerNow and now >= s.counterCooldownUntil then
         s.counterStartedAt = now
         s.counterCooldownUntil = now + COUNTER_COOLDOWN
         s.counterAmmoBefore = readGadgetAmmo(s.entity)
@@ -208,6 +210,7 @@ local function tickCountermeasure(bot, s, triggerNow, hp, maxHp, statPrefix, lab
             end
             s.counterAmmoBefore = nil
             s.counterStartedAt = nil
+            s.counterEndedAt = now
         end
     end
 end
@@ -272,7 +275,7 @@ local function tickSelfRepair(bot, s, hp, maxHp, frac, canRepair, safeWait, stat
     if not canRepair or frac >= REPAIR_START_FRAC or now < s.repairCooldownUntil then
         return false
     end
-    if now - s.lastHitAt < safeWait then
+    if now - s.lastHitAt < safeWait or now - (s.counterEndedAt or -1e9) < COUNTER_REPAIR_GAP then
         return false
     end
     if s.repairCapHp and hp >= s.repairCapHp - CAP_DROP_MARGIN then

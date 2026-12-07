@@ -596,20 +596,12 @@ function Bot:ApplyInput()
     -- The slot-2 gadget (pouch / crate) and a soldier's own med pouch.
     self:SetLevel(EntryInputActionEnum.EIADynamicGadget1, action.gadget1 and 1 or 0)
     self:SetLevel(EntryInputActionEnum.EIADynamicGadget2, action.gadget2 and 1 or 0)
-    self:SetLevel(EntryInputActionEnum.EIAMedPouch, (action.medPouch or action.selfRepair) and 1 or 0)
-    -- BFV vehicle hold-to-self-repair (X) binds EIAMedPouch / EIAStaticGadget / EIAExtraGadget.
-    local repairEIA = EntryInputActionEnum.EIAStaticGadget
-    if repairEIA then
-        self:SetLevel(repairEIA, action.selfRepair and 1 or 0)
-    end
-    local extraRepairEIA = EntryInputActionEnum.EIAExtraGadget
-    if extraRepairEIA then
-        self:SetLevel(extraRepairEIA, action.selfRepair and 1 or 0)
-    end
-    -- Vehicle smoke / flares / defensive countermeasures use EIAFireCountermeasure.
+    self:SetLevel(EntryInputActionEnum.EIAMedPouch, action.medPouch and 1 or 0)
+    -- Vehicle countermeasure pulse and hold-to-self-repair (X): both EIAFireCountermeasure, the Action of the
+    -- InputQueryEntity in Gameplay/Vehicles/Prefabs/PF_VEH_SelfRepair_Refactor (0x5048b09c).
     local cmEIA = EntryInputActionEnum.EIAFireCountermeasure
     if cmEIA then
-        self:SetLevel(cmEIA, action.countermeasure and 1 or 0)
+        self:SetLevel(cmEIA, (action.countermeasure or action.selfRepair) and 1 or 0)
     end
     self:SetLevel(EntryInputActionEnum.EIAToolbox, action.toolbox and 1 or 0)
     -- An MCOM's arm / defuse reads EIAInteract alone.

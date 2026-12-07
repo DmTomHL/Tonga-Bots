@@ -2420,9 +2420,7 @@ local function drive(bot, deltaTime, alive)
         end
         move.forward = throttle
     end
-    -- (Diagnostics & online reverse steering polarity learning: verifies whether the hull's nose actually swings
-    -- toward the requested direction during reverse, and automatically flips `axis.revSign` for tracked/differential
-    -- hulls whose Frostbite reverse steering does not mirror like Ackermann wheels!)
+    -- (Diagnostics: whether the hull's nose actually swings toward the requested direction, forward and in reverse.)
     local intent = move.turn
     applySteering(bot, d, v, deltaTime)
     local nowHeading = math.atan2(fwdX, fwdZ)
@@ -2439,25 +2437,6 @@ local function drive(bot, deltaTime, alive)
             end
             local agreed = ((turned < 0) == expectedNeg)
             Stats.Add((agreed and "steerAgree_" or "steerAgainst_") .. kind .. "_" .. mode)
-            -- Online reverse polarity learner (true moving reverse speed >= 0.60 m/s & turn > 0.008 rad):
-            -- learns strictly per-hull constant `d.revSign` within 2 clean reverse ticks (never from low-speed creep).
-            if mode == "reverse" and d.lastReverseGoal and math.abs(turned) > 0.008 and (d.speed or 0) >= 0.60 then
-                if agreed then
-                    d.revAgree = (d.revAgree or 0) + 1
-                else
-                    d.revAgainst = (d.revAgainst or 0) + 1
-                    local thresh = d.revLocked and 6 or ((d.revAgree or 0) == 0 and 2 or 3)
-                    local mult = d.revLocked and 3 or 2
-                    if d.revAgainst >= thresh and d.revAgainst > (d.revAgree or 0) * mult then
-                        local curSign = d.revSign or -1.0
-                        d.revSign = -curSign
-                        d.revAgree, d.revAgainst, d.revLocked = 0, 0, true
-                        Stats.Add("steerRevSignFlipped")
-                        Log.Limited("steer rev polarity", string.format("reverse steering polarity for %s (%s): flipped revSign -> %+.0f",
-                            tostring(v.type), bot.name, d.revSign))
-                    end
-                end
-            end
         end
     end
     d.lastIntent, d.lastHeading = intent, nowHeading
@@ -2516,9 +2495,6 @@ local function drive(bot, deltaTime, alive)
             d.holds += 1
             d.holdTimer, d.stuckTimer, d.reverseCount, d.reverseTimer, d.pivotTimer, d.progressTimer = 20.0, 0.0, 0, 0.0, 0.0, 0.0
             move.forward, move.turn = 0, 0
-            if d.holds >= 2 then
-                VehicleTraps.Note(position, d.typeName)
-            end
             Stats.Add("crewHolds")
             Log.Limited("crew hold", string.format("%s's %s stuck at [%.1f, %.1f] - holding 20 s (%d/2)", bot.name, d.typeName,
                 position.x, position.z, d.holds))

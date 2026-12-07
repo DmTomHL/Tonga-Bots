@@ -291,6 +291,16 @@ local function settleSecondary(bot, f)
         #spent > 0 and table.concat(spent, ", ") or "no rounds spent"))
 end
 
+-- A press cut off (pull-up, ceiling, area turn) before any bomb left says nothing about its key: its drop is forgotten
+-- so settleDrops doesn't count it as a key that released nothing.
+local function cancelPress(bot, f)
+    local drop = drops[bot.player.id]
+    if f.press and not f.press.drops and drop and drop.flight == f and not drop.checked then
+        drops[bot.player.id] = nil
+    end
+    f.press = nil
+end
+
 local function pressBombKey(bot, f)
     local press = f.press
     local action = bot.action
@@ -315,14 +325,8 @@ local function pressBombKey(bot, f)
         f.press = nil
         return
     end
-    -- Select the candidate slot (EIASelectWeapon* or EIADynamicGadget1/2), then hold fire once it's in hand.
-    if press.key == "gadget1" then
-        action.gadget1 = true
-    elseif press.key == "gadget2" then
-        action.gadget2 = true
-    else
-        action.selectWeapon = BOMB_SLOT[press.key] or 2
-    end
+    -- The slot selected, then fire held once it's in hand (the press's last BOMB_FIRE s).
+    action.selectWeapon = BOMB_SLOT[press.key] or 2
     action.fire = press.untilT - Clock.now < BOMB_FIRE
     -- When each bomb really left, against the press (logged only: the release assumes BOMB_PRESS - BOMB_FIRE).
     local bombs = 0
@@ -796,10 +800,8 @@ function attackTarget(bot, f, p, heading)
         end
     end
     -- Crewed enemy vehicles, for a plane with bombs only (guns barely scratch armour).
-    -- Note: fighters with 20mm cannons on slot 2 (f.secondary == "gun") still carry bombs/rockets on gadget1/gadget2!
     local l = learned[f.typeName]
-    local canBomb = not f.noBombs and Clock.now >= (f.bombsEmptyUntil or 0) and bombGravity(f.vehicle, f)
-        and (f.secondary ~= "gun" or f.bombConfirmed ~= "weapon2")
+    local canBomb = not f.noBombs and f.secondary ~= "gun" and Clock.now >= (f.bombsEmptyUntil or 0) and bombGravity(f.vehicle, f)
     if canBomb then
         for _, v in ipairs(Vehicles.List()) do
             local entry = groundEntry(v, bot.player.teamId)
@@ -1125,7 +1127,6 @@ function Flying.Update(bot, deltaTime)
     local attackPitch = bombDetaching and (f.bombReleasePitch or math.clamp(a.pitch, -0.15, 0.05)) or nil
     bot.action.fire = false
     f.bombLining = false
-    f.bombPoint = nil
     -- Just hit by an enemy plane: break toward it (the turn that takes it off this plane's tail) for EVADE_TIME s, the
     -- run dropped, at the cruise's height; then it's the preferred target. The terrain pull-up below still wins.
     if f.planeHitAt and Clock.now - f.planeHitAt < 1.0 and Clock.now >= (f.evadeReady or 0) and not f.pullingUp
@@ -1160,8 +1161,7 @@ function Flying.Update(bot, deltaTime)
             local picked = f.runKind == nil
             if picked then
                 f.bombGravity = Clock.now >= (f.bombsEmptyUntil or 0) and bombGravity(f.vehicle, f) or nil
-                local hasBombSlot = (f.secondary ~= "gun" or f.bombConfirmed ~= "weapon2")
-                f.runKind = (not target.air and not f.noBombs and hasBombSlot and f.bombGravity
+                f.runKind = (not target.air and not f.noBombs and f.secondary ~= "gun" and f.bombGravity
                     and (target.ground or math.random() < 0.5 or Clock.now < (f.bombLowUntil or 0))) and "bomb" or "guns"
             end
             local gravity = f.bombGravity or BOMB_GRAVITY
@@ -1207,7 +1207,6 @@ function Flying.Update(bot, deltaTime)
                 local along, across = ex * hx + ez * hz, ex * hz - ez * hx
                 -- Lined up: steered as finely as a gun dive (the cruise's bank alone is too coarse).
                 f.bombLining = turnError < DIVE_LINEUP
-                f.bombPoint = target.position
                 -- Down the slope that reaches BOMB_AGL over the target at lowLead out; never under BOMB_AGL over the ground.
                 local slope = -math.atan2(-ty - BOMB_AGL, math.max(range - lowLead, 100))
                 -- (The floor over the highest ground ahead, as the cruise holds it, not only the ground below.)
@@ -1235,7 +1234,6 @@ function Flying.Update(bot, deltaTime)
                 elseif releasing and not f.pullingUp then
                     local miss = string.format("lands %+.0f m along, %+.0f m across, target moving %.1f m/s", along, across,
                         vector.magnitude(f.targetVel))
-                    f.bombDropPoint = target.position
                     f.bombReleasePitch = math.clamp(a.pitch, -0.22, 0.08)
                     dropBomb(bot, f, l, target, range, lead, -ty, miss)
                 elseif range < lead + 120 and turnError > BOMB_LINEUP * 2.5 then
@@ -1495,7 +1493,7 @@ function Flying.Update(bot, deltaTime)
                 bot.name, f.short, aheadHit and string.format("ground %.0f m ahead", vector.magnitude(aheadHit.position - p)) or "too low", agl, a.pitch))
             f.target, f.fireTime, f.bestAim, f.diving, f.runKind, f.extendUntil = nil, 0, nil, false, nil, Clock.now + EXTEND_TIME
         end
-        f.press = nil
+        cancelPress(bot, f)
         bot.action.fire = false
         -- (Slow planes stall on a hard pull: under 70 m/s a gentle climb, under PULL_UP_MIN_SPEED only as much nose as
         -- stops the sink, at most 0.1. Close terrain ahead with good airspeed pulls harder to clear the ridge.)
@@ -1584,7 +1582,7 @@ function Flying.Update(bot, deltaTime)
             Stats.Add("planeCeilings")
         end
         attackPitch = CEILING_DIVE
-        f.press = nil
+        cancelPress(bot, f)
         bot.action.fire = false
     end
     f.overCeiling = ceiling
@@ -1603,7 +1601,7 @@ function Flying.Update(bot, deltaTime)
         if not f.pullingUp then
             wantHeading = math.atan2(middle.x - p.x, middle.z - p.z)
         end
-        f.press = nil
+        cancelPress(bot, f)
         bot.action.fire = false
     end
     f.outside = outside
