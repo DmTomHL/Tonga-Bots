@@ -1372,7 +1372,12 @@ local function drive(bot, deltaTime, alive)
         -- Vehicle self-repair & defensive smoke/quick-repair (land armour only, never while swimming offshore).
         local onLandArmour = not (d.watercraft and not d.ashore)
         if onLandArmour and VehicleRepair.UpdateGround(bot, v, d, deltaTime, d.fighting, bot.bounds and bot.bounds.outside) then
-            applySteering(bot, d, v, deltaTime)
+            if bot.action.selfRepair then
+                d.calPhase = 0
+                bot.move.forward, bot.move.turn, bot.move.strafe = 0.0, 0.0, 0.0
+            else
+                applySteering(bot, d, v, deltaTime)
+            end
             return
         end
         -- Stopped for a near target; the hull turns to it only when the gun can't reach it in elevation.

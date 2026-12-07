@@ -1,7 +1,7 @@
 -- Real-health vehicle self-repair, defensive countermeasures, and critical-hit cover retreat (armour & planes).
 -- Reads VehicleEntity.health / maxHealth directly (real damage tracking, no timer-only guessing):
 --   * holds self-repair (EIAFireCountermeasure, BFV's X) below 60% health during safe windows, keeping the hold while health rises and stopping near
---     full (>= 98%), on attrition cap / stall (5.5 s without rise), or immediately on fresh damage / combat;
+--     full (>= 98%), on attrition cap / stall (8.0 s without rise), or immediately on fresh damage / combat;
 --   * counts repairs done strictly from real HP gained;
 --   * triggers smoke / quick-repair gadgets only when damaged AND recently hit (never looping every 25 s for life);
 --   * backs critically damaged ground armour (< 45% HP) briefly into smoke/cover when rear space is clear.
@@ -15,7 +15,7 @@ local VehicleRepair = {}
 
 local REPAIR_START_FRAC = 0.60     -- start hold-to-self-repair below 60% real health
 local REPAIR_STOP_FRAC = 0.98      -- stop once back near full health
-local REPAIR_STALL_TIME = 5.5      -- s with no HP rise -> stop (> BFV's ~4.2 s repair ring, handles attrition cap)
+local REPAIR_STALL_TIME = 8.0 -- s with no HP rise -> stop (covers braking and 5.5-6.5 s heavy tank repair cycle)
 local REPAIR_MAX_DUR = 18.0        -- hard safety cap per repair hold
 local GROUND_SAFE_WAIT = 3.0       -- s since last hit before halting ground armour to repair
 local PLANE_SAFE_WAIT = 2.5        -- s since last hit before holding in-flight self-repair
@@ -354,7 +354,8 @@ function VehicleRepair.UpdateGround(bot, v, d, deltaTime, fighting, outsideBound
     -- Self-repair only when out of active combat and inside the combat area (never stops fighting with an enemy in view).
     local canRepair = not outsideBounds and not fighting and s.counterStartedAt == nil
     if tickSelfRepair(bot, s, hp, maxHp, frac, canRepair, GROUND_SAFE_WAIT, "veh", shortType) then
-        bot.move.forward, bot.move.turn = 0.0, 0.0
+        bot.move.forward, bot.move.turn, bot.move.strafe = 0.0, 0.0, 0.0
+        bot.action.fire, bot.action.reload = false, false
         d.stuckTimer, d.progressTimer = 0.0, 0.0
         return true
     end
