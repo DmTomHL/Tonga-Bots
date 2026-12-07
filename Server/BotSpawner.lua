@@ -480,16 +480,17 @@ local function nearFlag(flag, others)
             for _, p in ipairs(occupied) do
                 crowded = crowded or (p.x - spot.x) ^ 2 + (p.z - spot.z) ^ 2 < 1.5 * 1.5
             end
-            local ground, head = RaycastManager:RaycastHits(OBSTACLE_FLAGS,
-                spot + vector.create(0, 1.0, 0), spot - vector.create(0, 1.5, 0),
-                spot + vector.create(0, 0.3, 0), spot + vector.create(0, 1.9, 0), SEGMENT_REACH)
-            if not crowded and ground ~= false and head == false then
+            local groundHit = RaycastManager:Raycast(spot + vector.create(0, 1.0, 0), spot - vector.create(0, 1.5, 0), OBSTACLE_FLAGS, SEGMENT_REACH)
+            local spawnY = groundHit and (math.max(spot.y, groundHit.position.y) + 0.3) or nil
+            local head = spawnY and RaycastManager:RaycastHits(OBSTACLE_FLAGS,
+                vector.create(spot.x, spawnY, spot.z), vector.create(spot.x, spawnY + 1.8, spot.z), SEGMENT_REACH)
+            if not crowded and groundHit and math.abs(groundHit.position.y - spot.y) <= 0.8 and not Water.IsDeep(spot) and head == false then
                 local fx = facing and facing.position.x - spot.x or -math.cos(angle)
                 local fz = facing and facing.position.z - spot.z or -math.sin(angle)
                 local fl = math.max(math.sqrt(fx * fx + fz * fz), 1e-3)
                 fx, fz = fx / fl, fz / fl
                 local transform = { right = vector.create(fz, 0, -fx), up = vector.create(0, 1, 0),
-                    forward = vector.create(fx, 0, fz), trans = vector.create(spot.x, spot.y + 0.3, spot.z) }
+                    forward = vector.create(fx, 0, fz), trans = vector.create(spot.x, spawnY, spot.z) }
                 Log.Limited("flag spawn", string.format("flag spawn at the flag %s [%.1f, %.1f] %.1f m out, facing a flag %.0f m away",
                     flag.name, at.x, at.z, radius, facingDistance))
                 return transform
@@ -534,9 +535,9 @@ local function besideTeammate(player, squadOnly, atArmed, ashoreOnly)
     local candidates = squadOnly and PlayerManager:GetPlayersBySquad(player.teamId, player.squadId)
         or PlayerManager:GetPlayersByTeam(player.teamId)
     for _, mate in ipairs(candidates) do
-        -- (Any teammate with a soldier, man-down too, but not one in combat (fired or hit in the last 5 s): BFV won't
-        -- let a squadmate deploy on it.)
-        if mate ~= player and mate.soldier then
+        -- (A living teammate not in combat (fired or hit in the last 5 s): BFV won't let a squadmate deploy on it. Not a
+        -- man-down one: defenders spawning beside their downed mates made a push impossible, as players reported.)
+        if mate ~= player and mate.soldier and mate.soldier.isAlive then
             if Perception.InCombat(mate.id) then
                 Stats.Add("squadSpawnSkippedInCombat")
             elseif not ashoreOnly or ashore(mate.soldier.worldTransform.trans, ashoreOnly) then
@@ -549,15 +550,13 @@ local function besideTeammate(player, squadOnly, atArmed, ashoreOnly)
     if atArmed then
         local best, bestDistance = nil, math.huge
         for _, mate in ipairs(mates) do
-            if mate.soldier.isAlive then
-                local at = mate.soldier.worldTransform.trans
-                local armed = Mcoms.NearestArmedOwn(player.teamId, at, 80)
-                    or (GameMode.IsAirborne() and Airborne.ThreatenedGunNear(at, 80))
-                    or (GameMode.IsAirborne() and atArmed == "anyGun" and Airborne.LiveGunNear(at, 80))
-                local d = armed and math.sqrt((armed.position.x - at.x) ^ 2 + (armed.position.z - at.z) ^ 2) or math.huge
-                if d < bestDistance then
-                    best, bestDistance = mate, d
-                end
+            local at = mate.soldier.worldTransform.trans
+            local armed = Mcoms.NearestArmedOwn(player.teamId, at, 80)
+                or (GameMode.IsAirborne() and Airborne.ThreatenedGunNear(at, 80))
+                or (GameMode.IsAirborne() and atArmed == "anyGun" and Airborne.LiveGunNear(at, 80))
+            local d = armed and math.sqrt((armed.position.x - at.x) ^ 2 + (armed.position.z - at.z) ^ 2) or math.huge
+            if d < bestDistance then
+                best, bestDistance = mate, d
             end
         end
         if not best then
@@ -578,12 +577,25 @@ local function besideTeammate(player, squadOnly, atArmed, ashoreOnly)
             Stats.Add("rushSquadSpawnsNearObjective")
         end
     end
+    -- Drop teammates currently swimming/submerged (prevents spawning squadmates into flooded pits or under-map water).
+    for i = #mates, 1, -1 do
+        local mPos = mates[i].soldier and mates[i].soldier.worldTransform and mates[i].soldier.worldTransform.trans
+        if not mPos or Water.InWater(mPos.x, mPos.y, mPos.z) then
+            table.remove(mates, i)
+        end
+    end
     if #mates == 0 then
         return nil
     end
     -- A spot in rings of 2 / 3 / 4 m round one squadmate: nobody within 1.2 m, a clear line from its chest (else bots
-    -- land behind walls), ground, navmesh within 0.8 m up / 0.6 m across, 2 m headroom. None: the caller's fallback.
+    -- land behind walls), real ground height via raycast, navmesh within 0.8 m up / 0.6 m across, 1.8 m headroom.
     local mate = first or mates[math.random(#mates)]
+    if first then
+        local fPos = first.soldier and first.soldier.worldTransform and first.soldier.worldTransform.trans
+        if not fPos or Water.InWater(fPos.x, fPos.y, fPos.z) then
+            mate = mates[math.random(#mates)]
+        end
+    end
     local transform = mate.soldier.worldTransform
     local at = transform.trans
     local occupied = {}
@@ -602,14 +614,20 @@ local function besideTeammate(player, squadOnly, atArmed, ashoreOnly)
                 crowded = crowded or (p.x - x) ^ 2 + (p.z - z) ^ 2 < 1.2 * 1.2
             end
             if not crowded then
-                local wall, ground = RaycastManager:RaycastHits(OBSTACLE_FLAGS,
-                    chest, vector.create(x, at.y + 1.3, z),
-                    vector.create(x, at.y + 1.3, z), vector.create(x, at.y - 2.0, z), SEGMENT_REACH)
-                local spot = wall == false and ground ~= false and NavMesh:Snap(vector.create(x, at.y, z)) or nil
-                if spot and math.abs(spot.y - at.y) <= 0.8 and (spot.x - x) ^ 2 + (spot.z - z) ^ 2 <= 0.6 * 0.6
-                    and RaycastManager:RaycastHits(OBSTACLE_FLAGS, spot + vector.create(0, 0.3, 0), spot + vector.create(0, 2.0, 0), PROBE_REACH) == false then
-                    transform.trans = vector.create(x, at.y + 0.3, z) -- (the ring spot at the squadmate's height)
-                    return transform, mate.name
+                local wall = RaycastManager:RaycastHits(OBSTACLE_FLAGS, chest, vector.create(x, at.y + 1.3, z), SEGMENT_REACH)
+                local groundHit = wall == false
+                    and RaycastManager:Raycast(vector.create(x, at.y + 1.3, z), vector.create(x, at.y - 2.0, z), OBSTACLE_FLAGS, SEGMENT_REACH)
+                    or nil
+                local groundY = groundHit and groundHit.position.y or nil
+                local spot = groundY and NavMesh:Snap(vector.create(x, groundY, z)) or nil
+                if spot and math.abs(spot.y - at.y) <= 0.8 and math.abs(spot.y - groundY) <= 0.6
+                    and (spot.x - x) ^ 2 + (spot.z - z) ^ 2 <= 0.6 * 0.6 and not Water.IsDeep(spot) then
+                    local spawnY = math.max(spot.y, groundY) + 0.3
+                    if RaycastManager:RaycastHits(OBSTACLE_FLAGS, vector.create(x, spawnY, z), vector.create(x, spawnY + 1.8, z), PROBE_REACH) == false then
+                        -- Always place above both the physical ground hit and navmesh (never use stale mate at.y on slopes/stairs).
+                        transform.trans = vector.create(x, spawnY, z)
+                        return transform, mate.name
+                    end
                 end
             end
         end
@@ -847,17 +865,28 @@ local function awayFromOthers(transform, selfId)
     if not crowded(at.x, at.z) then
         return transform
     end
+    local chest = vector.create(at.x, at.y + 1.2, at.z)
     for ring = 1, 3 do
         local radius = 1.5 * ring
         for i = 0, 7 do
             local angle = 0.785398 * i + 0.3 * ring
             local x, z = at.x + math.cos(angle) * radius, at.z + math.sin(angle) * radius
             if not crowded(x, z) then
-                -- The first free slot at the spawn's height + 0.2 m, no navmesh test (one pushed bots to the outer
-                -- rings, through walls).
-                transform.trans = vector.create(x, at.y + 0.2, z)
-                Stats.Add("spawnsSeparated")
-                return transform
+                -- Require clear line of sight from chest, real physical ground within +-1.0 m, dry surface, and headroom
+                -- so separating a crowded spawn never pushes a soldier through a tunnel wall or below a rising floor/stairs.
+                local wall = RaycastManager:RaycastHits(OBSTACLE_FLAGS, chest, vector.create(x, at.y + 1.2, z), SEGMENT_REACH)
+                local groundHit = wall == false
+                    and RaycastManager:Raycast(vector.create(x, at.y + 1.5, z), vector.create(x, at.y - 2.0, z), OBSTACLE_FLAGS, SEGMENT_REACH)
+                    or nil
+                local groundY = groundHit and groundHit.position.y or nil
+                if groundY and math.abs(groundY - at.y) <= 1.0 and not Water.IsDeep(vector.create(x, groundY, z)) then
+                    local spawnY = groundY + 0.25
+                    if RaycastManager:RaycastHits(OBSTACLE_FLAGS, vector.create(x, spawnY, z), vector.create(x, spawnY + 1.8, z), PROBE_REACH) == false then
+                        transform.trans = vector.create(x, spawnY, z)
+                        Stats.Add("spawnsSeparated")
+                        return transform
+                    end
+                end
             end
         end
     end

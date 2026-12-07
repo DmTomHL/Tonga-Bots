@@ -546,7 +546,7 @@ function LocalNav.ClassifyStuck(bot, feet, dx, dz, goalDy)
                 yieldSide = (selfId < blockerId) and 1 or -1
             end
             Stats.Add("navTrafficYields")
-            return "traffic", yieldSide
+            return "traffic", yieldSide, blockerId
         end
     end
 

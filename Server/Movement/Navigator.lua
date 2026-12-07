@@ -355,8 +355,35 @@ function Navigator.Reset(bot)
     nav.request, nav.requestFrom = 0, nil
     nav.path, nav.index = {}, 1
     nav.goal = nil
+    nav.deadEndGoal = nil
     nav.stuck = false
     nav.doorExit, nav.doorExitWanted = nil, false
+end
+
+-- Pulls a bot out of a NavMesh dead-end pocket / disconnected island along its own walked breadcrumbs.
+local function startCrumbBacktrack(bot, feet)
+    local st = bot and bot.steer
+    if not st or st.backtrackTimer > 0 or not st.crumbs or #st.crumbs < 2 then
+        return false
+    end
+    local bestCrumb = nil
+    for ci = #st.crumbs, 1, -1 do
+        local c = st.crumbs[ci]
+        local cd = flatDistance(feet, c)
+        if cd >= 4.0 and cd <= 16.0 and math.abs(c.y - feet.y) <= 2.5 then
+            bestCrumb = c
+            break
+        elseif not bestCrumb and cd >= 2.0 and cd < 4.0 and math.abs(c.y - feet.y) <= 2.0 then
+            bestCrumb = c
+        end
+    end
+    if not bestCrumb then
+        return false
+    end
+    st.backtrackTo = bestCrumb
+    st.backtrackTimer = 3.5
+    st.detourTimer = 0
+    return true
 end
 
 -- A finished search: resume at the segment nearest the bot (it moved during the search), measured to the line, not the
@@ -364,42 +391,79 @@ end
 local function takeFinished(bot, nav, feet, goal, state, waypoints)
     nav.request = 0
     if state == "ready" or state == "partial" then
-        nav.failed = 0
-        local nearest, nearestDistance = 1, math.huge
-        local from = nav.requestFrom
-        for k, point in ipairs(waypoints) do
-            local sx, sz = point.x - from.x, point.z - from.z
-            local length2 = sx * sx + sz * sz
-            local t = length2 > 1e-4 and math.clamp(((feet.x - from.x) * sx + (feet.z - from.z) * sz) / length2, 0, 1) or 1
-            local d = math.sqrt((from.x + sx * t - feet.x) ^ 2 + (from.z + sz * t - feet.z) ^ 2)
-            if d < nearestDistance then
-                nearestDistance, nearest = d, k
+        local partialDeadEnd = false
+        if state == "partial" and #waypoints > 0 then
+            local finish = waypoints[#waypoints]
+            if flatDistance(finish, feet) < 3.0 and flatDistance(goal, feet) > 12.0 and flatDistance(finish, goal) > 10.0 then
+                partialDeadEnd = true
             end
-            from = point
+            -- Two tries (a backtrack on the second) per goal. After that the goal is off the navmesh from here (a roof,
+            -- an islet): take the partial path as before, or the bot backtracks and comes back forever.
+            if partialDeadEnd then
+                if nav.deadEndGoal and flatDistance(nav.deadEndGoal, goal) < 2.0 then
+                    nav.deadEnds += 1
+                else
+                    nav.deadEndGoal, nav.deadEnds = goal, 1
+                end
+                partialDeadEnd = nav.deadEnds <= 2
+            end
         end
-        if #waypoints > 0 and nearestDistance < 12 then
-            nav.path = waypoints
-            nav.index = nearest
-            nav.shortcutLastIdx = nil
-            Stats.Add(state == "ready" and "pathsReady" or "pathsPartial")
-            if Config.PathWallMarks then
-                checkPath(bot, nav, feet)
-            end
-            if #nav.path > 0 then
-                local start = Perf.Start()
-                checkArea(bot, nav, feet)
-                Perf.Stop("pathAreaCheck", start)
-            end
-            if #nav.path > 0 then
-                considerWindow(bot, nav, feet)
-            end
-            if #nav.path >= 3 and state == "ready" and not nav.requestMoving then
-                LocalNav.PublishSquadPath(bot, goal, nav.path)
+        if partialDeadEnd then
+            -- NavMesh returned a 1-wp / micro partial path ending right next to the bot while the goal is still far
+            -- away (e.g. wedged in a dead-end pocket or disconnected island): do NOT clear nav.failed or spam 30 Hz
+            -- re-requests while walking straight into the wall.
+            nav.path = {}
+            nav.failed += 1
+            nav.retryTimer = math.min(1.5 + nav.failed * 0.75, 4.0)
+            Stats.Add("pathsPartial")
+            Stats.Add("pathsPartialDeadEnd")
+            -- (No obstacle lifting here: the marks near the bot are what its stuck handling just placed.)
+            if nav.failed >= 2 then
+                if startCrumbBacktrack(bot, feet) then
+                    Stats.Add("navPartialDeadEndBacktracks")
+                end
+                if not nav.doorExit then
+                    nav.doorExitWanted = true
+                end
             end
         else
-            nav.path = {}
-            nav.stuck = true
-            Stats.Add("pathsStale")
+            nav.failed = 0
+            local nearest, nearestDistance = 1, math.huge
+            local from = nav.requestFrom
+            for k, point in ipairs(waypoints) do
+                local sx, sz = point.x - from.x, point.z - from.z
+                local length2 = sx * sx + sz * sz
+                local t = length2 > 1e-4 and math.clamp(((feet.x - from.x) * sx + (feet.z - from.z) * sz) / length2, 0, 1) or 1
+                local d = math.sqrt((from.x + sx * t - feet.x) ^ 2 + (from.z + sz * t - feet.z) ^ 2)
+                if d < nearestDistance then
+                    nearestDistance, nearest = d, k
+                end
+                from = point
+            end
+            if #waypoints > 0 and nearestDistance < 12 then
+                nav.path = waypoints
+                nav.index = nearest
+                nav.shortcutLastIdx = nil
+                Stats.Add(state == "ready" and "pathsReady" or "pathsPartial")
+                if Config.PathWallMarks then
+                    checkPath(bot, nav, feet)
+                end
+                if #nav.path > 0 then
+                    local start = Perf.Start()
+                    checkArea(bot, nav, feet)
+                    Perf.Stop("pathAreaCheck", start)
+                end
+                if #nav.path > 0 then
+                    considerWindow(bot, nav, feet)
+                end
+                if #nav.path >= 3 and state == "ready" and not nav.requestMoving then
+                    LocalNav.PublishSquadPath(bot, goal, nav.path)
+                end
+            else
+                nav.path = {}
+                nav.stuck = true
+                Stats.Add("pathsStale")
+            end
         end
     else
         nav.path = {}
@@ -427,6 +491,10 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints)
                 local dest = (deep and not Water.IsDeep(deep) and math.abs(deep.y - onMesh.y) < 1.5) and deep or onMesh
                 bot.steer.backtrackTo = dest
                 bot.steer.backtrackTimer = 2.5
+                nav.meshRecoverCooldown = 5.0
+            elseif nav.failed >= 2 and startCrumbBacktrack(bot, feet) then
+                -- On a disconnected NavMesh island (e.g. behind rubble/stairs): pull back along breadcrumbs.
+                Stats.Add("navNoPathBacktracks")
                 nav.meshRecoverCooldown = 5.0
             end
         end

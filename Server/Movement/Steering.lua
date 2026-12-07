@@ -132,6 +132,9 @@ function Steering.NewState()
         stuckStreak = 0,
         stuckAnchor = nil,
         lastStuckAt = -1e9,
+        trafficStuckStreak = 0,
+        trafficAnchor = nil,
+        lastTrafficStuckAt = -1e9,
         backtrackTimer = 0.0,
         backtrackTo = nil,
         crumbs = {},
@@ -290,14 +293,32 @@ end
 local function checkStuck(bot, state, feet, dx, dz, distance, trustPath)
     if state.progressMark and flatDistance(feet, state.progressMark) < STUCK_DISTANCE then
         local goalDy = state.steerGoalY and state.steerGoalY - feet.y or 0
-        local stuckKind, yieldSide = LocalNav.ClassifyStuck(bot, feet, dx, dz, goalDy)
+        local stuckKind, yieldSide, blockerId = LocalNav.ClassifyStuck(bot, feet, dx, dz, goalDy)
         if stuckKind == "traffic" then
-            -- Friendly soldier ahead in a corridor or doorway: sidestep cleanly without poisoning the NavMesh.
-            state.detourYaw = yieldSide * 0.95
-            state.detourTimer = 0.85
-            state.progressMark = feet
-            state.progressTimer = STUCK_PERIOD
-            return
+            -- Friendly soldier ahead in a corridor or doorway: sidestep cleanly without poisoning the NavMesh,
+            -- unless we stay pinned at the same spot (mutual traffic jam in a dead-end corner/pocket).
+            local sameTraffic = (state.trafficStuckStreak or 0) > 0
+                and Clock.now - (state.lastTrafficStuckAt or -1e9) < 6.0
+                and state.trafficAnchor ~= nil and flatDistance(feet, state.trafficAnchor) < 2.5
+            state.trafficStuckStreak = sameTraffic and (state.trafficStuckStreak + 1) or 1
+            if not sameTraffic then
+                state.trafficAnchor = feet
+            end
+            state.lastTrafficStuckAt = Clock.now
+            -- Of two bots jammed on each other only the higher id escalates; the other keeps yielding, so they don't
+            -- both detour and backtrack into each other again.
+            if state.trafficStuckStreak < 3 or (bot.player.id or 0) < (blockerId or 0) then
+                state.detourYaw = yieldSide * 0.95
+                state.detourTimer = 0.85
+                state.progressMark = feet
+                state.progressTimer = STUCK_PERIOD
+                return
+            end
+            -- 3+ consecutive traffic stalls (~6 s) at the same spot: escalate to real recovery (detour/replan/
+            -- backtrack) while keeping stuckKind == "traffic", so nothing is marked blocked (see noteLongStuck below).
+            Stats.Add("navTrafficDeadlockEscapes")
+        else
+            state.trafficStuckStreak = 0
         end
         local ledge = probeBlocked(feet, dx, dz, KNEE_HEIGHT, 1.0) and not probeBlocked(feet, dx, dz, CHEST_HEIGHT, 1.2)
         local dropHop = not ledge and goalDy < -0.4 and not probeBlocked(feet, dx, dz, KNEE_HEIGHT, 1.0)
@@ -369,7 +390,10 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath)
                     Log.Limited("drop vault", string.format("%s: long-stuck at [%.1f, %.1f, %.1f] above a waypoint %.1f m away and %.1f m down - vaulting straight at it",
                         bot.name, feet.x, feet.y, feet.z, distance, waypointDrop))
                 end
-                noteLongStuck(bot, feet, dx, dz)
+                -- (Not for a jam with a teammate: a crowd would block a corridor or a flag spot for everyone.)
+                if stuckKind ~= "traffic" then
+                    noteLongStuck(bot, feet, dx, dz)
+                end
                 -- Indoors (a roof overhead) with somewhere to be outside: leave through a window instead of a jammed door.
                 if state.windowTimer <= 0 and distance > 6 and rayHits(feet + vector.create(0, 1, 0), feet + vector.create(0, 6, 0)) then
                     -- Ray search, 4 s to get through.
@@ -407,6 +431,9 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath)
         -- A long stuck ends once the bot is 3 m from its spot. Short streaks aren't reset here (sameSpot chains them), or a
         -- bot sliding along a wall would never reach the long-stuck escapes.
         state.stuckStreak = 0
+        state.trafficStuckStreak = 0
+    elseif state.progressMark then
+        state.trafficStuckStreak = 0
     end
     state.progressMark = feet
     state.progressTimer = STUCK_PERIOD
