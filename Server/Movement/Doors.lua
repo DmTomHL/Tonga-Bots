@@ -10,6 +10,8 @@ local Doors = {}
 
 local REACH = 2.8        -- the door handle interaction's UseWithinRadius
 local STUCK_REACH = 1.5  -- bots caught on an open leaf stand 0.5-1.1 m from the door
+local OBSTACLE_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll,
+    RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
 -- Doors don't move (their leaf does): refreshed every 10 s for doors streamed in later; every second cost up to 12 ms.
 local REFRESH = 10.0
 local CELL = 10.0        -- spatial grid cell size (m); matches Windows.lua so Near/NearestInfo are O(1)
@@ -249,13 +251,15 @@ function Doors.Reswing(bot, feet)
     return false
 end
 
--- Out through the nearest door within `range` with navmesh 1.5 m past it on the far side (OpenAhead opens it on the way).
--- Returns { door, point } or nil and why not.
-function Doors.FindExit(feet, range)
+-- Out through the nearest reachable door within `range` with navmesh 1.5 m past it on the far side (OpenAhead opens
+-- it on the way). Skips doors blocked by an intervening wall or listed in `ignoreIds` (id -> untilTime).
+-- Returns { door, point, id } or nil and why not.
+function Doors.FindExit(feet, range, ignoreIds)
     local fx, fy, fz = feet.x, feet.y, feet.z
     local cx, cz = math.floor(fx * INV_CELL), math.floor(fz * INV_CELL)
     local span = math.max(1, math.ceil(range * INV_CELL))
     local r2 = range * range
+    local now = Clock.now
     local near = {}
     for gx = cx - span, cx + span do
         local row = gx * KEY_STRIDE
@@ -264,10 +268,13 @@ function Doors.FindExit(feet, range)
             if bucket then
                 for i = 1, #bucket do
                     local door = bucket[i]
-                    local ox, oz = door.x - fx, door.z - fz
-                    local d2 = ox * ox + oz * oz
-                    if d2 < r2 and math.abs(door.y - fy) <= 2.5 then
-                        near[#near + 1] = { door = door, distance = math.sqrt(d2) }
+                    local ignored = ignoreIds and ignoreIds[door.id] and now < ignoreIds[door.id]
+                    if not ignored then
+                        local ox, oz = door.x - fx, door.z - fz
+                        local d2 = ox * ox + oz * oz
+                        if d2 < r2 and math.abs(door.y - fy) <= 2.5 then
+                            near[#near + 1] = { door = door, distance = math.sqrt(d2) }
+                        end
                     end
                 end
             end
@@ -279,20 +286,37 @@ function Doors.FindExit(feet, range)
     table.sort(near, function(a, b)
         return a.distance < b.distance
     end)
+    local wallBlocked = false
     for k = 1, math.min(6, #near) do
         local door = near[k].door
+        local dist = near[k].distance
         local at = door.position
-        for _, side in ipairs({ 1.5, -1.5 }) do
-            local past = vector.create(at.x + door.fx * side, at.y, at.z + door.fz * side)
-            -- The side away from the bot, on the navmesh.
-            local away = (past.x - at.x) * (at.x - feet.x) + (past.z - at.z) * (at.z - feet.z) > 0
-            local snapped = away and NavMesh:Snap(past)
-            if snapped and math.abs(snapped.y - past.y) <= 1.5 and math.sqrt((snapped.x - past.x) ^ 2 + (snapped.z - past.z) ^ 2) <= 1.0 then
-                return { door = at, point = snapped }
+        -- Reject doors in an adjacent room behind a solid wall (stop 0.7 m short so a closed door leaf itself passes).
+        local blocked = false
+        if dist > 1.3 then
+            local scale = (dist - 0.7) / dist
+            local toX = fx + (at.x - fx) * scale
+            local toZ = fz + (at.z - fz) * scale
+            blocked = RaycastManager:RaycastHits(OBSTACLE_FLAGS,
+                vector.create(fx, fy + 1.2, fz),
+                vector.create(toX, at.y + 1.2, toZ), 0.98) ~= false
+        end
+        if blocked then
+            wallBlocked = true
+            Stats.Add("doorExitWallBlocked")
+        else
+            for _, side in ipairs({ 1.5, -1.5 }) do
+                local past = vector.create(at.x + door.fx * side, at.y, at.z + door.fz * side)
+                -- The side away from the bot, on the navmesh.
+                local away = (past.x - at.x) * (at.x - feet.x) + (past.z - at.z) * (at.z - feet.z) > 0
+                local snapped = away and NavMesh:Snap(past)
+                if snapped and math.abs(snapped.y - past.y) <= 1.5 and math.sqrt((snapped.x - past.x) ^ 2 + (snapped.z - past.z) ^ 2) <= 1.0 then
+                    return { door = at, point = snapped, id = door.id }
+                end
             end
         end
     end
-    return nil, "no door with navmesh past it on the far side"
+    return nil, wallBlocked and "nearby door blocked by wall" or "no door with navmesh past it on the far side"
 end
 
 return Doors

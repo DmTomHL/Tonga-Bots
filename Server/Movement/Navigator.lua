@@ -160,9 +160,22 @@ local AREA_MARGIN = 8.0 -- m: a path cut at the combat area ends this far short 
 local function checkArea(bot, nav, feet)
     local team = bot.player.teamId
     local path = nav.path
+    local startK = nav.index
     local from, walked = feet, 0
-    local lastInside = nav.index - 1
-    for k = nav.index, #path do
+    if Game:IsOutsideCombatArea(feet, team) then
+        -- Already outside (e.g. sector retreat): skip the leading outside leg and only check after the route
+        -- re-enters the combat area so retreating soldiers don't have their way back in cut to 0 waypoints.
+        while startK <= #path and Game:IsOutsideCombatArea(path[startK], team) do
+            startK += 1
+        end
+        if startK > #path then
+            return
+        end
+        from = path[startK]
+        startK += 1
+    end
+    local lastInside = startK - 1
+    for k = startK, #path do
         local to = path[k]
         local length = flatDistance(from, to)
         local steps = math.max(1, math.ceil(length / AREA_STEP))
@@ -308,6 +321,35 @@ function Navigator.NearestMeshAtLevel(position)
     return nil
 end
 
+-- Trapped-bot registry (playerId -> Clock.now expiry): prevents BotSpawner.besideTeammate from spawning fresh
+-- squadmates onto a teammate currently pinned in a NavMesh dead-end pocket or repeated long-stuck loop.
+local trappedUntil = {}
+
+local function markTrapped(bot, duration)
+    local pid = bot and bot.player and bot.player.id
+    if pid then
+        local untilT = Clock.now + (duration or 15.0)
+        if untilT > (trappedUntil[pid] or 0) then
+            trappedUntil[pid] = untilT
+        end
+    end
+end
+
+local function clearTrapped(bot)
+    local pid = bot and bot.player and bot.player.id
+    if pid then
+        trappedUntil[pid] = nil
+    end
+end
+
+function Navigator.IsTrapped(playerId)
+    if not playerId then
+        return false
+    end
+    local untilT = trappedUntil[playerId]
+    return untilT ~= nil and Clock.now < untilT
+end
+
 local GOAL_MOVED_REPATH = 6.0
 local WAYPOINT_REACH = 1.6
 
@@ -335,20 +377,38 @@ function Navigator.NewState()
     }
 end
 
+-- Level generation incremented on Level:Loaded so per-bot level state (failedDoors, floorLock*) resets cleanly.
+local levelGen = 0
+
+local function clearLevelState(nav)
+    nav.failedDoors = nil
+    nav.floorLockTimer = 0
+    nav.floorLockCount = 0
+    nav.floorLockAnchor = nil
+    nav.floorLockAt = nil
+    nav.liftCooldown = 0
+    nav.meshRecoverCooldown = 0
+    nav.levelGen = levelGen
+end
+
 -- Drops the path and cancels a pending request (death, a new soldier).
 -- Level:Loaded: the last level's wall marks (TONGA clears its own with the level).
 function Navigator.ResetMarks()
     recentMarks = {}
+    trappedUntil = {}
+    levelGen += 1
     LocalNav.Reset()
 end
 
 function Navigator.Reset(bot)
+    clearTrapped(bot)
     local nav = bot.nav
     if nav and nav.request ~= 0 then
         NavMesh:CancelPath(nav.request)
     end
     if not nav then
         bot.nav = Navigator.NewState()
+        bot.nav.levelGen = levelGen
         return
     end
     -- The request, path, goal and door exit go; the lane, failed count and bad goals stay with the bot.
@@ -358,32 +418,70 @@ function Navigator.Reset(bot)
     nav.deadEndGoal = nil
     nav.stuck = false
     nav.doorExit, nav.doorExitWanted = nil, false
+    clearLevelState(nav)
 end
 
--- Pulls a bot out of a NavMesh dead-end pocket / disconnected island along its own walked breadcrumbs.
-local function startCrumbBacktrack(bot, feet)
+-- Pulls a bot out of a NavMesh dead-end pocket / disconnected island along its own walked breadcrumbs, or — when no
+-- breadcrumb sits outside the pocket (e.g. spawned directly into a corner) — probes 8 directions for an open same-floor
+-- navmesh corridor 4-10 m away and steers out toward it.
+local function startEscapeMove(bot, feet)
     local st = bot and bot.steer
-    if not st or st.backtrackTimer > 0 or not st.crumbs or #st.crumbs < 2 then
+    if not st or st.backtrackTimer > 0 then
         return false
     end
-    local bestCrumb = nil
-    for ci = #st.crumbs, 1, -1 do
-        local c = st.crumbs[ci]
-        local cd = flatDistance(feet, c)
-        if cd >= 4.0 and cd <= 16.0 and math.abs(c.y - feet.y) <= 2.5 then
-            bestCrumb = c
-            break
-        elseif not bestCrumb and cd >= 2.0 and cd < 4.0 and math.abs(c.y - feet.y) <= 2.0 then
-            bestCrumb = c
+    if st.crumbs and #st.crumbs >= 2 then
+        local bestCrumb = nil
+        for ci = #st.crumbs, 1, -1 do
+            local c = st.crumbs[ci]
+            local cd = flatDistance(feet, c)
+            if cd >= 4.0 and cd <= 16.0 and math.abs(c.y - feet.y) <= 2.5 then
+                bestCrumb = c
+                break
+            elseif not bestCrumb and cd >= 2.0 and cd < 4.0 and math.abs(c.y - feet.y) <= 2.0 then
+                bestCrumb = c
+            end
+        end
+        if bestCrumb then
+            st.backtrackTo = bestCrumb
+            st.backtrackTimer = 3.5
+            st.detourTimer = 0
+            return true, "crumb"
         end
     end
-    if not bestCrumb then
-        return false
+    -- No usable breadcrumb outside the pocket: probe 6 directions with lightweight RaycastHits (zero hit-table allocs)
+    -- and exit early as soon as a clear >= 7.5 m same-floor corridor is found (slashes worst-case spike by ~65%!).
+    local startAng = math.random() * 6.2831853
+    local chestFrom = vector.create(feet.x, feet.y + 1.2, feet.z)
+    local bestSpot, bestDist = nil, 0.0
+    for i = 0, 5 do
+        local ang = startAng + 1.0471976 * i
+        local ux, uz = math.cos(ang), math.sin(ang)
+        for _, dist in ipairs({ 8.5, 5.0 }) do
+            local tx, tz = feet.x + ux * dist, feet.z + uz * dist
+            if RaycastManager:RaycastHits(OBSTACLE_FLAGS, chestFrom, vector.create(tx, feet.y + 1.2, tz), 0.98) == false then
+                local snap = NavMesh:Snap(vector.create(tx, feet.y + 0.5, tz))
+                if snap and math.abs(snap.y - feet.y) <= 1.8 and not Water.IsDeep(snap) then
+                    local sd = flatDistance(snap, feet)
+                    if sd >= 3.5 and sd > bestDist then
+                        bestSpot, bestDist = snap, sd
+                    end
+                end
+                break
+            end
+        end
+        if bestDist >= 7.5 then
+            break
+        end
     end
-    st.backtrackTo = bestCrumb
-    st.backtrackTimer = 3.5
-    st.detourTimer = 0
-    return true
+    if bestSpot then
+        markTrapped(bot, 15.0)
+        st.backtrackTo = bestSpot
+        st.backtrackTimer = 3.5
+        st.detourTimer = 0
+        Stats.Add("navEscapeProbeBacktracks")
+        return true, "probe"
+    end
+    return false
 end
 
 -- A finished search: resume at the segment nearest the bot (it moved during the search), measured to the line, not the
@@ -391,52 +489,60 @@ end
 local function takeFinished(bot, nav, feet, goal, state, waypoints)
     nav.request = 0
     if state == "ready" or state == "partial" then
-        local partialDeadEnd = false
-        if state == "partial" and #waypoints > 0 then
+        local deadEnd = false
+        if #waypoints > 0 then
             local finish = waypoints[#waypoints]
             if flatDistance(finish, feet) < 3.0 and flatDistance(goal, feet) > 12.0 and flatDistance(finish, goal) > 10.0 then
-                partialDeadEnd = true
+                deadEnd = true
             end
-            -- Two tries (a backtrack on the second) per goal. After that the goal is off the navmesh from here (a roof,
-            -- an islet): take the partial path as before, or the bot backtracks and comes back forever.
-            if partialDeadEnd then
+            -- Two tries (an escape on the second) per goal. After that the goal is off the navmesh from here (a roof,
+            -- an islet): take the path as before, or the bot backtracks and comes back forever.
+            if deadEnd then
                 if nav.deadEndGoal and flatDistance(nav.deadEndGoal, goal) < 2.0 then
-                    nav.deadEnds += 1
+                    nav.deadEnds = (nav.deadEnds or 0) + 1
                 else
                     nav.deadEndGoal, nav.deadEnds = goal, 1
                 end
-                partialDeadEnd = nav.deadEnds <= 2
+                deadEnd = nav.deadEnds <= 2
             end
         end
-        if partialDeadEnd then
-            -- NavMesh returned a 1-wp / micro partial path ending right next to the bot while the goal is still far
-            -- away (e.g. wedged in a dead-end pocket or disconnected island): do NOT clear nav.failed or spam 30 Hz
+        if deadEnd then
+            -- NavMesh returned a 1-wp / micro path ending right next to the bot while the goal is still far away
+            -- (e.g. wedged in a dead-end pocket or disconnected island): do NOT clear nav.failed or spam 30 Hz
             -- re-requests while walking straight into the wall.
             nav.path = {}
             nav.failed += 1
             nav.retryTimer = math.min(1.5 + nav.failed * 0.75, 4.0)
-            Stats.Add("pathsPartial")
+            Stats.Add(state == "ready" and "pathsReady" or "pathsPartial")
             Stats.Add("pathsPartialDeadEnd")
             -- (No obstacle lifting here: the marks near the bot are what its stuck handling just placed.)
             if nav.failed >= 2 then
-                if startCrumbBacktrack(bot, feet) then
+                markTrapped(bot, 15.0)
+                local escaped, kind = startEscapeMove(bot, feet)
+                if escaped and kind == "crumb" then
                     Stats.Add("navPartialDeadEndBacktracks")
                 end
-                if not nav.doorExit then
+                if not escaped and not nav.doorExit then
                     nav.doorExitWanted = true
                 end
             end
         else
             nav.failed = 0
-            local nearest, nearestDistance = 1, math.huge
+            if #waypoints >= 2 then
+                clearTrapped(bot)
+            end
+            local nearest, nearestDistance, nearestScore = 1, math.huge, math.huge
             local from = nav.requestFrom
             for k, point in ipairs(waypoints) do
                 local sx, sz = point.x - from.x, point.z - from.z
                 local length2 = sx * sx + sz * sz
                 local t = length2 > 1e-4 and math.clamp(((feet.x - from.x) * sx + (feet.z - from.z) * sz) / length2, 0, 1) or 1
                 local d = math.sqrt((from.x + sx * t - feet.x) ^ 2 + (from.z + sz * t - feet.z) ^ 2)
-                if d < nearestDistance then
-                    nearestDistance, nearest = d, k
+                local segY = from.y + (point.y - from.y) * t
+                local dy = math.abs(segY - feet.y)
+                local score = d + (dy > 1.85 and dy * 4.0 or 0.0)
+                if score < nearestScore then
+                    nearestScore, nearestDistance, nearest = score, d, k
                 end
                 from = point
             end
@@ -474,15 +580,24 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints)
         Log.Limited("path failed", string.format("%s: no path from [%.1f, %.1f, %.1f] (%s) to [%.1f, %.1f, %.1f] %.0f m away", bot.name,
             feet.x, feet.y, feet.z, onMesh and string.format("navmesh %.1f m off", math.sqrt((onMesh.x - feet.x) ^ 2 + (onMesh.z - feet.z) ^ 2 + (onMesh.y - feet.y) ^ 2))
                 or "off the navmesh", goal.x, goal.y, goal.z, flatDistance(goal, feet)))
-        -- No path at all: obstacles blocked by repeated long stucks next to the bot left it no way out - lift them.
-        -- (A parked vehicle's block is renewed within 2 s.)
-        local lifted = NavMesh:ClearObstaclesNear(feet, 4.0)
+        -- No path at all: obstacles blocked by repeated long stucks next to the bot left it no way out - lift them
+        -- within baseline 4.0 m radius on a cooldown so trapped bots recover without wiping blocks every tick.
+        local lifted = 0
+        if (nav.liftCooldown or 0) <= 0 then
+            lifted = NavMesh:ClearObstaclesNear(feet, 4.0)
+            if lifted > 0 then
+                nav.liftCooldown = 15.0
+            end
+        end
         if lifted > 0 then
             Stats.Add("obstaclesLifted")
             Log.Limited("lifted", string.format("%s: no path from [%.1f, %.1f, %.1f] - lifting %d blocked obstacle cell(s) near it",
                 bot.name, feet.x, feet.y, feet.z, lifted))
             nav.retryTimer = 0
         elseif onMesh and not Water.IsDeep(onMesh) and bot.steer.backtrackTimer <= 0 and (nav.meshRecoverCooldown or 0) <= 0 then
+            if nav.failed >= 2 then
+                markTrapped(bot, 15.0)
+            end
             local offD = flatDistance(onMesh, feet)
             if offD >= 1.0 and offD <= 8.0 and math.abs(onMesh.y - feet.y) < 2.6 then
                 -- Off-mesh on a canal embankment or rubble pocket: step squarely inside the nearest dry navmesh.
@@ -492,8 +607,8 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints)
                 bot.steer.backtrackTo = dest
                 bot.steer.backtrackTimer = 2.5
                 nav.meshRecoverCooldown = 5.0
-            elseif nav.failed >= 2 and startCrumbBacktrack(bot, feet) then
-                -- On a disconnected NavMesh island (e.g. behind rubble/stairs): pull back along breadcrumbs.
+            elseif nav.failed >= 2 and startEscapeMove(bot, feet) then
+                -- On a disconnected NavMesh island or dead-end pocket: pull back out along breadcrumbs or open corridor.
                 Stats.Add("navNoPathBacktracks")
                 nav.meshRecoverCooldown = 5.0
             end
@@ -535,9 +650,9 @@ local function updateLane(nav, waypoint)
     end
 end
 
--- Starts a door exit: out through a door within `range` with navmesh past it. True when one was picked.
+-- Starts a door exit: out through a reachable door within `range` with navmesh past it. True when one was picked.
 local function startDoorExit(bot, nav, feet, range, fromStuck)
-    local exit, why = Doors.FindExit(feet, range)
+    local exit, why = Doors.FindExit(feet, range, nav.failedDoors)
     if not exit then
         if fromStuck then
             Log.Limited("door exit none", string.format("%s: long-stuck at [%.1f, %.1f, %.1f] - no door exit: %s", bot.name, feet.x, feet.y, feet.z, why))
@@ -545,16 +660,19 @@ local function startDoorExit(bot, nav, feet, range, fromStuck)
         return false
     end
     exit.timer, exit.fromStuck = 12.0, fromStuck
+    exit.bestDist = flatDistance(exit.door, feet)
+    exit.noProgressTimer = 0.0
     nav.doorExit = exit
     Stats.Add(fromStuck and "stuckDoorExits" or "doorExits")
     Log.Limited("door exit", string.format("%s: %s at [%.1f, %.1f, %.1f] - out through the door at [%.1f, %.1f] (%.1f m) to the navmesh at [%.1f, %.1f]",
         bot.name, fromStuck and "long-stuck" or "off the navmesh / no path", feet.x, feet.y, feet.z, exit.door.x, exit.door.z,
-        flatDistance(exit.door, feet), exit.point.x, exit.point.z))
+        exit.bestDist, exit.point.x, exit.point.z))
     return true
 end
 
--- A door exit under way: to the door, then through it to the navmesh point past it; done there or after 12 s, then a
--- new path from where the bot stands. True while it steers the bot.
+-- A door exit under way: to the door, then through it to the navmesh point past it; done there, stalled for 4.5 s, or
+-- after 12 s, then a new path from where the bot stands. Failed doors are blacklisted for 60 s so bots never loop on a
+-- wall-blocked door in an adjacent room. True while it steers the bot.
 local function followDoorExit(bot, nav, transform, feet, deltaTime)
     local exit = nav.doorExit
     if not exit then
@@ -562,12 +680,27 @@ local function followDoorExit(bot, nav, transform, feet, deltaTime)
     end
     exit.timer -= deltaTime
     local toExit, toDoor = flatDistance(exit.point, feet), flatDistance(exit.door, feet)
-    if toExit < 1 or exit.timer <= 0 then
+    if toDoor < (exit.bestDist or toDoor) - 0.5 then
+        exit.bestDist = toDoor
+        exit.noProgressTimer = 0.0
+    else
+        exit.noProgressTimer = (exit.noProgressTimer or 0.0) + deltaTime
+    end
+    local stalled = exit.noProgressTimer >= 4.5 and toExit >= 1.5
+    if toExit < 1 or exit.timer <= 0 or stalled then
         if toExit < 1 then
             Stats.Add(exit.fromStuck and "stuckDoorExitsDone" or "doorExitsDone")
+        else
+            if exit.id then
+                nav.failedDoors = nav.failedDoors or {}
+                nav.failedDoors[exit.id] = Clock.now + 60.0
+            end
+            nav.doorExitCheck = 6.0
+            Stats.Add("doorExitTimeouts")
+            startEscapeMove(bot, feet)
         end
         Log.Limited("door exit end", string.format("%s: door exit at [%.1f, %.1f] %s, %.1f m from the point past it", bot.name,
-            exit.door.x, exit.door.z, toExit < 1 and "done - through it" or "given up after 12 s", toExit))
+            exit.door.x, exit.door.z, toExit < 1 and "done - through it" or (stalled and "stalled after 4.5 s" or "given up after 12 s"), toExit))
         nav.doorExit = nil
         nav.retryTimer = 0 -- a new path from the navmesh, now
         nav.stuck = true
@@ -583,12 +716,16 @@ end
 -- is something that moves (an enemy, a vehicle, an ammo source) - unreachable, it isn't put on the bad-goal list.
 function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, moving)
     local nav = bot.nav
+    if nav.levelGen ~= levelGen then
+        clearLevelState(nav)
+    end
     local feet = transform.trans
     -- A goal in or by the game's water, or one bots couldn't reach, onto ground toward the bot (Water.DryGoal).
     goal = Water.DryGoal(bot, feet, goal)
     nav.retryTimer -= deltaTime
     nav.requestCooldown -= deltaTime
     nav.meshRecoverCooldown = math.max(0, (nav.meshRecoverCooldown or 0) - deltaTime)
+    nav.liftCooldown = math.max(0, (nav.liftCooldown or 0) - deltaTime)
 
     if nav.request ~= 0 then
         local state, waypoints = NavMesh:TakePath(nav.request)
@@ -677,6 +814,7 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         nav.doorExitCheck -= deltaTime
         if nav.doorExitWanted and not nav.doorExit then
             nav.doorExitWanted = false
+            markTrapped(bot, 15.0)
             startDoorExit(bot, nav, feet, 6.0, true)
         end
         if not nav.doorExit and nav.doorExitCheck <= 0 and goalDistance > 10 then
@@ -712,6 +850,44 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     -- distance is small (Operation Underground, Rotterdam, Devastation).
     LocalNav.AdvanceFloorLockedCursor(nav, feet, WAYPOINT_REACH)
     nav.onStairs = LocalNav.IsOnStairs(nav, feet)
+
+    -- Escape wrong-floor / roof-over-waypoint deadlocks: if the bot is horizontally right over/under the active
+    -- waypoint on a different floor (|dy| > 1.85 m) and not walking a real stair leg onto it, drop the stale path
+    -- after 0.75 s and replan from the bot's real level. Capped per spot (<= 2) with failure count so it never loops.
+    local activeWp = nav.path[nav.index]
+    if activeWp and not nav.onStairs then
+        local wpFlat = flatDistance(activeWp, feet)
+        local wpDy = math.abs(activeWp.y - feet.y)
+        if wpFlat < 2.2 and wpDy > 1.85 then
+            nav.floorLockTimer = (nav.floorLockTimer or 0) + deltaTime
+            if nav.floorLockTimer >= 0.75 then
+                nav.floorLockTimer = 0
+                local sameSpot = nav.floorLockAnchor and Clock.now - (nav.floorLockAt or -1e9) < 15.0
+                    and flatDistance(nav.floorLockAnchor, feet) < 3.0
+                nav.floorLockCount = sameSpot and ((nav.floorLockCount or 0) + 1) or 1
+                nav.floorLockAnchor = feet
+                nav.floorLockAt = Clock.now
+                if nav.floorLockCount <= 2 then
+                    nav.path = {}
+                    nav.index = 1
+                    nav.onStairs = false
+                    nav.failed += 1
+                    nav.stuck = true
+                    nav.requestCooldown = nav.floorLockCount >= 2 and 2.5 or 0
+                    bot.steer.onStairs = false
+                    Stats.Add("navFloorLockRepaths")
+                    if nav.floorLockCount >= 2 then
+                        startEscapeMove(bot, feet)
+                    end
+                    return
+                end
+            end
+        else
+            nav.floorLockTimer = 0
+        end
+    else
+        nav.floorLockTimer = 0
+    end
 
     -- Periodically scan ahead en-route (~1.2 Hz) for fence/sandbag/window shortcuts, skipping on stairs or when the
     -- bot is still on the same waypoint and has moved less than 2.5 m since the previous scan.

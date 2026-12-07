@@ -15,8 +15,14 @@
 local Clock = require('../Clock')
 local Stats = require('../Stats')
 local Doors = require('Doors')
+local Water = require('Water')
 
 local LocalNav = {}
+
+local HOLD_STRAFE_FLAGS = RayCastFlags and bit32 and bit32.bor(
+    RayCastFlags.CheckDetailMesh or 0, RayCastFlags.DontCheckWater or 0,
+    RayCastFlags.DontCheckRagdoll or 0, RayCastFlags.DontCheckCharacter or 0,
+    RayCastFlags.DontCheckPhantoms or 0) or 0
 
 local MAX_FLOOR_DY = 1.85       -- vertical tolerance for same-floor waypoint/friendly checks (m)
 local TEAM_CACHE_TTL = 0.20     -- refresh team positions at 5 Hz across all bots on that team
@@ -745,17 +751,23 @@ function LocalNav.ApplyFriendlyYield(bot, feet, dx, dz, nearDoor)
 end
 
 -- 4. Floor-Locked Monotonic Waypoint Cursor, Stairwell Detection & Same-Floor Corner Lead.
+-- A stair/ramp leg has a real walkable grade (0.24..1.45, ~13.5..55 deg) rather than a vertical floor jump.
 local function isStairLeg(ax, ay, az, bx, by, bz)
     local dy = math.abs(by - ay)
     if dy < 0.45 then
         return false
     end
     local dh = flatDist(ax, az, bx, bz)
-    return dh > 0.35 and dh < 12.0 and (dy / dh) >= 0.24
+    if dh <= 0.35 or dh >= 12.0 then
+        return false
+    end
+    local grade = dy / dh
+    return grade >= 0.24 and grade <= 1.45
 end
 
 -- Pure-geometry zero-raycast stairwell detector from active path legs.
--- True whenever the bot is ascending/descending indoor stairs or a steep ramp (>= ~13.5 deg grade).
+-- True only when the bot is on a real stair/ramp leg at its own vertical band (never when standing directly above/below
+-- a different-floor waypoint separated by > MAX_FLOOR_DY with a vertical/ceiling jump).
 function LocalNav.IsOnStairs(nav, feet)
     local path = nav and nav.path
     if not path or #path == 0 or not feet then
@@ -767,18 +779,26 @@ function LocalNav.IsOnStairs(nav, feet)
         return false
     end
     local toCur = flatDist(cur.x, cur.z, feet.x, feet.z)
-    if math.abs(cur.y - feet.y) >= 0.65 and toCur < 6.5 then
-        return true
+    local curDy = math.abs(cur.y - feet.y)
+    if curDy >= 0.65 and curDy <= MAX_FLOOR_DY and toCur >= 0.45 and toCur < 6.5 then
+        local grade = curDy / toCur
+        if grade >= 0.20 and grade <= 1.45 then
+            return true
+        end
     end
     if idx > 1 then
         local prev = path[idx - 1]
         if prev and toCur < 7.5 and isStairLeg(prev.x, prev.y, prev.z, cur.x, cur.y, cur.z) then
-            return true
+            local minY = math.min(prev.y, cur.y) - 0.8
+            local maxY = math.max(prev.y, cur.y) + 0.8
+            if feet.y >= minY and feet.y <= maxY then
+                return true
+            end
         end
     end
     if idx < #path then
         local nxt = path[idx + 1]
-        if nxt and toCur < 3.5 and isStairLeg(cur.x, cur.y, cur.z, nxt.x, nxt.y, nxt.z) then
+        if nxt and toCur < 3.5 and curDy <= MAX_FLOOR_DY and isStairLeg(cur.x, cur.y, cur.z, nxt.x, nxt.y, nxt.z) then
             return true
         end
     end
@@ -923,7 +943,7 @@ function LocalNav.TryReuseSquadPath(bot, feet, goal)
     local bestIdx, bestD = nil, SQUAD_ENTRY_DIST
     for i = 1, #path do
         local wp = path[i]
-        if math.abs(wp.y - feet.y) <= 2.0 then
+        if math.abs(wp.y - feet.y) <= MAX_FLOOR_DY then
             local d = flatDist(wp.x, wp.z, feet.x, feet.z)
             if d < bestD then
                 bestD = d
@@ -1159,6 +1179,129 @@ function LocalNav.SeparationRadius(bot, feet)
         return 3.20
     end
     return 2.05
+end
+
+local function hasGroundAt(fx, fy, fz, wx, wz, dist)
+    local gx, gz = fx + wx * dist, fz + wz * dist
+    local gFrom = vec3(gx, fy + 0.8, gz)
+    local gTo = vec3(gx, fy - 1.35, gz)
+    if RaycastManager.RaycastHits then
+        return RaycastManager:RaycastHits(HOLD_STRAFE_FLAGS, gFrom, gTo, 0.98) ~= false
+    elseif RaycastManager.Raycast then
+        return RaycastManager:Raycast(gFrom, gTo, HOLD_STRAFE_FLAGS, 0.98) ~= nil
+    end
+    return true
+end
+
+-- Module-level edge/wall/water safety check for sustained hold-strafes (zero per-tick closures/tables):
+-- blocks strafing into a wall, off a roof/bridge/quay/ship-deck drop-off (> 1.35 m), or into deep water.
+local function isHoldStrafeUnsafe(feet, wx, wz, len)
+    if not feet then
+        return false
+    end
+    if RaycastManager then
+        local fx, fy, fz = feet.x, feet.y, feet.z
+        local chestFrom = vec3(fx, fy + 1.1, fz)
+        local chestTo = vec3(fx + wx * len, fy + 1.1, fz + wz * len)
+        local wallHit
+        if RaycastManager.RaycastHits then
+            wallHit = RaycastManager:RaycastHits(HOLD_STRAFE_FLAGS, chestFrom, chestTo, 0.98) ~= false
+        elseif RaycastManager.Raycast then
+            wallHit = RaycastManager:Raycast(chestFrom, chestTo, HOLD_STRAFE_FLAGS, 0.98) ~= nil
+        end
+        if wallHit then
+            return true
+        end
+        -- Check ground support at mid-stride and full-stride so bots holding roofs, bridges, quays, or ship decks
+        -- do not walk off edges during a 0.65-1.10 s lateral strafe.
+        if not hasGroundAt(fx, fy, fz, wx, wz, 0.85) or not hasGroundAt(fx, fy, fz, wx, wz, len) then
+            return true
+        end
+    end
+    if Water and Water.StepIntoWater then
+        if Water.StepIntoWater(feet, wx, wz, nil, nil, false) then
+            return true
+        end
+    end
+    return false
+end
+
+-- Natural alert footwork while holding/capturing/defending a flag or support spot: sustained 0.65-1.10 s wall-,
+-- drop-off-, and water-safe lateral shifts alternating with brief 0.35-0.70 s pauses.
+function LocalNav.ApplyHoldStrafe(bot, transform, deltaTime, sideBlockedFn)
+    local move = bot and bot.move
+    if not move or move.prone or not transform then
+        return
+    end
+    local state = bot.objective
+    if not state then
+        return
+    end
+    local dirChanged = false
+    if not state.holdStrafeDir then
+        local id = (bot.player and bot.player.id) or 0
+        state.holdStrafeDir = (id % 2 == 0) and 1 or -1
+        state.holdStrafeTimer = 0.6 + (id % 4) * 0.15
+        state.holdStrafeActive = true
+        state.holdStrafeCheckTimer = 0.0
+        dirChanged = true
+    end
+    state.holdStrafeTimer = (state.holdStrafeTimer or 0) - deltaTime
+    if state.holdStrafeTimer <= 0 then
+        state.holdStrafeActive = not state.holdStrafeActive
+        if state.holdStrafeActive then
+            state.holdStrafeDir = -state.holdStrafeDir
+            state.holdStrafeTimer = 0.65 + math.random() * 0.45
+            state.holdStrafeCheckTimer = 0.0
+            dirChanged = true
+        else
+            state.holdStrafeTimer = 0.35 + math.random() * 0.35
+        end
+    end
+    if not state.holdStrafeActive then
+        return
+    end
+    local dir = state.holdStrafeDir
+    state.holdStrafeCheckTimer = (state.holdStrafeCheckTimer or 0) - deltaTime
+    local shouldProbe = dirChanged or (not state.holdStrafeBlocked and state.holdStrafeCheckTimer <= 0)
+    if shouldProbe then
+        state.holdStrafeCheckTimer = 0.25
+        if dirChanged then
+            state.holdStrafeBlocked = false
+        end
+        local r = transform.right
+        local rx, rz = r and r.x or 1, r and r.z or 0
+        local rlen = math.sqrt(rx * rx + rz * rz)
+        if rlen > 1e-3 then
+            rx, rz = rx / rlen, rz / rlen
+        else
+            rx, rz = 1, 0
+        end
+        local feet = transform.trans
+        local blocked
+        if sideBlockedFn then
+            blocked = sideBlockedFn(-dir * rx, -dir * rz, 1.5)
+        else
+            blocked = isHoldStrafeUnsafe(feet, -dir * rx, -dir * rz, 1.5)
+        end
+        if blocked then
+            dir = -dir
+            state.holdStrafeDir = dir
+            local oppBlocked
+            if sideBlockedFn then
+                oppBlocked = sideBlockedFn(-dir * rx, -dir * rz, 1.5)
+            else
+                oppBlocked = isHoldStrafeUnsafe(feet, -dir * rx, -dir * rz, 1.5)
+            end
+            if oppBlocked then
+                state.holdStrafeBlocked = true
+            end
+        end
+    end
+    if state.holdStrafeBlocked then
+        return
+    end
+    move.strafe = dir * 0.55
 end
 
 return LocalNav
