@@ -54,7 +54,7 @@ function Bot:ResetLife()
     -- one-tick press (1 primary, 2 sidearm, 0 none).
     -- toolbox: the fortification tool's key (EIAToolbox, a tap).
     self.action = { fire = false, zoom = false, reload = false, melee = false, interact = false, selectWeapon = 0,
-        throwGrenade = false, gadget1 = false, gadget2 = false, medPouch = false, toolbox = false }
+        throwGrenade = false, gadget1 = false, gadget2 = false, medPouch = false, selfRepair = false, countermeasure = false, toolbox = false }
     self.wantCrouch = false
     self.poseTimer = 0.0
     self.fall = nil
@@ -168,7 +168,7 @@ function Bot:Update(deltaTime, soldier, alive)
     move.forward, move.strafe, move.turn, move.sprint, move.jump, move.prone = 0, 0, 0, false, false, false
     move.parachute, move.crouch = false, false
     action.fire, action.zoom, action.reload, action.melee, action.interact, action.selectWeapon = false, false, false, false, false, 0
-    action.throwGrenade, action.gadget1, action.gadget2, action.medPouch, action.toolbox = false, false, false, false, false
+    action.throwGrenade, action.gadget1, action.gadget2, action.medPouch, action.selfRepair, action.countermeasure, action.toolbox = false, false, false, false, false, false, false
     self.wantCrouch = false
 
     -- In the build test (BuildTest.lua sets it): the test drives the bot.
@@ -596,14 +596,34 @@ function Bot:ApplyInput()
     -- The slot-2 gadget (pouch / crate) and a soldier's own med pouch.
     self:SetLevel(EntryInputActionEnum.EIADynamicGadget1, action.gadget1 and 1 or 0)
     self:SetLevel(EntryInputActionEnum.EIADynamicGadget2, action.gadget2 and 1 or 0)
-    self:SetLevel(EntryInputActionEnum.EIAMedPouch, action.medPouch and 1 or 0)
+    self:SetLevel(EntryInputActionEnum.EIAMedPouch, (action.medPouch or action.selfRepair) and 1 or 0)
+    -- BFV vehicle hold-to-self-repair (X) binds EIAMedPouch / EIAStaticGadget / EIAExtraGadget.
+    local repairEIA = EntryInputActionEnum.EIAStaticGadget
+    if repairEIA then
+        self:SetLevel(repairEIA, action.selfRepair and 1 or 0)
+    end
+    local extraRepairEIA = EntryInputActionEnum.EIAExtraGadget
+    if extraRepairEIA then
+        self:SetLevel(extraRepairEIA, action.selfRepair and 1 or 0)
+    end
+    -- Vehicle smoke / flares / defensive countermeasures use EIAFireCountermeasure.
+    local cmEIA = EntryInputActionEnum.EIAFireCountermeasure
+    if cmEIA then
+        self:SetLevel(cmEIA, action.countermeasure and 1 or 0)
+    end
     self:SetLevel(EntryInputActionEnum.EIAToolbox, action.toolbox and 1 or 0)
     -- An MCOM's arm / defuse reads EIAInteract alone.
     self:SetLevel(EntryInputActionEnum.EIAInteract, action.interact and 1 or 0)
     self:SetLevel(EntryInputActionEnum.EIASelectWeapon1, action.selectWeapon == 1 and 1 or 0)
     self:SetLevel(EntryInputActionEnum.EIASelectWeapon2, action.selectWeapon == 2 and 1 or 0)
-    -- (A plane's weapon slot 3: Movement/Flying's bomb keys.)
+    -- (Plane bomb/rocket racks can sit on weapon slots 3, 4, or 5 depending on loadout/specialization.)
     self:SetLevel(EntryInputActionEnum.EIASelectWeapon3, action.selectWeapon == 3 and 1 or 0)
+    if EntryInputActionEnum.EIASelectWeapon4 then
+        self:SetLevel(EntryInputActionEnum.EIASelectWeapon4, action.selectWeapon == 4 and 1 or 0)
+    end
+    if EntryInputActionEnum.EIASelectWeapon5 then
+        self:SetLevel(EntryInputActionEnum.EIASelectWeapon5, action.selectWeapon == 5 and 1 or 0)
+    end
     if action.fire then
         Stats.Add("fireTicks")
     end
