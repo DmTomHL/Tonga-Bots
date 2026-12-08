@@ -16,7 +16,7 @@ local RETURN_DEPTH = 6.0 -- m past the last inside spot a bot outside walks back
 local MOVED_RINGS = { 10, 20, 35, 50, 70, 95, 125, 180 } -- m out the area-moved search looks for a spot inside
 
 function Bounds.NewState()
-    return { timer = 0.0, lastInside = nil, outside = false }
+    return { timer = 0.0, lastInside = nil, outside = false, aheadBlocks = 0, lastAheadBlockAt = -1e9, pingPongCount = 0, lastReturnAt = -1e9 }
 end
 
 function Bounds.Reset(bot)
@@ -84,6 +84,13 @@ function Bounds.Update(bot, transform, deltaTime, inVehicle)
             if state.outside then
                 Log.Limited("bounds back", string.format("%s back inside the combat area at [%.1f, %.1f]", bot.name, feet.x, feet.z))
                 bot.nav.stuck = true -- a fresh path from here
+                local recentReturn = Clock.now - (state.lastReturnAt or -1e9) < 15.0
+                state.pingPongCount = recentReturn and ((state.pingPongCount or 0) + 1) or 1
+                state.lastReturnAt = Clock.now
+                if state.pingPongCount >= 2 and bot.nav then
+                    bot.nav.areaBypassWanted = true
+                    bot.nav.areaCutAt = state.outsideAt or feet
+                end
             end
             state.outside = false
             state.lastInside, state.returnTo = feet, nil
@@ -98,7 +105,16 @@ function Bounds.Update(bot, transform, deltaTime, inVehicle)
                     if bot.drive then
                         bot.drive.repathTimer = 0.0 -- (a vehicle's route too)
                     end
+                    local recentBlock = Clock.now - (state.lastAheadBlockAt or -1e9) < 4.0
+                    state.aheadBlocks = recentBlock and ((state.aheadBlocks or 0) + 1) or 1
+                    state.lastAheadBlockAt = Clock.now
+                    if state.aheadBlocks >= 2 and bot.nav and bot.nav.goal and not Bounds.IsOutside(bot.nav.goal, teamId) then
+                        bot.nav.areaBypassWanted = true
+                        bot.nav.areaCutAt = ahead
+                    end
                     Stats.Add("boundsAheadBlocks")
+                else
+                    state.aheadBlocks = 0
                 end
             end
         elseif state.lastInside then

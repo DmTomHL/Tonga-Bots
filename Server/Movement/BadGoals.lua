@@ -8,7 +8,11 @@ local Stats = require('../Stats')
 local BadGoals = {}
 
 local KEEP = 600.0
-local list = {} -- { x, y, z, until }
+local NEAR_FLAT_SQ = 9.0 -- m^2 (3 m horizontal radius)
+local NEAR_DY = 2.5 -- m vertical tolerance
+local ROOF_BELOW_MIN = 2.0 -- m below goal to classify as unreachable roof/ledge
+local ROOF_FINISH_FLAT_SQ = 36.0 -- m^2 (6 m horizontal radius from goal)
+local list = {} -- { x, y, z, untilTime, belowY }
 
 function BadGoals.Reset()
     list = {}
@@ -16,7 +20,7 @@ end
 
 local function near(p)
     for _, b in ipairs(list) do
-        if b.untilTime >= Clock.now and (b.x - p.x) ^ 2 + (b.z - p.z) ^ 2 < 9 and math.abs(b.y - p.y) < 2.5 then
+        if b.untilTime >= Clock.now and (b.x - p.x) ^ 2 + (b.z - p.z) ^ 2 < NEAR_FLAT_SQ and math.abs(b.y - p.y) < NEAR_DY then
             return b
         end
     end
@@ -26,10 +30,16 @@ BadGoals.Near = function(p)
     return near(p) ~= nil
 end
 
+-- Returns the observed reachable lower-floor elevation for a bad roof/ledge goal near `p`, or nil.
+function BadGoals.BelowY(p)
+    local b = near(p)
+    return b and b.belowY or nil
+end
+
 -- Bumped on every change of the list (Water.DryGoal's per-bot cache).
 BadGoals.version = 0
 
-local function note(goal)
+local function note(goal, belowY)
     local before = #list
     for i = #list, 1, -1 do
         if list[i].untilTime < Clock.now then
@@ -40,13 +50,17 @@ local function note(goal)
         BadGoals.version += 1
     end
     for _, b in ipairs(list) do
-        if (b.x - goal.x) ^ 2 + (b.z - goal.z) ^ 2 < 9 and math.abs(b.y - goal.y) < 2.5 then
+        if (b.x - goal.x) ^ 2 + (b.z - goal.z) ^ 2 < NEAR_FLAT_SQ and math.abs(b.y - goal.y) < NEAR_DY then
             b.untilTime = Clock.now + KEEP -- (only extended: the cached answers stand - no version bump)
+            if belowY and not b.belowY then
+                b.belowY = belowY
+                BadGoals.version += 1
+            end
             return
         end
     end
     if #list < 256 then
-        table.insert(list, { x = goal.x, y = goal.y, z = goal.z, untilTime = Clock.now + KEEP })
+        table.insert(list, { x = goal.x, y = goal.y, z = goal.z, untilTime = Clock.now + KEEP, belowY = belowY })
         BadGoals.version += 1
     end
     Stats.Add("badGoals")
@@ -59,7 +73,7 @@ BadGoals.OnBadGoal = nil
 -- A finished path search (state "ready" / "partial" / "failed"). Only goals that stay put go on the list; a moving one
 -- (enemy, vehicle, supplier) is remembered per bot for 20 s only (TargetUnreachable).
 function BadGoals.OnPathResult(bot, nav, feet, goal, state, waypoints, moving)
-    local unreachable, why = false, nil
+    local unreachable, why, belowY = false, nil, nil
     if state == "failed" then
         local onMesh = NavMesh:Snap(feet)
         unreachable = onMesh ~= nil and math.abs(onMesh.y - feet.y) <= 1.5 and (onMesh.x - feet.x) ^ 2 + (onMesh.z - feet.z) ^ 2 <= 1
@@ -67,7 +81,10 @@ function BadGoals.OnPathResult(bot, nav, feet, goal, state, waypoints, moving)
     elseif #waypoints > 0 then
         local finish = waypoints[#waypoints]
         local below = goal.y - finish.y
-        unreachable = (goal.x - finish.x) ^ 2 + (goal.z - finish.z) ^ 2 < 36 and below > 2
+        unreachable = (goal.x - finish.x) ^ 2 + (goal.z - finish.z) ^ 2 < ROOF_FINISH_FLAT_SQ and below > ROOF_BELOW_MIN
+        if unreachable then
+            belowY = finish.y
+        end
         why = string.format("paths end %.1f m below it, twice", below)
     end
     local last = nav.unreachable
@@ -82,7 +99,7 @@ function BadGoals.OnPathResult(bot, nav, feet, goal, state, waypoints, moving)
     if moving then
         Stats.Add("movingGoalUnreachable")
     end
-    if last and (goal.x - last.x) ^ 2 + (goal.z - last.z) ^ 2 < 9 and math.abs(goal.y - last.y) < 2.5 then
+    if last and (goal.x - last.x) ^ 2 + (goal.z - last.z) ^ 2 < NEAR_FLAT_SQ and math.abs(goal.y - last.y) < NEAR_DY then
         nav.unreachable = nil
         if moving then
             Stats.Add("unreachableOtherGoals")
@@ -92,11 +109,11 @@ function BadGoals.OnPathResult(bot, nav, feet, goal, state, waypoints, moving)
             return
         end
         Stats.Add("goalsUnreachableByPath")
-        note(goal)
+        note(goal, belowY)
         Log.Limited("bad goal", string.format("%s: goal [%.1f, %.1f, %.1f] is unreachable - %s - marked for 10 minutes", bot.name,
             goal.x, goal.y, goal.z, why))
         if BadGoals.OnBadGoal then
-            BadGoals.OnBadGoal(bot, feet, goal)
+            BadGoals.OnBadGoal(bot, feet, goal, belowY)
         end
     else
         nav.unreachable = goal

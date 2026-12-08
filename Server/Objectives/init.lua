@@ -30,6 +30,7 @@ local tick = { assigned = {}, insideByTeam = {} }
 function Objectives.OnLevelLoaded()
     Points.Reset()
     Mcoms.Reset()
+    Conquest.Reset()
     Rush.Reset()
     Airborne.Reset()
     Outpost.Reset()

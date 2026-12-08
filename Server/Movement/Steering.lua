@@ -21,6 +21,11 @@ local STUCK_DISTANCE = 1.0
 local TURN_RATE = 6.5 -- radians per second the view may turn (crisper human-like cornering)
 local TWO_PI = 2 * math.pi
 local CRUMBS = 12 -- breadcrumbs kept for backing out
+local STAIR_FLOOR_DY = 1.05 -- stair elevation mismatch threshold matching LocalNav.AdvanceFloorLockedCursor (m)
+local FLOOR_MISMATCH_DY = 1.85 -- multi-story floor mismatch threshold (m)
+local ELEV_STALL_TIME = 0.6 -- seconds inside <0.5 m gate before resolving elevation mismatch
+local MID_PATH_STALL_TIME = 0.85 -- seconds inside <0.5 m gate before resolving mid-path stall
+local CURSOR_ADVANCE_MAX_DY = 1.50 -- max |dy| to advance directly to the next waypoint on stall (m)
 
 -- Obstacle probes: no water, ragdolls, soldiers or phantoms, with detail collision (railings and props only have
 -- detail collision - without it the probes walked through them).
@@ -101,10 +106,15 @@ local function cachedProbe(state, feet, dx, dz, height, length, slotKey)
     return blocked
 end
 
--- Module-level reusable callback for LocalNav.AnalyzeVault (eliminates per-tick closure allocations).
+-- Module-level reusable callbacks for LocalNav (eliminates per-tick closure allocations).
 local vaultProbeState, vaultProbeFeet, vaultProbeDx, vaultProbeDz = nil, nil, 0.0, 0.0
 local function vaultCachedProbe(height, length)
     return cachedProbe(vaultProbeState, vaultProbeFeet, vaultProbeDx, vaultProbeDz, height, length)
+end
+
+local detourProbeFeet = nil
+local function detourChestProbe(tx, tz, length)
+    return probeBlocked(detourProbeFeet, tx, tz, CHEST_HEIGHT, length)
 end
 
 -- Free space straight up from the feet to `height` - a jump under a low roof wedged bots into it.
@@ -248,9 +258,11 @@ local function findWindow(feet, prefX, prefZ, range)
     return bestWall, bestX, bestZ
 end
 
--- The stuck detour's direction: the next 45 deg step round the wanted way (each bot sweeps its own side) whose point is
--- open with ground under it and not a recently failed one. Up to 3 tries; none open: nil.
-local RECOVERY_OFFSETS = { math.rad(45), math.rad(90), math.rad(135), math.rad(180), math.rad(-135), math.rad(-90), math.rad(-45) }
+-- The stuck detour's direction: checks all 7 angles symmetrically by closeness to the wanted way (flipped by each bot's
+-- recoverySide), using level probes (independent of forward downhill activeSlopeRise) so hillside/rubble slopes don't
+-- falsely reject every direction into a blind random fling. Falls back to the best chest-clear + grounded angle when
+-- all knee rays catch low curbs/rubble.
+local RECOVERY_OFFSETS = { math.rad(45), math.rad(-45), math.rad(90), math.rad(-90), math.rad(135), math.rad(-135), math.rad(180) }
 local RECOVERY_REACH = 1.8
 local RECOVERY_FAILED = 10.0
 
@@ -266,9 +278,14 @@ local function pickRecovery(state, feet, dx, dz)
     end
     state.recoveryPoint = nil
     state.recoverySide = state.recoverySide or (math.random() < 0.5 and -1 or 1)
-    for _ = 1, 3 do
-        local offset = RECOVERY_OFFSETS[state.recoveryIndex % #RECOVERY_OFFSETS + 1] * state.recoverySide
-        state.recoveryIndex += 1
+    local savedSlope = activeSlopeRise
+    activeSlopeRise = 0.0
+    local nOff = #RECOVERY_OFFSETS
+    local startIdx = state.recoveryIndex % nOff
+    state.recoveryIndex += 1
+    local chestOffset, chestPoint = nil, nil
+    for k = 0, nOff - 1 do
+        local offset = RECOVERY_OFFSETS[(startIdx + k) % nOff + 1] * state.recoverySide
         local ax, az = rotate(dx, dz, offset)
         local point = feet + vector.create(ax * RECOVERY_REACH, 0, az * RECOVERY_REACH)
         local failed = false
@@ -278,14 +295,24 @@ local function pickRecovery(state, feet, dx, dz)
                 break
             end
         end
-        if not failed and not probeBlocked(feet, ax, az, KNEE_HEIGHT, RECOVERY_REACH)
-            and not probeBlocked(feet, ax, az, CHEST_HEIGHT, RECOVERY_REACH)
-            and rayHits(point + vector.create(0, 1.0, 0), point - vector.create(0, 1.5, 0)) then
-            state.recoveryPoint, state.recoveryFrom, state.recoveryAt = point, feet, now
-            return offset
+        if not failed and not probeBlocked(feet, ax, az, CHEST_HEIGHT, RECOVERY_REACH)
+            and rayHits(point + vector.create(0, 1.0, 0), point - vector.create(0, 1.8, 0)) then
+            if not probeBlocked(feet, ax, az, KNEE_HEIGHT, RECOVERY_REACH) then
+                activeSlopeRise = savedSlope
+                state.recoveryPoint, state.recoveryFrom, state.recoveryAt = point, feet, now
+                return offset, false
+            elseif not chestOffset then
+                chestOffset, chestPoint = offset, point
+            end
         end
     end
-    return nil
+    activeSlopeRise = savedSlope
+    if chestOffset then
+        state.recoveryPoint, state.recoveryFrom, state.recoveryAt = chestPoint, feet, now
+        Stats.Add("recoveryChestFallback")
+        return chestOffset, true
+    end
+    return nil, false
 end
 
 -- Little progress over STUCK_PERIOD while trying to move: jump a knee-high ledge or hop down a lip, else a hard sideways
@@ -357,6 +384,9 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath)
         else
             state.stuckStreak += 1
             if state.stuckStreak == 2 and state.backtrackTimer <= 0 and #state.crumbs >= 2 then
+                if stuckKind ~= "traffic" and LocalNav.NoteChokeSpot then
+                    LocalNav.NoteChokeSpot(bot.player and bot.player.teamId, feet, 0.9)
+                end
                 -- Already failed one recovery at this pocket: pull back along own recent trail before wedging into a longStuck.
                 local bestCrumb = nil
                 for ci = #state.crumbs, 1, -1 do
@@ -393,6 +423,9 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath)
                 -- (Not for a jam with a teammate: a crowd would block a corridor or a flag spot for everyone.)
                 if stuckKind ~= "traffic" then
                     noteLongStuck(bot, feet, dx, dz)
+                    if LocalNav.NoteChokeSpot then
+                        LocalNav.NoteChokeSpot(bot.player and bot.player.teamId, feet, 1.6)
+                    end
                 end
                 -- Indoors (a roof overhead) with somewhere to be outside: leave through a window instead of a jammed door.
                 if state.windowTimer <= 0 and distance > 6 and rayHits(feet + vector.create(0, 1, 0), feet + vector.create(0, 6, 0)) then
@@ -633,30 +666,47 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
     local dx, dz = goalX - feet.x, goalZ - feet.z
     local distance = math.sqrt(dx * dx + dz * dz)
     if distance < 0.5 then
-        -- Only trigger floor-lock stall recovery when the active path goal is genuinely on another floor (|dy| > 1.85 m),
-        -- never on same-floor lane, corner-lead, or doorway-centreline goals. Once capped, still run checkStuck so
-        -- stuck detection is never silently disabled.
-        local floorMismatch = trustPath and bot.nav ~= nil and state.steerGoalY ~= nil
-            and math.abs(state.steerGoalY - feet.y) > 1.85
-        if floorMismatch then
+        -- Only run floor-lock path reset when there is a real vertical mismatch (|dy| > 1.05 m on stairs, > 1.85 m
+        -- flat), matching LocalNav.AdvanceFloorLockedCursor and avoiding false repaths on same-floor lane, corner-lead,
+        -- or doorway-centreline targets. Same-floor mid-path stalls may advance the cursor when straight-walkable, and
+        -- otherwise keep normal checkStuck running so stuck detection is never silently disabled.
+        local dy = state.steerGoalY and math.abs(state.steerGoalY - feet.y) or 0.0
+        local dyLimit = state.onStairs and STAIR_FLOOR_DY or FLOOR_MISMATCH_DY
+        local elevMismatch = trustPath and bot.nav ~= nil and state.steerGoalY ~= nil and dy > dyLimit
+        local midPath = trustPath and bot.nav ~= nil and bot.nav.path ~= nil and (bot.nav.index or 1) < #bot.nav.path
+        if elevMismatch or midPath then
+            local stallLimit = elevMismatch and ELEV_STALL_TIME or MID_PATH_STALL_TIME
             state.floorLockStall = (state.floorLockStall or 0) + deltaTime
-            if state.floorLockStall >= 0.6 then
+            if state.floorLockStall >= stallLimit then
                 state.floorLockStall = 0
-                local sameSpot = state.floorLockStallAnchor and Clock.now - (state.floorLockStallAt or -1e9) < 15.0
-                    and flatDistance(state.floorLockStallAnchor, feet) < 2.5
-                state.floorLockStallCount = sameSpot and ((state.floorLockStallCount or 0) + 1) or 1
-                state.floorLockStallAnchor = feet
-                state.floorLockStallAt = Clock.now
-                if state.floorLockStallCount <= 2 then
-                    bot.nav.path = {}
-                    bot.nav.index = 1
-                    bot.nav.failed = (bot.nav.failed or 0) + 1
-                    bot.nav.stuck = true
-                    bot.nav.requestCooldown = state.floorLockStallCount >= 2 and 2.5 or 0
-                    Stats.Add("navFloorLockRepaths")
+                local nextWp = midPath and bot.nav.path[bot.nav.index + 1] or nil
+                if nextWp and dy <= CURSOR_ADVANCE_MAX_DY and math.abs(nextWp.y - feet.y) <= FLOOR_MISMATCH_DY
+                    and flatDistance(nextWp, feet) >= 0.5
+                    and (not NavMesh or not NavMesh.CanGoStraight or NavMesh:CanGoStraight(feet, nextWp)) then
+                    bot.nav.index = bot.nav.index + 1
+                    Stats.Add("navStallCursorAdvances")
+                elseif elevMismatch then
+                    local sameSpot = state.floorLockStallAnchor and Clock.now - (state.floorLockStallAt or -1e9) < 15.0
+                        and flatDistance(state.floorLockStallAnchor, feet) < 2.5
+                    state.floorLockStallCount = sameSpot and ((state.floorLockStallCount or 0) + 1) or 1
+                    state.floorLockStallAnchor = feet
+                    state.floorLockStallAt = Clock.now
+                    if state.floorLockStallCount <= 2 then
+                        if bot.nav.request and bot.nav.request ~= 0 and NavMesh and NavMesh.CancelPath then
+                            NavMesh:CancelPath(bot.nav.request)
+                            bot.nav.request = 0
+                        end
+                        bot.nav.path = {}
+                        bot.nav.index = 1
+                        bot.nav.onStairs = false
+                        bot.nav.failed = (bot.nav.failed or 0) + 1
+                        bot.nav.stuck = true
+                        bot.nav.requestCooldown = state.floorLockStallCount >= 2 and 2.5 or 0
+                        Stats.Add("navFloorLockRepaths")
+                    end
                 end
             end
-            if (state.floorLockStallCount or 0) > 2 then
+            if (not elevMismatch) or (state.floorLockStallCount or 0) > 2 then
                 state.progressTimer -= deltaTime
                 if state.progressTimer <= 0 then
                     local fdx, fdz = transform.forward.x, transform.forward.z
@@ -791,13 +841,25 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
         state.detourTimer -= deltaTime
         dx, dz = rotate(dx, dz, state.detourYaw)
     elseif cachedProbe(state, feet, dx, dz, CHEST_HEIGHT, probeLength) then
-        for _, offset in ipairs({ 0.6, -0.6, 1.2, -1.2, 1.8, -1.8 }) do
-            local tx, tz = rotate(dx, dz, offset)
-            if not probeBlocked(feet, tx, tz, CHEST_HEIGHT, probeLength) then
-                state.detourYaw = offset
-                state.detourTimer = trustPath and 0.5 or 0.8
-                dx, dz = tx, tz
-                break
+        if LocalNav.ContextDetour then
+            detourProbeFeet = feet
+            local ctxDx, ctxDz, ctxYaw, ctxOk = LocalNav.ContextDetour(
+                state, feet, dx, dz, probeLength, detourChestProbe, doorAlignActive or nearDoor, bot
+            )
+            if ctxOk then
+                state.detourYaw = ctxYaw
+                state.detourTimer = trustPath and 0.50 or 0.80
+                dx, dz = ctxDx, ctxDz
+            end
+        else
+            for _, offset in ipairs({ 0.6, -0.6, 1.2, -1.2, 1.8, -1.8 }) do
+                local tx, tz = rotate(dx, dz, offset)
+                if not probeBlocked(feet, tx, tz, CHEST_HEIGHT, probeLength) then
+                    state.detourYaw = offset
+                    state.detourTimer = trustPath and 0.5 or 0.8
+                    dx, dz = tx, tz
+                    break
+                end
             end
         end
     end
