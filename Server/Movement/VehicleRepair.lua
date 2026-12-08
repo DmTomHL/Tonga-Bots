@@ -15,7 +15,9 @@ local VehicleRepair = {}
 
 local REPAIR_START_FRAC = 0.60     -- start hold-to-self-repair below 60% real health
 local REPAIR_STOP_FRAC = 0.98      -- stop once back near full health
-local REPAIR_STALL_TIME = 8.0 -- s with no HP rise -> stop (covers braking and 5.5-6.5 s heavy tank repair cycle)
+local REPAIR_STALL_TIME = 8.0 -- s with no HP rise -> stop (covers braking + 5.5-6.5 s heavy tank repair ring)
+local REPAIR_STOP_SPEED = 0.8 -- m/s max ground hull speed before starting self-repair hold
+local REPAIR_BRAKE_MAX = 2.0 -- s max wait for ground hull to halt before deferring self-repair
 local REPAIR_MAX_DUR = 18.0        -- hard safety cap per repair hold
 local GROUND_SAFE_WAIT = 3.0       -- s since last hit before halting ground armour to repair
 local PLANE_SAFE_WAIT = 2.5        -- s since last hit before holding in-flight self-repair
@@ -48,6 +50,11 @@ local tracked = {}                 -- vehicleId -> state table
 
 function VehicleRepair.Reset()
     tracked = {}
+end
+
+function VehicleRepair.IsRepairing(vehicleId)
+    local s = vehicleId and tracked[vehicleId] or nil
+    return s ~= nil and (s.repairing == true or (s.brakeWait or 0.0) > 0.0)
 end
 
 local function readHealth(entity)
@@ -100,6 +107,7 @@ local function getOrCreate(id, entity, hp)
             repairLastRiseAt = 0.0,
             repairCooldownUntil = 0.0,
             repairCapHp = nil,
+            brakeWait = 0.0,
             retreatElapsed = 0.0,
             retreatCooldown = 0.0,
             lastSeenAt = Clock.now,
@@ -216,18 +224,22 @@ local function tickCountermeasure(bot, s, triggerNow, hp, maxHp, statPrefix, lab
 end
 
 -- Ends an active self-repair hold, counting real HP gained and setting the appropriate cooldown / attrition cap.
-local function finishRepair(bot, s, hp, maxHp, reason, statPrefix, label)
+local function finishRepair(bot, s, hp, maxHp, reason, statPrefix, label, speed)
     local healed = math.max(0.0, math.max(hp, s.repairBestHp) - s.repairStartHp)
+    local held = Clock.now - (s.repairStartedAt or Clock.now)
     s.repairing = false
     if healed >= 1.0 then
         Stats.Add(statPrefix .. "RepairsDone")
         Stats.Add(statPrefix .. "RepairHpHealed", math.floor(healed + 0.5))
-        Log.Limited("vehicle repair", string.format("%s's %s repaired %.0f -> %.0f / %.0f (+%.0f hp, %s)",
-            bot.name, label, s.repairStartHp, hp, maxHp, healed, reason))
+        Log.Limited("vehicle repair", string.format("%s's %s repaired %.0f -> %.0f / %.0f (+%.0f hp in %.1fs, %s)",
+            bot.name, label, s.repairStartHp, hp, maxHp, healed, held, reason))
     elseif reason == "stalled" or reason == "maxtime" then
         Stats.Add(statPrefix .. "RepairsNoHeal")
-        Log.Limited("vehicle repair", string.format("%s's %s repair hold produced no heal at %.0f / %.0f (%s)",
-            bot.name, label, hp, maxHp, reason))
+        Log.Limited("vehicle repair", string.format("%s's %s repair hold produced no heal at %.0f / %.0f (held %.1fs, spd %.1f m/s, %s)",
+            bot.name, label, hp, maxHp, held, speed or 0.0, reason))
+    else
+        Log.Limited("vehicle repair", string.format("%s's %s repair %s at %.0f -> %.0f / %.0f (held %.1fs)",
+            bot.name, label, reason, s.repairStartHp, hp, maxHp, held))
     end
     if reason == "aborted" then
         Stats.Add(statPrefix .. "RepairsAborted")
@@ -244,12 +256,12 @@ local function finishRepair(bot, s, hp, maxHp, reason, statPrefix, label)
 end
 
 -- Runs the real-health hold-to-self-repair state machine. Returns true while actively holding self-repair.
-local function tickSelfRepair(bot, s, hp, maxHp, frac, canRepair, safeWait, statPrefix, label)
+local function tickSelfRepair(bot, s, hp, maxHp, frac, canRepair, safeWait, statPrefix, label, speed)
     local now = Clock.now
     if s.repairing then
         local hitDuring = hp < s.repairBestHp - 2.0 or s.lastHitAt > s.repairStartedAt + 0.25
         if not canRepair or hitDuring then
-            finishRepair(bot, s, hp, maxHp, "aborted", statPrefix, label)
+            finishRepair(bot, s, hp, maxHp, "aborted", statPrefix, label, speed)
             return false
         end
         if hp > s.repairBestHp + 0.5 then
@@ -257,15 +269,15 @@ local function tickSelfRepair(bot, s, hp, maxHp, frac, canRepair, safeWait, stat
             s.repairLastRiseAt = now
         end
         if frac >= REPAIR_STOP_FRAC then
-            finishRepair(bot, s, hp, maxHp, "full", statPrefix, label)
+            finishRepair(bot, s, hp, maxHp, "full", statPrefix, label, speed)
             return false
         end
         if now - s.repairLastRiseAt >= REPAIR_STALL_TIME then
-            finishRepair(bot, s, hp, maxHp, "stalled", statPrefix, label)
+            finishRepair(bot, s, hp, maxHp, "stalled", statPrefix, label, speed)
             return false
         end
         if now - s.repairStartedAt >= REPAIR_MAX_DUR then
-            finishRepair(bot, s, hp, maxHp, "maxtime", statPrefix, label)
+            finishRepair(bot, s, hp, maxHp, "maxtime", statPrefix, label, speed)
             return false
         end
         bot.action.selfRepair = true
@@ -287,8 +299,8 @@ local function tickSelfRepair(bot, s, hp, maxHp, frac, canRepair, safeWait, stat
     s.repairBestHp = hp
     s.repairLastRiseAt = now
     Stats.Add(statPrefix .. "RepairsStarted")
-    Log.Limited("vehicle repair", string.format("%s's %s starting self-repair at %.0f / %.0f (%.0f%%)",
-        bot.name, label, hp, maxHp, frac * 100.0))
+    Log.Limited("vehicle repair", string.format("%s's %s starting self-repair at %.0f / %.0f (%.0f%%, spd %.1f m/s)",
+        bot.name, label, hp, maxHp, frac * 100.0, speed or 0.0))
     bot.action.selfRepair = true
     return true
 end
@@ -327,6 +339,7 @@ function VehicleRepair.UpdateGround(bot, v, d, deltaTime, fighting, outsideBound
 
     -- Critically damaged under fire (0.4-3.0 s since hit, clear rear room): back up briefly into smoke / behind crest.
     if not outsideBounds and frac < GROUND_CRIT_FRAC and sinceHit >= 0.4 and sinceHit < 3.0 and (s.retreatCooldown or 0) <= Clock.now then
+        s.brakeWait = 0.0
         if s.repairing then
             finishRepair(bot, s, hp, maxHp, "aborted", "veh", shortType)
         end
@@ -352,11 +365,38 @@ function VehicleRepair.UpdateGround(bot, v, d, deltaTime, fighting, outsideBound
     end
 
     -- Self-repair only when out of active combat and inside the combat area (never stops fighting with an enemy in view).
+    local speed = math.sqrt((v.velocityX or 0.0) ^ 2 + (v.velocityZ or 0.0) ^ 2)
     local canRepair = not outsideBounds and not fighting and s.counterStartedAt == nil
-    if tickSelfRepair(bot, s, hp, maxHp, frac, canRepair, GROUND_SAFE_WAIT, "veh", shortType) then
-        bot.move.forward, bot.move.turn, bot.move.strafe = 0.0, 0.0, 0.0
-        bot.action.fire, bot.action.reload = false, false
-        d.stuckTimer, d.progressTimer = 0.0, 0.0
+    local eligibleToStart = canRepair and not s.repairing and frac < REPAIR_START_FRAC
+        and Clock.now >= s.repairCooldownUntil
+        and Clock.now - s.lastHitAt >= GROUND_SAFE_WAIT
+        and Clock.now - (s.counterEndedAt or -1e9) >= COUNTER_REPAIR_GAP
+        and not (s.repairCapHp and hp >= s.repairCapHp - CAP_DROP_MARGIN)
+    if eligibleToStart and speed > REPAIR_STOP_SPEED then
+        s.brakeWait = (s.brakeWait or 0.0) + deltaTime
+        if s.brakeWait <= REPAIR_BRAKE_MAX then
+            bot.move.forward = 0.0
+            bot.move.turn = 0.0
+            bot.move.strafe = 0.0
+            bot.action.fire = false
+            bot.action.reload = false
+            d.stuckTimer = 0.0
+            d.progressTimer = 0.0
+            return true
+        end
+        s.brakeWait = 0.0
+        s.repairCooldownUntil = Clock.now + REPAIR_ABORT_CD
+        return false
+    end
+    s.brakeWait = 0.0
+    if tickSelfRepair(bot, s, hp, maxHp, frac, canRepair, GROUND_SAFE_WAIT, "veh", shortType, speed) then
+        bot.move.forward = 0.0
+        bot.move.turn = 0.0
+        bot.move.strafe = 0.0
+        bot.action.fire = false
+        bot.action.reload = false
+        d.stuckTimer = 0.0
+        d.progressTimer = 0.0
         return true
     end
 

@@ -132,10 +132,18 @@ function Driving.Walled(position)
 end
 
 local steerAxes = {}      -- vehicle uniqueId -> calibrated steering axis state
+local steerAxesByType = {} -- vehicle typeName -> confirmed land steering axis shared across same hull type
 local halfLenCache = {}   -- typeName -> half-length in metres (memoized)
 
+local DEAD_STEER_MIN_RAD = 0.08 -- rad turned in commanded direction to confirm steering axis works
+local STEEP_TRACKED_PITCH = 0.29 -- ~16.9 deg tracked hillside stall threshold
+local STEEP_WHEELED_PITCH = 0.26 -- ~15.1 deg wheeled hillside stall threshold
+local STEEP_TRACKED_STEP = 1.65 -- m ground rise ahead for tracked steep stall
+local STEEP_WHEELED_STEP = 1.50 -- m ground rise ahead for wheeled steep stall
+local SLOPE_PIVOT_MIN_THROTTLE = 0.38 -- min throttle for sharp tracked turn on >9 deg slope
+
 function Driving.Reset()
-    claims, reservations, abandoned, postBarred, unloads, laneClaims, steerAxes = {}, {}, {}, {}, {}, {}, {}
+    claims, reservations, abandoned, postBarred, unloads, laneClaims, steerAxes, steerAxesByType, halfLenCache = {}, {}, {}, {}, {}, {}, {}, {}, {}
 end
 
 local function groundType(controllableType)
@@ -384,8 +392,20 @@ applySteering = function(bot, d, v, deltaTime)
         axis = { known = false, strafe = false, sign = 1.0, attempts = 0, flips = 0 }
         steerAxes[axisKey] = axis
     end
+    if not axis.known and d.typeName then
+        local shared = steerAxesByType[d.typeName]
+        if shared and (not d.tracked or not shared.strafe) then
+            axis.known = true
+            axis.strafe = shared.strafe
+            axis.sign = shared.sign
+            axis.otherSign = shared.otherSign
+            axis.flips = 0
+            d.calPhase = 0
+        end
+    end
     if not axis.known and axis.attempts < 4 and (d.calPhase or 0) == 0
-        and (d.reverseTimer or 0) <= 0 and (d.pivotTimer or 0) <= 0 then
+        and (d.reverseTimer or 0) <= 0 and (d.pivotTimer or 0) <= 0
+        and (d.reverseCount or 0) == 0 and (d.stuckTimer or 0) < 4.0 then
         d.calPhase, d.calTimer, d.calStartYaw = 1, 0.7, hullYaw(v)
     end
     if (d.calPhase or 0) ~= 0 then
@@ -406,10 +426,10 @@ applySteering = function(bot, d, v, deltaTime)
         local strafeDelta, yawDelta = d.calStrafeDelta or 0.0, delta
         local absStrafe, absYaw = math.abs(strafeDelta), math.abs(yawDelta)
         local best, other = math.max(absYaw, absStrafe), math.min(absYaw, absStrafe)
-        -- Require a clear >= 0.12 rad (~7 deg) turn with a 2x margin over the other axis; additionally require
-        -- EIAStrafe to be unmistakably real (>= 0.14 rad with EIAYaw < 0.05 rad) so surf/obstacle bumps never steal it.
+        -- Require a clear >= 0.12 rad (~7 deg) turn with a 2x margin over the other axis.
+        -- Tracked land hulls steer on EIAYaw in BFV, so exclude them from EIAStrafe to avoid wet-beach false locks.
         if best >= 0.12 and best >= other * 2.0 then
-            local pickStrafe = absStrafe > absYaw and absStrafe >= 0.14 and absYaw < 0.05
+            local pickStrafe = not d.tracked and absStrafe > absYaw and absStrafe >= 0.14 and absYaw < 0.05
             if pickStrafe or absYaw >= 0.12 then
                 axis.known = true
                 axis.strafe = pickStrafe
@@ -418,6 +438,13 @@ applySteering = function(bot, d, v, deltaTime)
                 local otherTurned = axis.strafe and yawDelta or strafeDelta
                 axis.sign = turned < 0 and 1.0 or -1.0
                 axis.otherSign = math.abs(otherTurned) > 0.02 and (otherTurned < 0 and 1.0 or -1.0) or nil
+                if d.typeName and not axis.strafe then
+                    steerAxesByType[d.typeName] = {
+                        strafe = axis.strafe,
+                        sign = axis.sign,
+                        otherSign = axis.otherSign,
+                    }
+                end
             end
         end
         Log.Limited("steer calibration", string.format("steering calibration for %s by %s: EIAStrafe turned the hull %.3f rad, EIAYaw %.3f rad -> %s",
@@ -429,22 +456,30 @@ applySteering = function(bot, d, v, deltaTime)
         return
     end
     local rawTurn = move.turn
-    -- Runtime dead-steering watchdog: if strong steering (>= 0.65) while moving (>= 0.8 m/s) or tracked-pivoting
-    -- produces < 0.06 rad (~3.4 deg) peak yaw deviation over 2.0 s (continuous across forward/reverse/pivot), the
-    -- learned axis is dead -> immediately flip to the other axis (or re-calibrate if both fail)!
+    -- Runtime dead-steering watchdog: if strong steering (>= 0.65) while moving freely produces
+    -- < DEAD_STEER_MIN_RAD progress in the commanded direction over 2.0 s, flip to the other axis or recalibrate.
+    -- Never trigger while physically wedged/reversing at 0 m/s, and never flip tracked land hulls onto EIAStrafe.
     local spd = math.sqrt((v.velocityX or 0) ^ 2 + (v.velocityZ or 0) ^ 2)
-    local activeTurnMove = spd >= 0.8 or (d.tracked and (d.pivotTimer or 0) > 0)
-    if math.abs(rawTurn) >= 0.65 and activeTurnMove then
+    local wedgedOrReversing = (d.reverseCount or 0) > 0 or (d.stuckTimer or 0) >= 3.0
+    local activeTurnMove = spd >= 0.8 or (d.tracked and not wedgedOrReversing and (d.pivotTimer or 0) > 0)
+    if math.abs(rawTurn) >= 0.65 and activeTurnMove and not wedgedOrReversing then
         local curYaw = hullYaw(v)
+        local cmdSign = rawTurn > 0 and 1.0 or -1.0
         if (d.deadSteerTimer or 0) == 0 then
-            d.deadSteerStartYaw, d.deadSteerMaxTurn = curYaw, 0.0
+            d.deadSteerStartYaw, d.deadSteerMaxTurn, d.deadSteerSign = curYaw, 0.0, cmdSign
+        elseif d.deadSteerSign ~= cmdSign then
+            -- Keep accumulating deadSteerTimer across forward <-> reverse polarity swaps, only re-anchoring yaw.
+            d.deadSteerStartYaw, d.deadSteerSign = curYaw, cmdSign
         else
-            local dev = math.abs(wrapPi(curYaw - d.deadSteerStartYaw))
+            local yawDiff = wrapPi(curYaw - d.deadSteerStartYaw)
+            -- Forward +turn moves toward smaller heading (-yaw); use signed progress when driving forward so a rock
+            -- bouncing the hull the opposite way does not mask a dead steering axis.
+            local dev = move.forward >= 0 and (-yawDiff * cmdSign) or math.abs(yawDiff)
             if dev > (d.deadSteerMaxTurn or 0.0) then
                 d.deadSteerMaxTurn = dev
             end
         end
-        if (d.deadSteerMaxTurn or 0.0) >= 0.06 then
+        if (d.deadSteerMaxTurn or 0.0) >= DEAD_STEER_MIN_RAD then
             -- Hull is turning normally: reset window immediately.
             d.deadSteerTimer, d.deadSteerStartYaw, d.deadSteerMaxTurn = 0.0, curYaw, 0.0
         else
@@ -452,25 +487,41 @@ applySteering = function(bot, d, v, deltaTime)
             if d.deadSteerTimer >= 2.0 then
                 local peakTurn = d.deadSteerMaxTurn or 0.0
                 d.deadSteerTimer, d.deadSteerMaxTurn = 0.0, 0.0
-                axis.flips = (axis.flips or 0) + 1
-                if axis.flips == 1 then
-                    axis.strafe = not axis.strafe
-                    if axis.otherSign then
-                        axis.sign = axis.otherSign
+                if d.tracked and not axis.strafe then
+                    -- Tracked land hulls steer on EIAYaw only; never corrupt them onto EIAStrafe when terrain resists a turn.
+                    if spd >= 1.5 then
+                        axis.known, axis.attempts, axis.flips = false, 0, 0
+                        if d.typeName and steerAxesByType[d.typeName] and not steerAxesByType[d.typeName].strafe then
+                            steerAxesByType[d.typeName] = nil
+                        end
+                        Stats.Add("steerAxisRecalibrate")
+                        Log.Limited("steer watchdog", string.format("steering watchdog for %s (%s): tracked EIAYaw turned only %.3f rad in 2.0 s at %.1f m/s -> re-calibrating",
+                            tostring(v.type), bot.name, peakTurn, spd))
                     end
-                    Stats.Add("steerAxisFlipped")
-                    Log.Limited("steer watchdog", string.format("steering watchdog for %s (%s): turned only %.3f rad in 2.0 s at %.1f m/s -> switched to %s (sign %s)",
-                        tostring(v.type), bot.name, peakTurn, spd, axis.strafe and "EIAStrafe" or "EIAYaw", axis.sign > 0 and "+" or "-"))
                 else
-                    axis.known, axis.attempts, axis.flips = false, 0, 0
-                    Stats.Add("steerAxisRecalibrate")
-                    Log.Limited("steer watchdog", string.format("steering watchdog for %s (%s): both axes unresponsive -> re-calibrating",
-                        tostring(v.type), bot.name))
+                    if d.typeName and steerAxesByType[d.typeName] and steerAxesByType[d.typeName].strafe == axis.strafe then
+                        steerAxesByType[d.typeName] = nil
+                    end
+                    axis.flips = (axis.flips or 0) + 1
+                    if axis.flips == 1 then
+                        axis.strafe = not axis.strafe
+                        if axis.otherSign then
+                            axis.sign = axis.otherSign
+                        end
+                        Stats.Add("steerAxisFlipped")
+                        Log.Limited("steer watchdog", string.format("steering watchdog for %s (%s): turned only %.3f rad in 2.0 s at %.1f m/s -> switched to %s (sign %s)",
+                            tostring(v.type), bot.name, peakTurn, spd, axis.strafe and "EIAStrafe" or "EIAYaw", axis.sign > 0 and "+" or "-"))
+                    else
+                        axis.known, axis.attempts, axis.flips = false, 0, 0
+                        Stats.Add("steerAxisRecalibrate")
+                        Log.Limited("steer watchdog", string.format("steering watchdog for %s (%s): both axes unresponsive -> re-calibrating",
+                            tostring(v.type), bot.name))
+                    end
                 end
             end
         end
-    elseif math.abs(rawTurn) < 0.35 then
-        d.deadSteerTimer, d.deadSteerMaxTurn = 0.0, 0.0
+    elseif math.abs(rawTurn) < 0.35 or wedgedOrReversing then
+        d.deadSteerTimer, d.deadSteerMaxTurn, d.deadSteerSign = 0.0, 0.0, nil
     end
     local turn = rawTurn * axis.sign
     if axis.strafe then
@@ -1248,62 +1299,84 @@ local function sampleRearClearance(d, position, fwdX, fwdZ, backSlopeY)
     return free
 end
 
--- Bumper-gap-aware vehicle repulsion, friendly convoy spacing, and head-on right-hand deadlock resolver.
+-- Evaluates one live vehicle or lingering wreck as a forward bumper-gap blocker.
+local function checkNearbyHull(v, fwdX, fwdZ, rx, rz, selfHalf, teamId, other, isWreck, bestBias, minGap, blocker)
+    if other.id == v.id or not other.position or math.abs(other.position.y - v.position.y) >= 4.0 then
+        return bestBias, minGap, blocker
+    end
+    local ox, oz = other.position.x - v.position.x, other.position.z - v.position.z
+    local d2 = ox * ox + oz * oz
+    if d2 <= 2.25 or d2 >= 324.0 then
+        return bestBias, minGap, blocker
+    end
+    local ahead = ox * fwdX + oz * fwdZ
+    if ahead <= 1.5 then
+        return bestBias, minGap, blocker
+    end
+    local lat = ox * rx + oz * rz
+    if math.abs(lat) >= 4.6 then
+        return bestBias, minGap, blocker
+    end
+    local od = math.sqrt(d2)
+    local gap = math.max(0.0, od - (selfHalf + vehHalfLen(other.type)))
+    if gap >= minGap then
+        return bestBias, minGap, blocker
+    end
+    minGap = gap
+    local sameTeam = (not isWreck) and teamId ~= nil and other.crewTeam == teamId
+    local ovx = isWreck and 0.0 or (other.velocityX or 0.0)
+    local ovz = isWreck and 0.0 or (other.velocityZ or 0.0)
+    local otherSpd = math.sqrt(ovx * ovx + ovz * ovz)
+    local headDot = 1.0
+    if not isWreck and other.forward then
+        local ofl = math.sqrt(other.forward.x ^ 2 + other.forward.z ^ 2)
+        if ofl > 1e-3 then
+            headDot = (fwdX * other.forward.x + fwdZ * other.forward.z) / ofl
+        end
+    end
+    local headOn = sameTeam and headDot < -0.25
+    -- Head-on friendly vehicles both steer right (-turn) so they pass cleanly port-to-port.
+    local sign = headOn and -1.0 or (lat >= 0 and 1.0 or -1.0)
+    if isWreck then
+        bestBias = sign * math.clamp((13.0 - gap) / 7.0, 0.35, 1.15)
+    else
+        bestBias = sign * math.clamp((11.0 - gap) / 7.5, 0.25, 1.00)
+    end
+    if gap < 9.0 and math.abs(lat) < 4.0 then
+        local otherAlong = ovx * fwdX + ovz * fwdZ
+        local otherBacking = sameTeam and headDot > 0.25 and otherAlong < -0.3
+        local stationary = isWreck or otherSpd < 0.8
+        local yieldBack = sameTeam and (
+            (headOn and gap < 4.5 and (v.id or 0) > (other.id or 0))
+            or (gap < 3.0 and (stationary or otherBacking))
+        )
+        blocker = {
+            pos = other.position,
+            gap = gap,
+            friendly = sameTeam,
+            stationary = stationary,
+            wreck = isWreck,
+            headOn = headOn,
+            otherBacking = otherBacking,
+            yieldBack = yieldBack,
+            turnAway = sign,
+        }
+    end
+    return bestBias, minGap, blocker
+end
+
+-- Bumper-gap-aware vehicle & wreck repulsion, friendly convoy spacing, and head-on right-hand deadlock resolver.
 -- Returns (steerBias, minBumperGap, blockerInfoOrNil).
 local function nearbyVehicleAvoidance(v, fwdX, fwdZ, teamId)
-    local rx, rz = fwdZ, -fwdX -- right vector (+lat = other vehicle on our right; +turn steers left, -turn steers right)
+    local rx, rz = fwdZ, -fwdX -- right vector (+lat = other hull on our right; +turn steers left, -turn steers right)
     local selfHalf = vehHalfLen(v.type)
     local bestBias, minGap, blocker = 0.0, 18.0, nil
     for _, other in ipairs(Vehicles.List()) do
-        if other.id ~= v.id and other.position and math.abs(other.position.y - v.position.y) < 4.0 then
-            local ox, oz = other.position.x - v.position.x, other.position.z - v.position.z
-            local d2 = ox * ox + oz * oz
-            if d2 > 2.25 and d2 < 324.0 then -- 18 m center-to-center scan
-                local od = math.sqrt(d2)
-                local ahead = ox * fwdX + oz * fwdZ
-                if ahead > 1.5 then
-                    local lat = ox * rx + oz * rz
-                    if math.abs(lat) < 4.6 then
-                        local gap = math.max(0.0, od - (selfHalf + vehHalfLen(other.type)))
-                        if gap < minGap then
-                            minGap = gap
-                            local sameTeam = teamId ~= nil and other.crewTeam == teamId
-                            local ovx, ovz = other.velocityX or 0.0, other.velocityZ or 0.0
-                            local otherSpd = math.sqrt(ovx * ovx + ovz * ovz)
-                            local headDot = 1.0
-                            if other.forward then
-                                local ofl = math.sqrt(other.forward.x ^ 2 + other.forward.z ^ 2)
-                                if ofl > 1e-3 then
-                                    headDot = (fwdX * other.forward.x + fwdZ * other.forward.z) / ofl
-                                end
-                            end
-                            local headOn = sameTeam and headDot < -0.25
-                            -- Head-on friendly vehicles both steer to their own RIGHT (-turn) so they pass cleanly port-to-port.
-                            local sign = headOn and -1.0 or (lat >= 0 and 1.0 or -1.0)
-                            bestBias = sign * math.clamp((11.0 - gap) / 7.5, 0.25, 1.00)
-                            if gap < 9.0 and math.abs(lat) < 4.0 then
-                                local otherAlong = ovx * fwdX + ovz * fwdZ
-                                local otherBacking = sameTeam and headDot > 0.25 and otherAlong < -0.3
-                                local stationary = otherSpd < 0.8
-                                local yieldBack = sameTeam and (
-                                    (headOn and gap < 4.5 and (v.id or 0) > (other.id or 0))
-                                    or (gap < 3.0 and (stationary or otherBacking))
-                                )
-                                blocker = {
-                                    pos = other.position,
-                                    gap = gap,
-                                    friendly = sameTeam,
-                                    stationary = stationary,
-                                    headOn = headOn,
-                                    otherBacking = otherBacking,
-                                    yieldBack = yieldBack,
-                                    turnAway = sign,
-                                }
-                            end
-                        end
-                    end
-                end
-            end
+        bestBias, minGap, blocker = checkNearbyHull(v, fwdX, fwdZ, rx, rz, selfHalf, teamId, other, false, bestBias, minGap, blocker)
+    end
+    if Vehicles.Wrecks then
+        for _, wreck in ipairs(Vehicles.Wrecks()) do
+            bestBias, minGap, blocker = checkNearbyHull(v, fwdX, fwdZ, rx, rz, selfHalf, teamId, wreck, true, bestBias, minGap, blocker)
         end
     end
     return bestBias, minGap, blocker
@@ -1350,7 +1423,8 @@ local function drive(bot, deltaTime, alive)
     -- An armoured vehicle's main gun (Combat/TankGun): with a target the tank stands and fights (not counted as stuck).
     if v and v.armour and bot.player.inVehicle then
         local gunStart = Perf.Start()
-        local stop, turn, target = TankGun.Update(bot, v, alive, deltaTime)
+        local holdIdleAim = VehicleRepair.IsRepairing and VehicleRepair.IsRepairing(v.id) or false
+        local stop, turn, target = TankGun.Update(bot, v, alive, deltaTime, false, false, holdIdleAim)
         Perf.Stop("tankGun", gunStart) -- (TEST PERF: inside "driving")
         -- Outside the combat area the gun fires on the move: stopping there to fight gets the crew killed as deserters.
         if bot.bounds and bot.bounds.outside then
@@ -1372,9 +1446,11 @@ local function drive(bot, deltaTime, alive)
         -- Vehicle self-repair & defensive smoke/quick-repair (land armour only, never while swimming offshore).
         local onLandArmour = not (d.watercraft and not d.ashore)
         if onLandArmour and VehicleRepair.UpdateGround(bot, v, d, deltaTime, d.fighting, bot.bounds and bot.bounds.outside) then
-            if bot.action.selfRepair then
+            if bot.action.selfRepair or (VehicleRepair.IsRepairing and VehicleRepair.IsRepairing(v.id)) then
                 d.calPhase = 0
-                bot.move.forward, bot.move.turn, bot.move.strafe = 0.0, 0.0, 0.0
+                bot.move.forward = 0.0
+                bot.move.turn = 0.0
+                bot.move.strafe = 0.0
             else
                 applySteering(bot, d, v, deltaTime)
             end
@@ -2037,7 +2113,7 @@ local function drive(bot, deltaTime, alive)
     -- Fast steep-slope traction-stall detector: if pitched past climbable grade (>20 deg wheeled / >24.5 deg tracked)
     -- with speed collapsed < 1.4 m/s for 0.55 s, trigger contour-aligned K-turn immediately instead of grinding 2 s!
     local fwdPitchY = forward.y / math.max(fwdLength, 1e-3)
-    local stallPitchLimit = d.tracked and 0.42 or 0.35
+    local stallPitchLimit = d.tracked and 0.34 or 0.30
     if not sailing and not parked and d.reverseTimer <= 0 and d.pivotTimer <= 0 and (d.calPhase or 0) == 0
         and fwdPitchY > stallPitchLimit and (d.speed or 0) < 1.4 and goalDistance > 8 then
         d.slopeStallTimer = (d.slopeStallTimer or 0.0) + deltaTime
@@ -2066,7 +2142,7 @@ local function drive(bot, deltaTime, alive)
             end
             d.blockedWait = 0.0
             -- (Diagnostics: what holds it - rays ahead low and high, and the ground 4 m ahead; driveBlock_* stats.)
-            local pitchThresh = d.tracked and 0.34 or 0.28
+            local pitchThresh = d.tracked and STEEP_TRACKED_PITCH or STEEP_WHEELED_PITCH
             local steepStall = (forward.y / math.max(fwdLength, 1e-3)) > pitchThresh
             if fwdLength > 1e-3 then
                 local diagOff = math.max(2.5, hullProbeSpec(d))
@@ -2078,7 +2154,7 @@ local function drive(bot, deltaTime, alive)
                 local top = vector.create(position.x + fwdX * groundOff, position.y + 4, position.z + fwdZ * groundOff)
                 local ground = RaycastManager:Raycast(top, vector.create(top.x, top.y - 8, top.z), PROBE_FLAGS)
                 local step = ground and ground.position.y - position.y or nil
-                if step and step > (d.tracked and 2.1 or 1.65) then
+                if step and (step > (d.tracked and 2.1 or 1.65) or (not high and step > (d.tracked and STEEP_TRACKED_STEP or STEEP_WHEELED_STEP))) then
                     steepStall = true
                 end
                 local kind = high and "wall" or low and "low" or step and step > 1 and "step" or step and step < -2 and "drop" or "clear"
@@ -2124,7 +2200,7 @@ local function drive(bot, deltaTime, alive)
                         d.reverseTurn = (gL.position.y < gR.position.y) and 1.0 or -1.0
                     end
                 end
-                if d.reverseCount >= 1 and math.abs(scoreL - scoreR) < 4.5 then
+                if d.reverseCount >= 1 and not steepStall and math.abs(scoreL - scoreR) < 4.5 then
                     d.reverseTurn = -d.reverseTurn -- alternate side only when the opposite side isn't tightly blocked
                 end
             end
@@ -2360,7 +2436,8 @@ local function drive(bot, deltaTime, alive)
             or (math.abs(error) < 0.32 and 1.0 or math.abs(error) < 0.85 and 0.62 or 0.35)
         if not sailing then
             if d.tracked and math.abs(error) > 1.30 then
-                throttle = 0.0 -- tracked in-place pivot for sharp >75 deg turns
+                local onSlope = math.abs(forward.y / math.max(fwdLength, 1e-3)) > 0.16
+                throttle = (onSlope and not (obsHit and centerClear < 2.2)) and SLOPE_PIVOT_MIN_THROTTLE or 0.0
             elseif obsHit and (centerClear < 2.8 or minClear < 1.5) then
                 throttle = math.min(throttle, d.tracked and 0.24 or 0.34)
             elseif obsHit and (centerClear < 5.0 or minClear < 3.2) then
