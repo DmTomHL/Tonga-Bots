@@ -10,8 +10,20 @@ local Vehicles = {}
 local REFRESH = 0.25
 local TRAIL_SECONDS = 120
 local MINE_SECONDS = 600
+local ABANDONED_WAIT = 5.0 -- s an empty vehicle stands before marking a temporary NavMesh obstacle
+local WRECK_TTL = 35.0 -- s to keep marking a destroyed ground hull's footprint while the wreck lingers
+local MAX_WRECKS = 32
+local OBSTACLE_TTL = 4.0 -- s NavMesh:MarkObstacle lifetime (renewed every 2 s, clears within 4 s of moving)
+local OBSTACLE_INSET = 0.6 -- m inset from half-width matching parked obstacle margin
+local WRECK_OBSTACLE_ARMOUR_RADIUS = 1.0 -- m compact center obstacle radius for destroyed armour wrecks
+local WRECK_OBSTACLE_LIGHT_RADIUS = 0.65 -- m compact center obstacle radius for destroyed light wrecks
+local WRECK_LIVE_CLEARANCE_SQ = 100.0 -- m^2 (10 m) skip wreck NavMesh mark while a live crewed vehicle sits nearby
+local ARMOUR_FOOTPRINT_LEN = 7.0
+local ARMOUR_FOOTPRINT_WID = 3.4
+local LIGHT_FOOTPRINT_LEN = 4.5
+local LIGHT_FOOTPRINT_WID = 2.2
 
-local list = {}       -- { id, entity, position, forward, velocity (flat x/z), armour, crewTeam, type }
+local list = {}       -- { id, entity, position, forward, velocity (flat x/z), armour, groundHull, crewTeam, type }
 local byId = {}
 local timer = 0.0
 local trailTimer = 0.0
@@ -22,7 +34,9 @@ local mines = {}      -- { owner (name), team, position, at, passed }
 local DISCOVER = 6.0
 local discoverTimer = 0.0
 local known = {}      -- VehicleEntity handles
-local parked = {}     -- id -> { x, z, since }: empty vehicles and since when they stand (blockParked)
+local parked = {}     -- id -> { x, z, since }: stationary vehicles and since when they stand (blockParked)
+local wrecks = {}     -- { id, position, forward, armour, type, expiresAt }: recently destroyed ground hulls
+local wrecksById = {} -- id -> wreck entry
 -- Placed Recon spawn beacons (a vehicle with a mobile spawn), kept out of `list` so no bot drives or shoots them.
 -- { id, entity, position, creator (player or nil) }.
 local beacons = {}
@@ -43,14 +57,78 @@ end
 Vehicles.IsPlane = isPlane -- (Airborne's plane check too)
 
 function Vehicles.Reset()
-    list, byId, trail, mines, known, parked, beacons, placedBeacons, planes = {}, {}, {}, {}, {}, {}, {}, {}, {}
+    list, byId, trail, mines, known, parked, wrecks, wrecksById, beacons, placedBeacons, planes = {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
     seenTypes = {}
+    groundHullCache, airplaneCache = {}, {}
     timer, trailTimer, discoverTimer = 0.0, 0.0, 0.0
 end
 
 local function isArmour(controllableType)
     local lower = controllableType and controllableType:lower() or ""
     return lower:find("/veh_tank_", 1, true) ~= nil or lower:find("/veh_armoredcar_", 1, true) ~= nil
+end
+
+local groundHullCache = {}
+local airplaneCache = {}
+
+local function isGroundHull(controllableType)
+    if not controllableType then
+        return false
+    end
+    local cached = groundHullCache[controllableType]
+    if cached ~= nil then
+        return cached
+    end
+    local lower = controllableType:lower()
+    local res = lower:find("/veh_tank_", 1, true) ~= nil
+        or lower:find("/veh_armoredcar_", 1, true) ~= nil
+        or lower:find("/veh_halftrack_", 1, true) ~= nil
+        or lower:find("/veh_transport_", 1, true) ~= nil
+    groundHullCache[controllableType] = res
+    return res
+end
+
+local function isAirplane(controllableType)
+    if not controllableType then
+        return false
+    end
+    local cached = airplaneCache[controllableType]
+    if cached ~= nil then
+        return cached
+    end
+    local res = controllableType:lower():find("/veh_airplane_", 1, true) ~= nil
+    airplaneCache[controllableType] = res
+    return res
+end
+
+local function recordWreck(id, pos, fwd, armour, vtype, now)
+    if not pos then
+        return
+    end
+    local existing = wrecksById[id]
+    if existing then
+        existing.position = pos
+        existing.forward = fwd or existing.forward
+        existing.expiresAt = now + WRECK_TTL
+        return
+    end
+    if #wrecks >= MAX_WRECKS then
+        local oldest = table.remove(wrecks, 1)
+        if oldest then
+            wrecksById[oldest.id] = nil
+        end
+    end
+    local w = {
+        id = id,
+        position = pos,
+        forward = fwd or vector.create(0, 0, 1),
+        armour = armour == true,
+        type = vtype or "?",
+        expiresAt = now + WRECK_TTL,
+    }
+    table.insert(wrecks, w)
+    wrecksById[id] = w
+    Stats.Add("wrecksTracked")
 end
 
 local function refresh(deltaTime)
@@ -86,10 +164,13 @@ local function refresh(deltaTime)
                 end
             end
             local entry = { id = id, entity = vehicle, position = position, forward = transform.forward, armour = false,
+                groundHull = false, airplane = false, everCrewed = crewTeam ~= 0,
+                health = vehicle.health, maxHealth = vehicle.maxHealth,
                 crewTeam = crewTeam, velocityX = 0.0, velocityZ = 0.0, at = now }
             local old = byId[id]
             if old then
-                entry.armour, entry.type = old.armour, old.type
+                entry.armour, entry.groundHull, entry.airplane, entry.type = old.armour, old.groundHull, old.airplane, old.type
+                entry.everCrewed = old.everCrewed or crewTeam ~= 0
                 local dt = now - old.at
                 if dt > 1e-3 then
                     local vx, vz = (position.x - old.position.x) / dt, (position.z - old.position.z) / dt
@@ -101,6 +182,8 @@ local function refresh(deltaTime)
             else
                 entry.type = vehicle.controllableType or "?"
                 entry.armour = isArmour(entry.type)
+                entry.groundHull = isGroundHull(entry.type)
+                entry.airplane = isAirplane(entry.type)
                 -- (Each type once a level; built emplacements show up here as stationary guns.)
                 if not seenTypes[entry.type] then
                     seenTypes[entry.type] = true
@@ -108,8 +191,29 @@ local function refresh(deltaTime)
                         position.z, vehicle.entryCount))
                 end
             end
-            table.insert(fresh, entry)
-            freshById[id] = entry
+            if entry.groundHull and entry.health and entry.health <= 0 then
+                recordWreck(id, position, transform.forward, entry.armour, entry.type, now)
+            else
+                table.insert(fresh, entry)
+                freshById[id] = entry
+            end
+        end
+    end
+    -- Detect recently destroyed ground hulls that left the active entity list so bots avoid the lingering wreck.
+    for id, old in pairs(byId) do
+        if not freshById[id] and old.groundHull then
+            local damaged = old.health and old.maxHealth and old.maxHealth > 0 and old.health < old.maxHealth - 1.0
+            local moved = (old.velocityX * old.velocityX + old.velocityZ * old.velocityZ) > 0.25
+            if old.everCrewed or damaged or moved then
+                recordWreck(id, old.position, old.forward, old.armour, old.type, now)
+            end
+        end
+    end
+    for i = #wrecks, 1, -1 do
+        local w = wrecks[i]
+        if now >= w.expiresAt or freshById[w.id] then
+            wrecksById[w.id] = nil
+            table.remove(wrecks, i)
         end
     end
     -- A beacon gone since the last read: log why (deploys left, whether its placer is alive).
@@ -186,32 +290,61 @@ local function sampleTrail()
     end
 end
 
--- The navmesh doesn't know parked vehicles: an empty one standing 5 s gets its footprint (tank 7 x 3.4 m, else 4.5 x 2.2)
--- marked an obstacle for 4 s, renewed every 2 s, so it frees its cells within 4 s of driving off.
+local function markHullObstacle(pos, fwd, armour)
+    local length = armour and ARMOUR_FOOTPRINT_LEN or LIGHT_FOOTPRINT_LEN
+    local width = armour and ARMOUR_FOOTPRINT_WID or LIGHT_FOOTPRINT_WID
+    local fx = fwd and fwd.x or 0.0
+    local fz = fwd and fwd.z or 1.0
+    local fl = math.max(math.sqrt(fx * fx + fz * fz), 1e-3)
+    fx, fz = fx / fl, fz / fl
+    local radius = math.max(0.5, width * 0.5 - OBSTACLE_INSET)
+    local circles = math.max(1, math.ceil(length / width))
+    for c = 0, circles - 1 do
+        local along = circles > 1 and -0.5 * (length - width) + (length - width) * c / (circles - 1) or 0.0
+        NavMesh:MarkObstacle(vector.create(pos.x + fx * along, pos.y, pos.z + fz * along), radius, OBSTACLE_TTL)
+    end
+end
+
+local function nearLiveCrewedVehicle(pos)
+    for _, v in ipairs(list) do
+        if v.crewTeam ~= 0 and v.position and math.abs(v.position.y - pos.y) < 4.0 then
+            local dx = v.position.x - pos.x
+            local dz = v.position.z - pos.z
+            if dx * dx + dz * dz < WRECK_LIVE_CLEARANCE_SQ then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+-- The navmesh does not know dynamic vehicles or wrecks: mark abandoned empty vehicles (after ABANDONED_WAIT s) and
+-- lingering destroyed wrecks (compact center mark only when no live crewed vehicle sits within 10 m, so live tanks
+-- never poison their own NavMesh start cell).
 local function blockParked()
     local seen = {}
+    local now = Clock.now
     for _, v in ipairs(list) do
-        if v.crewTeam == 0 then
+        if v.crewTeam == 0 and not v.airplane then
             local state = parked[v.id]
             if not state or (state.x - v.position.x) ^ 2 + (state.z - v.position.z) ^ 2 > 0.25 then
-                state = { x = v.position.x, z = v.position.z, since = Clock.now }
+                state = { x = v.position.x, z = v.position.z, since = now }
             end
             seen[v.id] = state
-            if Clock.now - state.since >= 5 then
-                local length, width = v.armour and 7.0 or 4.5, v.armour and 3.4 or 2.2
-                local fx, fz = v.forward.x, v.forward.z
-                local fl = math.max(math.sqrt(fx * fx + fz * fz), 1e-3)
-                fx, fz = fx / fl, fz / fl
-                local circles = math.max(1, math.ceil(length / width))
-                for c = 0, circles - 1 do
-                    local along = circles > 1 and -0.5 * (length - width) + (length - width) * c / (circles - 1) or 0
-                    NavMesh:MarkObstacle(vector.create(v.position.x + fx * along, v.position.y, v.position.z + fz * along), width * 0.5 - 0.6, 4.0)
-                end
+            if now - state.since >= ABANDONED_WAIT then
+                markHullObstacle(v.position, v.forward, v.armour)
                 Stats.Add("parkedVehicleBlocks")
             end
         end
     end
     parked = seen
+    for _, w in ipairs(wrecks) do
+        if now < w.expiresAt and not nearLiveCrewedVehicle(w.position) then
+            local radius = w.armour and WRECK_OBSTACLE_ARMOUR_RADIUS or WRECK_OBSTACLE_LIGHT_RADIUS
+            NavMesh:MarkObstacle(w.position, radius, OBSTACLE_TTL)
+            Stats.Add("wreckVehicleBlocks")
+        end
+    end
 end
 
 -- Once per tick.
@@ -248,6 +381,10 @@ end
 
 function Vehicles.Planes()
     return planes
+end
+
+function Vehicles.Wrecks()
+    return wrecks
 end
 
 function Vehicles.NotePlacedBeacon(team, position)
