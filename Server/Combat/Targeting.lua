@@ -13,6 +13,9 @@ local Perception = require('Perception')
 local Aiming = require('Aiming')
 
 local Targeting = {}
+
+local HEAD_PEEK_RANGE = 80 -- m max range for head-only peek fallback behind cover
+local GUN_POST_HEAD_PEEK_RANGE = 115 -- m max range for head-only peek fallback on open emplacements
 local headSample = 0 -- (the sightHeadOnly sample count)
 
 local ENGAGE_RANGE = 100.0     -- metres
@@ -147,8 +150,9 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
                     Stats.Add("sightHeadOnly")
                 end
             end
-            -- Only its head shows over cover, clear of sight and fire, within 80 m: seen, aimed at the head.
-            if candidate.distance < 80 then
+            -- Only its head shows over cover (or gun shield on a stationary emplacement): seen, aimed at the head.
+            local headRange = soldier.onGunPost and GUN_POST_HEAD_PEEK_RANGE or HEAD_PEEK_RANGE
+            if candidate.distance < headRange then
                 local head = soldier.position + vector.create(0, Perception.EyeHeight(soldier.pose), 0)
                 if not Perception.IsSightBlocked(me.eye, head) and not Perception.IsSmokeBetween(me.eye, head)
                     and Perception.TraceLineOfFire(me.eye, head, alive, me.id, me.team, soldier.id) == "none" then

@@ -4,9 +4,32 @@
 local Clock = require('../Clock')
 local Log = require('../Log')
 local Stats = require('../Stats')
+local Vehicles = require('../Vehicles')
 
 local Perception = {}
 local capsuleSample = 0 -- (the fireCapsule stat sample count)
+local EXPOSED_POS_MAX_DRIFT = 3.0 -- m max drift between soldier transform and emplacement origin
+local exposedPostCache = {} -- controllableType -> boolean
+
+local function isExposedEmplacement(controllableType)
+    if not controllableType then
+        return false
+    end
+    local cached = exposedPostCache[controllableType]
+    if cached ~= nil then
+        return cached
+    end
+    local lower = controllableType:lower()
+    local res = lower:find("/veh_stationary_", 1, true) ~= nil or lower:find("/veh_towable_", 1, true) ~= nil
+    exposedPostCache[controllableType] = res
+    return res
+end
+
+local function flatDistSq(a, b)
+    local dx = a.x - b.x
+    local dz = a.z - b.z
+    return dx * dx + dz * dz
+end
 
 -- Enemies a team's bots have in sight (the game's spotting marks them for the whole team): enemy id -> { team, position,
 -- at }. A defender watches the nearest one instead of the attackers' HQ (Conquest's threat).
@@ -108,6 +131,7 @@ end
 
 function Perception.ResetLast()
     lastEntry = {}
+    exposedPostCache = {}
 end
 
 -- Live smoke clouds this snapshot (the game's own concealment cylinders); sight asks about smoke only while any are up.
@@ -137,11 +161,49 @@ function Perception.Snapshot()
     end
     smokeUp = #volumes > 0
     smokeVolumes = volumes
-    -- Nobody in a vehicle (a seat's soldier transform can be far off); armour is fought from its own list (TankGun).
+    -- Map players currently manning open stationary/towable emplacements so bots can engage them directly.
+    -- Enclosed vehicles (tanks, planes, transports) stay excluded because their soldiers are armored or offset.
+    local gunPostByPlayer = nil
+    if Vehicles and Vehicles.List then
+        for _, v in ipairs(Vehicles.List()) do
+            if v.crewTeam ~= 0 and isExposedEmplacement(v.type) and v.entity and v.entity.isValid then
+                local gunner = v.entity:GetPlayerInEntry(0)
+                if gunner and gunner.id then
+                    gunPostByPlayer = gunPostByPlayer or {}
+                    gunPostByPlayer[gunner.id] = v
+                end
+            end
+        end
+    end
     local alive, downed = {}, {}
+    local driftSq = EXPOSED_POS_MAX_DRIFT * EXPOSED_POS_MAX_DRIFT
     for _, entry in ipairs(all) do
         if not entry.inVehicle then
             table.insert(entry.manDown and downed or alive, entry)
+        elseif not entry.manDown and gunPostByPlayer and gunPostByPlayer[entry.id] then
+            local post = gunPostByPlayer[entry.id]
+            local safePos = post.position
+            if entry.position and flatDistSq(entry.position, post.position) <= driftSq then
+                safePos = entry.position
+            elseif entry.player and entry.player.seatTransform and entry.player.seatTransform.trans
+                and flatDistSq(entry.player.seatTransform.trans, post.position) <= driftSq then
+                safePos = entry.player.seatTransform.trans
+            end
+            table.insert(alive, {
+                id = entry.id,
+                team = entry.team,
+                player = entry.player,
+                soldier = entry.soldier,
+                position = safePos,
+                pose = entry.pose,
+                fwdX = entry.fwdX or 0,
+                fwdZ = entry.fwdZ or 1,
+                loaded = entry.loaded,
+                firingId = entry.firingId,
+                manDown = false,
+                inVehicle = false,
+                onGunPost = true,
+            })
         end
         lastEntry[entry.id] = entry
     end
