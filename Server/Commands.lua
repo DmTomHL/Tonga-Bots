@@ -5,6 +5,7 @@
 local Config = require('../Shared/Config')
 local Log = require('Log')
 local Report = require('Report')
+local Reinforcements = require('Objectives/Reinforcements')
 
 local Commands = {}
 
@@ -91,7 +92,7 @@ local function isAdmin(player)
 end
 
 local commands = {}
-local adminOnly = { set = true, reset = true, add = true, kickall = true }
+local adminOnly = { set = true, reset = true, add = true, kickall = true, callin = true }
 
 function commands.report(player, args)
     Report.Save(player, args)
@@ -99,6 +100,10 @@ end
 
 function commands.perf(player)
     Report.Perf(player)
+end
+
+function commands.callin(player, args)
+    reply(player, Reinforcements.Command(player, args))
 end
 
 function commands.settings(player)
@@ -176,7 +181,7 @@ end
 function commands.help(player)
     reply(player, PREFIX .. " report <what happened> | perf | settings")
     if isAdmin(player) then
-        reply(player, PREFIX .. " set <setting> <value> | reset <setting|all> | add <count> [team] | kickall")
+        reply(player, PREFIX .. " set <setting> <value> | reset <setting|all> | add <count> [team] | kickall | callin [supply|smoke|arty|vehicle|v1]")
     end
 end
 

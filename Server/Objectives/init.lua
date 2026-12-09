@@ -21,6 +21,7 @@ local Fortify = require('Fortify')
 local FinalStand = require('FinalStand')
 local SquadLead = require('SquadLead')
 local Sectors = require('Sectors')
+local Reinforcements = require('Reinforcements')
 
 local Objectives = {}
 
@@ -35,6 +36,7 @@ function Objectives.OnLevelLoaded()
     Outpost.Reset()
     Fortify.Reset()
     FinalStand.Reset()
+    Reinforcements.Reset()
 end
 
 -- Frontlines' end phase plays as Rush: the team that may arm the objectives attacks them (Mcoms.ArmingTeam).
@@ -118,6 +120,7 @@ function Objectives.BeginTick(bots, deltaTime, alive)
     if not plantMode then -- (the flag director: Conquest and the sector modes)
         Director.Update(bots, deltaTime, alive)
     end
+    Reinforcements.Update(bots, deltaTime, alive)
 end
 
 -- Before combat: the retreat check and the flag choice. Returns where the bot heads (Targeting hears gunfire toward it
