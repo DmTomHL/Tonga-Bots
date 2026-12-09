@@ -37,12 +37,14 @@ local BUILD_IGNORE_RANGE = 40.0 -- an enemy in view nearer than this: the builde
 local GLANCE_EVERY = 6.0
 local GLANCE_TIME = 1.0
 local JOB_TIMEOUT = 45.0      -- a builder not building at its station this long after the job: released
-local UNREACHED_JOB_TIMEOUT = 18.0 -- s before releasing a fortify job the builder still has not reached
+local UNREACHED_JOB_TIMEOUT = 18.0 -- s before releasing a fortify job the builder still has not reached ...
+local UNREACHED_PER_METRE = 0.2 -- ... plus this per metre of the walk there (a 150 m job gets 48 s)
 local RELEASE_TIME = 60.0     -- ... and not given that station again for this long
 local FORTIFY_FLOOR_DY = 2.5 -- m vertical offset treated as a different floor when assigning builders
 local FORTIFY_FLOOR_PENALTY = 35.0 -- m extra assignment cost for cross-floor fortification pieces
 local FORTIFY_MAX_DY = 5.0 -- m maximum vertical offset to assign a non-station fortification piece
-local NAV_FAIL_ABORT = 2 -- consecutive nav failures before abandoning an unreached fortify job
+local FORTIFY_FLOOR_RANGE = 25.0 -- m: the floor rules only apply this close (further away a height gap is a slope)
+local NAV_FAIL_ABORT = 2 -- nav failures since the job started before abandoning an unreached fortify job
 
 local stations = {}   -- { entity, key (flag), category, restriction, distance }
 local wirePieces = {} -- { entity, pos } for proactive NavMesh obstacle marking while constructed
@@ -246,7 +248,7 @@ local function assign(alive, botsById)
             local specialized = s.entity.reconstructionType == 1
             for index, entry in ipairs(candidates) do
                 local d = flat(entry.position, at)
-                local dy = math.abs(entry.position.y - at.y)
+                local dy = d < FORTIFY_FLOOR_RANGE and math.abs(entry.position.y - at.y) or 0.0
                 local old = previous[entry.id]
                 local keeping = old and old.station.entity.uniqueId == id
                 local floorOk = keeping or not s.fort or dy <= FORTIFY_MAX_DY
@@ -267,7 +269,7 @@ local function assign(alive, botsById)
                 table.remove(candidates, bestIndex)
                 local old = previous[best.id]
                 -- (Matched by the station's id: each scan makes new entries.)
-                local timeout = (old and old.reached) and JOB_TIMEOUT or UNREACHED_JOB_TIMEOUT
+                local timeout = old and (old.reached and JOB_TIMEOUT or old.reachTimeout) or UNREACHED_JOB_TIMEOUT
                 if old and old.station.entity.uniqueId == id and not old.gainAt and Clock.now - old.since > timeout then
                     -- No build hit yet (stuck or busy): someone else; this bot is barred from it for RELEASE_TIME.
                     released[best.id] = released[best.id] or {}
@@ -279,7 +281,8 @@ local function assign(alive, botsById)
                     old.station = s
                     jobs[best.id] = old
                 else
-                    jobs[best.id] = { station = s, at = at, since = Clock.now }
+                    jobs[best.id] = { station = s, at = at, since = Clock.now,
+                        reachTimeout = UNREACHED_JOB_TIMEOUT + flat(best.position, at) * UNREACHED_PER_METRE }
                     Stats.Add(s.fort and "fortifyFortJobs" or "fortifyJobs")
                     if specialized then
                         Stats.Add("fortifyEmplacementJobs")
@@ -370,7 +373,12 @@ function Fortify.Move(bot, transform, deltaTime)
         end
     end
     if d > 0.6 and not (near and job.lineClear) then
-        if not job.reached and bot.nav and (bot.nav.failed or 0) >= NAV_FAIL_ABORT then
+        -- Failures counted from this job's start: nav.failed carries over from earlier goals (and drops on a path).
+        local failed = bot.nav and bot.nav.failed or 0
+        if not job.navFailBase or failed < job.navFailBase then
+            job.navFailBase = failed
+        end
+        if not job.reached and failed - job.navFailBase >= NAV_FAIL_ABORT then
             local id = piece.uniqueId
             released[bot.player.id] = released[bot.player.id] or {}
             released[bot.player.id][id] = Clock.now + RELEASE_TIME
