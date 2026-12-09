@@ -51,6 +51,24 @@ local aliveTeamEntries = {}     -- teamId -> { { id, x, y, z }, ... } built in U
 local squadCorridors = {}       -- "team:squad" -> { at = number, goal = vec, path = { vec, ... } }
 local dangerSpots = {}          -- teamId -> { next = int, list = { { x, z, at, w }, ... } }
 
+-- Sparse 2D Modular Tactical Influence Grid (Dave Mark, Game AI Pro 2 Ch. 30):
+-- Coarse 12 m cells keyed by integer (cx * 65536 + cz) with 3x3 kernel stamping and lazy exponential decay.
+-- Three decoupled atomic layers per team: friendly crowd density (2 Hz), enemy threat/deaths (half-life ~22 s),
+-- and dynamic stuck/choke hotspots (half-life ~38 s).
+local INF_CELL = 12.0
+local INV_INF_CELL = 1.0 / INF_CELL
+local INF_CROWD_PERIOD = 0.50
+local INF_THREAT_LAMBDA = 0.032 -- ln(2) / ~21.7 s
+local INF_CHOKE_LAMBDA = 0.018 -- ln(2) / ~38.5 s
+local INF_MAX_VALUE = 6.0
+local infCrowd = {} -- teamId -> { [cellKey] = val }
+local infCrowdAt = -1e9
+local infThreat = {} -- teamId -> { [cellKey] = { v = num, t = num } }
+local infChoke = {} -- teamId -> { [cellKey] = { v = num, t = num } }
+local INF_KERNEL_DX = { 0, -1, 1, 0, 0, -1, -1, 1, 1 }
+local INF_KERNEL_DZ = { 0, 0, 0, -1, 1, -1, 1, -1, 1 }
+local INF_KERNEL_W = { 1.0, 0.40, 0.40, 0.40, 0.40, 0.20, 0.20, 0.20, 0.20 }
+
 local function clamp(x, lo, hi)
     if x < lo then return lo end
     if x > hi then return hi end
@@ -136,6 +154,10 @@ function LocalNav.Reset()
     aliveTeamEntries = {}
     squadCorridors = {}
     dangerSpots = {}
+    infCrowd = {}
+    infCrowdAt = -1e9
+    infThreat = {}
+    infChoke = {}
     wireSpots = {}
     wireNext = 1
 end
@@ -206,6 +228,65 @@ function LocalNav.WireAvoidSteer(feet, dx, dz)
     return nx / nl, nz / nl, true
 end
 
+local function stampLazyLayer(layersByTeam, team, x, z, weight, lambda, maxVal)
+    if not team then
+        return
+    end
+    local grid = layersByTeam[team]
+    if not grid then
+        grid = {}
+        layersByTeam[team] = grid
+    end
+    local now = Clock.now
+    local cx = math.floor(x * INV_INF_CELL)
+    local cz = math.floor(z * INV_INF_CELL)
+    local w = weight or 1.0
+    for i = 1, 9 do
+        local key = (cx + INF_KERNEL_DX[i]) * GRID_STRIDE + (cz + INF_KERNEL_DZ[i])
+        local add = w * INF_KERNEL_W[i]
+        local cell = grid[key]
+        if cell then
+            local age = now - cell.t
+            local prev = age > 0 and (cell.v * math.exp(-lambda * age)) or cell.v
+            cell.v = math.min(maxVal, prev + add)
+            cell.t = now
+        else
+            grid[key] = { v = math.min(maxVal, add), t = now }
+        end
+    end
+end
+
+local function sampleLazyLayer(layersByTeam, team, x, z, lambda)
+    local grid = team and layersByTeam[team]
+    if not grid then
+        return 0.0
+    end
+    local key = math.floor(x * INV_INF_CELL) * GRID_STRIDE + math.floor(z * INV_INF_CELL)
+    local cell = grid[key]
+    if not cell then
+        return 0.0
+    end
+    local age = Clock.now - cell.t
+    if age < 0 then
+        return cell.v
+    end
+    local val = cell.v * math.exp(-lambda * age)
+    if val < 0.02 then
+        grid[key] = nil
+        return 0.0
+    end
+    return val
+end
+
+local function sampleCrowdLayer(team, x, z)
+    local grid = team and infCrowd[team]
+    if not grid then
+        return 0.0
+    end
+    local key = math.floor(x * INV_INF_CELL) * GRID_STRIDE + math.floor(z * INV_INF_CELL)
+    return grid[key] or 0.0
+end
+
 -- Ephemeral runtime memory of recent bot deaths & choke long-stucks (100% online, zero pre-baked waypoints).
 -- Online flanking uses this to steer squads around active meat-grinders on any map.
 function LocalNav.NoteDangerSpot(team, pos, weight)
@@ -220,6 +301,36 @@ function LocalNav.NoteDangerSpot(team, pos, weight)
     local idx = rec.next
     rec.list[idx] = { x = pos.x, z = pos.z, at = Clock.now, w = weight or 1.0 }
     rec.next = (idx % DANGER_CAP) + 1
+    stampLazyLayer(infThreat, team, pos.x, pos.z, weight or 1.0, INF_THREAT_LAMBDA, INF_MAX_VALUE)
+end
+
+-- Records a repeated stuck pocket or chokepoint into the sparse tactical influence grid so teammates detour around it.
+function LocalNav.NoteChokeSpot(team, pos, weight)
+    if not team or not pos then
+        return
+    end
+    stampLazyLayer(infChoke, team, pos.x, pos.z, weight or 1.0, INF_CHOKE_LAMBDA, INF_MAX_VALUE)
+end
+
+-- Samples combined tactical pressure (friendly crowd + enemy threat + stuck chokes) along 3 points of a corridor (O(3)).
+function LocalNav.CorridorPressure(team, ax, az, bx, bz)
+    if not team then
+        return 0.0, 0.0, 0.0, 0.0
+    end
+    local crowdSum, threatSum, chokeSum = 0.0, 0.0, 0.0
+    for k = 1, 3 do
+        local t = k * 0.25
+        local px = ax + (bx - ax) * t
+        local pz = az + (bz - az) * t
+        crowdSum += sampleCrowdLayer(team, px, pz)
+        threatSum += sampleLazyLayer(infThreat, team, px, pz, INF_THREAT_LAMBDA)
+        chokeSum += sampleLazyLayer(infChoke, team, px, pz, INF_CHOKE_LAMBDA)
+    end
+    local crowd = crowdSum / 3.0
+    local threat = threatSum / 3.0
+    local choke = chokeSum / 3.0
+    local total = crowd * 0.65 + threat * 1.9 + choke * 1.5
+    return total, crowd, threat, choke
 end
 
 -- Decaying danger heat at (x, z) within `radius` metres for `team` (O(32) scalar loop, called only on flank picks).
@@ -293,7 +404,7 @@ function LocalNav.PickOnlineFlank(bot, feet, goalPos, team, avgFlagSpacing, allo
     local dx = goalPos.x - feet.x
     local dz = goalPos.z - feet.z
     local dist = math.sqrt(dx * dx + dz * dz)
-    local minDist = allowShort and 42.0 or 68.0
+    local minDist = allowShort and 36.0 or 64.0
     if dist <= minDist then
         return nil
     end
@@ -302,7 +413,7 @@ function LocalNav.PickOnlineFlank(bot, feet, goalPos, team, avgFlagSpacing, allo
     local squadId = (bot and bot.player and bot.player.squadId) or 0
     local myId = (bot and bot.player and bot.player.id) or nil
     local side = squadId > 0 and ((squadId % 2 == 0) and 1 or -1) or (math.random() < 0.5 and -1 or 1)
-    local latBase = clamp(dist * 0.24 * (0.80 + 0.20 * mapScale), 13.0, 34.0 * mapScale)
+    local latBase = clamp(dist * 0.25 * (0.80 + 0.20 * mapScale), 12.0, 34.0 * mapScale)
     local jitter = 0.82 + math.random() * 0.34
     local snapMax = 15.5
     local midY = (feet.y + goalPos.y) * 0.5 + 2.0
@@ -316,11 +427,11 @@ function LocalNav.PickOnlineFlank(bot, feet, goalPos, team, avgFlagSpacing, allo
         if probe == 1 then
             pSide, pLat, pFrac = side, latBase * jitter, 0.44
         elseif probe == 2 then
-            -- Fallback 1: shallower alternate-depth lane (clears tight mountain/subway walls)
-            pSide, pLat, pFrac = side, latBase * 0.61 * jitter, 0.59
+            -- Fallback 1: opposite flank lane first when bypassing a packed corridor/kill-zone/choke.
+            pSide, pLat, pFrac = -side, latBase * 0.90 * jitter, 0.46
         else
-            -- Fallback 2: opposite flank lane (bypasses blocked side, kill-zone, or friendly traffic jam)
-            pSide, pLat, pFrac = -side, latBase * 0.85 * jitter, 0.44
+            -- Fallback 2: shallower alternate-depth lane (clears tight mountain/subway walls).
+            pSide, pLat, pFrac = side, latBase * 0.61 * jitter, 0.60
         end
 
         local out = pLat * pSide
@@ -341,11 +452,17 @@ function LocalNav.PickOnlineFlank(bot, feet, goalPos, team, avgFlagSpacing, allo
                     local heat = LocalNav.DangerHeat(team, onMesh.x, onMesh.z, dangerR) + midHeat * 0.65
                     local midCrowd = LocalNav.CrowdHeat(team, (feet.x + onMesh.x) * 0.5, (feet.z + onMesh.z) * 0.5, crowdR, myId)
                     local crowd = LocalNav.CrowdHeat(team, onMesh.x, onMesh.z, crowdR, myId) + midCrowd * 0.5
+                    -- Add modular sparse influence layers (2 Hz friendly density + decaying threat + stuck chokes).
+                    local leg1P, _, leg1T, leg1K = LocalNav.CorridorPressure(team, feet.x, feet.z, onMesh.x, onMesh.z)
+                    local leg2P, _, leg2T, leg2K = LocalNav.CorridorPressure(team, onMesh.x, onMesh.z, goalPos.x, goalPos.z)
+                    local chokePen = leg1K + leg2K
+                    heat = heat + (leg1T + leg2T) * 0.55 + chokePen * 0.70
+                    crowd = crowd + (leg1P + leg2P) * 0.25
                     if probe == 1 then
                         probe1Heat = heat
                         probe1Crowd = crowd
                     end
-                    local sc = latActual * 0.55 - snapD * 1.15 - heat * 36.0 - crowd * 10.5 - (probe - 1) * 3.0
+                    local sc = latActual * 0.55 - snapD * 1.15 - heat * 36.0 - crowd * 10.5 - (probe - 1) * 2.0
                     if sc > bestScore then
                         bestScore = sc
                         bestMesh, bestOut, bestSide, bestHeat, bestCrowd = onMesh, out, pSide, heat, crowd
@@ -415,6 +532,25 @@ function LocalNav.UpdateAliveGrid(alive)
     end
     aliveGrid = { buckets = buckets, at = Clock.now }
     aliveTeamEntries = byTeam
+
+    -- Update coarse 12 m friendly density influence layer at 2 Hz using 3x3 kernel splatting (zero full-map sweeps).
+    if Clock.now - infCrowdAt >= INF_CROWD_PERIOD then
+        infCrowdAt = Clock.now
+        infCrowd = {}
+        for tid, list in pairs(byTeam) do
+            local grid = {}
+            for i = 1, #list do
+                local e = list[i]
+                local cx = math.floor(e.x * INV_INF_CELL)
+                local cz = math.floor(e.z * INV_INF_CELL)
+                for k = 1, 9 do
+                    local key = (cx + INF_KERNEL_DX[k]) * GRID_STRIDE + (cz + INF_KERNEL_DZ[k])
+                    grid[key] = (grid[key] or 0.0) + INF_KERNEL_W[k]
+                end
+            end
+            infCrowd[tid] = grid
+        end
+    end
 end
 
 -- Computes reciprocal separation push from nearby living soldiers using the shared 4 m spatial grid

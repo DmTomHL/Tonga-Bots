@@ -20,6 +20,19 @@ local OBSTACLE_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.Dont
     RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
 local TWO_PI = 2 * math.pi
 local TEAMMATE_PENALTY = 60.0 -- metres of extra cost per teammate bot already going to the same flag
+local FLANK_RECHECK_PERIOD = 10.0 -- s interval between live corridor pressure flank rechecks
+local FLANK_LIVE_MIN_DIST = 42.0 -- m minimum flag distance to trigger a live flank pivot
+local FLANK_LIVE_PRESSURE = 2.6 -- combined corridor pressure threshold for live flank pivot
+local FLANK_LIVE_CHOKE = 0.85 -- choke influence threshold for live flank pivot
+local FLANK_LIVE_THREAT = 0.90 -- threat influence threshold for live flank pivot
+local FLANK_SHORT_MIN_DIST = 38.0 -- m minimum flag distance for high-pressure flank
+local FLANK_BASE_MIN_DIST = 66.0 -- m minimum flag distance for baseline flank
+local FLANK_HIGH_CROWD = 2.6 -- friendly crowd density threshold for elevated flank probability
+local FLANK_HIGH_PRESSURE = 2.2 -- combined corridor pressure threshold for elevated flank probability
+local FLANK_HIGH_CHOKE = 0.70 -- choke influence threshold for elevated flank probability
+local FLANK_HIGH_THREAT = 0.75 -- threat influence threshold for elevated flank probability
+local FLANK_HIGH_PROB = 0.78 -- flank probability under high corridor pressure
+local FLANK_BASE_PROB = 0.50 -- baseline flank probability
 
 -- Spots bots picked lately on and around flags ({ x, y, z, at }, the newest 64): patrol and support picks keep apart.
 local patrolSpots = {}
@@ -705,25 +718,47 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
             bot.name, p.name, feet.y, distance))
     end
     -- Map-agnostic online multi-probe flanking (zero pre-baked waypoints): adapts lateral spread automatically to
-    -- runtime flag spacing and splits crowded corridors onto parallel lanes using CrowdHeat + DangerHeat.
-    if flag.flankFor ~= p.key then
+    -- runtime flag spacing and splits crowded, high-threat, or stuck-choke corridors using the 2D tactical influence grid.
+    local wantFlankCheck = flag.flankFor ~= p.key
+    if not wantFlankCheck and not flag.flankActive and centreDistance > FLANK_LIVE_MIN_DIST
+        and Clock.now >= (flag.recheckFlankAt or 0) and LocalNav.CorridorPressure then
+        flag.recheckFlankAt = Clock.now + FLANK_RECHECK_PERIOD
+        local liveP, _, liveT, liveK = LocalNav.CorridorPressure(team, feet.x, feet.z, p.position.x, p.position.z)
+        if liveP >= FLANK_LIVE_PRESSURE or liveK >= FLANK_LIVE_CHOKE or liveT >= FLANK_LIVE_THREAT then
+            wantFlankCheck = true
+        end
+    end
+    if wantFlankCheck then
+        local isLivePivot = flag.flankFor == p.key
         flag.flankFor = p.key
         flag.flankActive = false
+        flag.recheckFlankAt = Clock.now + FLANK_RECHECK_PERIOD
         local straightCrowd = 0.0
-        if centreDistance > 60 and LocalNav.CrowdHeat then
-            local mx = (feet.x + p.position.x) * 0.5
-            local mz = (feet.z + p.position.z) * 0.5
-            straightCrowd = LocalNav.CrowdHeat(team, mx, mz, 18.0, bot.player and bot.player.id or nil)
+        local corridorP, corridorK, corridorT = 0.0, 0.0, 0.0
+        if centreDistance > FLANK_SHORT_MIN_DIST then
+            if LocalNav.CorridorPressure then
+                local cP, cC, cT, cK = LocalNav.CorridorPressure(team, feet.x, feet.z, p.position.x, p.position.z)
+                corridorP, straightCrowd, corridorT, corridorK = cP, cC, cT, cK
+            elseif centreDistance > 60 and LocalNav.CrowdHeat then
+                local mx = (feet.x + p.position.x) * 0.5
+                local mz = (feet.z + p.position.z) * 0.5
+                straightCrowd = LocalNav.CrowdHeat(team, mx, mz, 18.0, bot.player and bot.player.id or nil)
+            end
         end
-        local crowdedLane = straightCrowd >= 2.8
-        local flankProb = crowdedLane and 0.65 or 0.50
-        if (centreDistance > 68 or (crowdedLane and centreDistance > 60)) and math.random() < flankProb then
-            local onMesh, out, side = LocalNav.PickOnlineFlank(bot, feet, p.position, team, runtimeFlagSpacing(), crowdedLane)
+        local highPressure = straightCrowd >= FLANK_HIGH_CROWD or corridorP >= FLANK_HIGH_PRESSURE
+            or corridorK >= FLANK_HIGH_CHOKE or corridorT >= FLANK_HIGH_THREAT
+        local flankProb = highPressure and FLANK_HIGH_PROB or FLANK_BASE_PROB
+        if (centreDistance > FLANK_BASE_MIN_DIST or (highPressure and centreDistance > FLANK_SHORT_MIN_DIST))
+            and math.random() < flankProb then
+            local onMesh, out, side = LocalNav.PickOnlineFlank(bot, feet, p.position, team, runtimeFlagSpacing(), highPressure)
             if onMesh then
                 flag.flankPoint = onMesh
                 flag.flankActive = true
                 Stats.Add("flankRoutes")
                 Stats.Add("navUrbanFlanks")
+                if isLivePivot then
+                    Stats.Add("navLiveFlankPivots")
+                end
                 Log.Limited("flank", string.format("%s flanking: by a point %.0f m to the %s of the straight line to %s %.0f m away",
                     bot.name, math.abs(out), side < 0 and "left" or "right", p.name, centreDistance))
             end

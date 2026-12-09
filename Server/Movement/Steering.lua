@@ -21,6 +21,8 @@ local STUCK_DISTANCE = 1.0
 local TURN_RATE = 6.5 -- radians per second the view may turn (crisper human-like cornering)
 local TWO_PI = 2 * math.pi
 local CRUMBS = 12 -- breadcrumbs kept for backing out
+local CHOKE_STREAK_WEIGHT = 0.9 -- influence stamp weight on repeated non-traffic stuck
+local CHOKE_LONG_STUCK_WEIGHT = 1.6 -- influence stamp weight on non-traffic long stuck
 
 -- Obstacle probes: no water, ragdolls, soldiers or phantoms, with detail collision (railings and props only have
 -- detail collision - without it the probes walked through them).
@@ -357,6 +359,9 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath)
         else
             state.stuckStreak += 1
             if state.stuckStreak == 2 and state.backtrackTimer <= 0 and #state.crumbs >= 2 then
+                if stuckKind ~= "traffic" and LocalNav.NoteChokeSpot then
+                    LocalNav.NoteChokeSpot(bot.player and bot.player.teamId, feet, CHOKE_STREAK_WEIGHT)
+                end
                 -- Already failed one recovery at this pocket: pull back along own recent trail before wedging into a longStuck.
                 local bestCrumb = nil
                 for ci = #state.crumbs, 1, -1 do
@@ -393,6 +398,9 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath)
                 -- (Not for a jam with a teammate: a crowd would block a corridor or a flag spot for everyone.)
                 if stuckKind ~= "traffic" then
                     noteLongStuck(bot, feet, dx, dz)
+                    if LocalNav.NoteChokeSpot then
+                        LocalNav.NoteChokeSpot(bot.player and bot.player.teamId, feet, CHOKE_LONG_STUCK_WEIGHT)
+                    end
                 end
                 -- Indoors (a roof overhead) with somewhere to be outside: leave through a window instead of a jammed door.
                 if state.windowTimer <= 0 and distance > 6 and rayHits(feet + vector.create(0, 1, 0), feet + vector.create(0, 6, 0)) then
