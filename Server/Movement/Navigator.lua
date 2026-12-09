@@ -352,6 +352,9 @@ end
 
 local GOAL_MOVED_REPATH = 6.0
 local WAYPOINT_REACH = 1.6
+local PATH_END_NEAR_DIST = 4.5 -- m goal distance below which end-of-path uses the longer retry cooldown
+local PATH_END_NEAR_RETRY = 1.25 -- s retry cooldown when reaching end of path near the goal
+local PATH_END_RETRY = 0.45 -- s retry cooldown when reaching end of a partial path farther from the goal
 
 -- Per-bot navigation state.
 function Navigator.NewState()
@@ -897,8 +900,10 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
 
     local waypoint = nav.path[nav.index]
     if nav.index == #nav.path and flatDistance(waypoint, feet) < WAYPOINT_REACH and math.abs(waypoint.y - feet.y) <= 1.85 then
-        -- End of a (partial) path: straight for the goal, and a new path soon.
+        -- End of a (partial) path: straight for the goal, with a brief retry cooldown so bots already inside the
+        -- goal's arrival radius do not spam A* every tick.
         nav.path = {}
+        nav.retryTimer = goalDistance < PATH_END_NEAR_DIST and PATH_END_NEAR_RETRY or PATH_END_RETRY
         nav.onStairs = false
         bot.steer.onStairs = false
         bot.steer.steerGoalY = goal.y
