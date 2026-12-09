@@ -22,9 +22,14 @@ local EXIT_FAR_DISTANCES = { 25.0, 32.0 }
 
 -- The ground under the water at (x, z): cell (0.5 m) -> ground y, per level. Water doesn't move.
 local groundCache = {}
+-- Shared relocation cache for BadGoals entries, invalidated on BadGoals.version so all bots share one snap search.
+local relocatedBad = {}
+local relocatedBadVersion = -1
 
 function Water.Reset()
     groundCache = {}
+    relocatedBad = {}
+    relocatedBadVersion = -1
 end
 
 local function ray(from, to)
@@ -185,8 +190,82 @@ local function waterNear(p)
 end
 Water.Near = waterNear
 
--- A goal bots can stand on: one by the water (up to 8 m, at the goal's height) or on the BadGoals list (up to 16 m, at
--- the bot's height) is pulled toward the bot onto dry navmesh. Cached per goal; a swimmer's goal is left alone.
+local DRY_GOAL_MAX_SNAPS = 24 -- hard NavMesh:Snap cap per bad-goal relocation
+local DRY_GOAL_SAME_BAND_DY = 6.0 -- m vertical band where pulling at feet.y is attempted
+local DRY_GOAL_BAD_STEPS = 16 -- m max pull distance for bad goals
+local DRY_GOAL_DROP_MAX_STEPS = 12 -- m max ray distance for lower-floor drop probes
+local DRY_GOAL_WATER_STEPS = 8 -- m max pull distance for water-adjacent goals
+local DRY_GOAL_BAD_STRIDE = 2 -- m ray stride for same-band bad-goal pull
+local DRY_GOAL_PROBE_STRIDE = 4 -- m ray stride for lower-floor and horizontal fallback probes
+local DRY_GOAL_BAD_DY = 3.0 -- m vertical snap tolerance for bad-goal relocation at feet.y
+local DRY_GOAL_FALLBACK_DY = 2.5 -- m vertical snap tolerance for lower-floor fallback
+local DRY_GOAL_WATER_DY = 1.6 -- m vertical snap tolerance for water-adjacent goals
+local DRY_GOAL_SNAP_FLAT = 1.0 -- m max horizontal snap drift
+local DRY_GOAL_DROP_OFFSETS = { 3.5, 6.5 } -- m downward floor probes when a bad roof goal has no recorded belowY
+local DRY_GOAL_RING_RADIUS = 6.0 -- m cardinal fallback ring around a bad goal (outside 3 m BadGoals radius)
+local DRY_GOAL_RING_ANGLES = { 0.0, 1.570796, 3.141593, 4.712389 }
+
+local function dryMeshAt(x, levelY, z, maxDy, snapsLeft)
+    if snapsLeft <= 0 then
+        return nil, 0
+    end
+    local query = vector.create(x, levelY + 0.5, z)
+    local onMesh = NavMesh:Snap(query)
+    snapsLeft -= 1
+    if onMesh and math.abs(onMesh.y - levelY) <= maxDy
+        and math.sqrt((onMesh.x - query.x) ^ 2 + (onMesh.z - query.z) ^ 2) <= DRY_GOAL_SNAP_FLAT
+        and not Water.IsDeep(onMesh) and not waterNear(onMesh) and not BadGoals.Near(onMesh) then
+        return onMesh, snapsLeft
+    end
+    return nil, snapsLeft
+end
+
+local function findDryAlongRay(goal, ux, uz, startStep, maxSteps, stride, levelY, maxDy, snapsLeft)
+    for step = startStep, maxSteps, stride do
+        if snapsLeft <= 0 then
+            break
+        end
+        local onMesh
+        onMesh, snapsLeft = dryMeshAt(goal.x + ux * step, levelY, goal.z + uz * step, maxDy, snapsLeft)
+        if onMesh then
+            return onMesh, step, snapsLeft
+        end
+    end
+    return nil, 0, snapsLeft
+end
+
+local function findDryInRing(goal, feet, levelY, maxDy, snapsLeft)
+    local best, bestDist = nil, math.huge
+    for aIdx = 1, #DRY_GOAL_RING_ANGLES do
+        if snapsLeft <= 0 then
+            break
+        end
+        local angle = DRY_GOAL_RING_ANGLES[aIdx]
+        local onMesh
+        onMesh, snapsLeft = dryMeshAt(
+            goal.x + math.cos(angle) * DRY_GOAL_RING_RADIUS,
+            levelY,
+            goal.z + math.sin(angle) * DRY_GOAL_RING_RADIUS,
+            maxDy,
+            snapsLeft
+        )
+        if onMesh then
+            local dist = math.sqrt((onMesh.x - feet.x) ^ 2 + (onMesh.z - feet.z) ^ 2)
+            if dist < bestDist then
+                best = onMesh
+                bestDist = dist
+            end
+        end
+    end
+    if best then
+        return best, DRY_GOAL_RING_RADIUS, snapsLeft
+    end
+    return nil, 0, snapsLeft
+end
+
+-- A goal bots can stand on: one by the water (up to 8 m, at the goal's height) or on the BadGoals list (up to 16 m,
+-- falling back to a lower walkable floor when the bot is on a distant slope) is pulled onto dry navmesh. Cached per
+-- bot and shared across bots per BadGoals.version; a swimmer's goal is left alone.
 function Water.DryGoal(bot, feet, goal)
     local water = bot.steer.water
     if (water.swimTime or 0) >= 1.0 then
@@ -213,21 +292,76 @@ function Water.DryGoal(bot, feet, goal)
     if length < 1 then
         return goal
     end
-    -- Pull bad goals on roofs/upper floors back to the bot's floor while rejecting deep/nearby water spots;
-    -- water-adjacent goals stay at goal.y.
-    local levelY = bad and feet.y or goal.y
-    local maxDy = bad and 3.0 or 1.6
-    for step = 1, math.min(bad and 16 or 8, length) do
-        local query = vector.create(goal.x + dx / length * step, levelY + 0.5, goal.z + dz / length * step)
-        local onMesh = NavMesh:Snap(query)
-        if onMesh and math.abs(onMesh.y - levelY) <= maxDy and math.sqrt((onMesh.x - query.x) ^ 2 + (onMesh.z - query.z) ^ 2) <= 1.0
-            and not Water.IsDeep(onMesh) and not waterNear(onMesh) and not BadGoals.Near(onMesh) then
-            cache.dry = onMesh
-            Stats.Add(bad and "goalsOffBad" or "goalsOffWater")
-            Log.Limited(bad and "bad goal moved" or "dry goal", string.format("%s: goal [%.1f, %.1f, %.1f] is %s - moved %d m toward the bot, to [%.1f, %.1f, %.1f]",
-                bot.name, goal.x, goal.y, goal.z, bad and "one bots couldn't reach" or "by the water", step, onMesh.x, onMesh.y, onMesh.z))
-            return onMesh
+    local badKey = nil
+    if bad then
+        if relocatedBadVersion ~= BadGoals.version then
+            relocatedBad = {}
+            relocatedBadVersion = BadGoals.version
         end
+        badKey = string.format("%d:%d:%d", math.floor(goal.x + 0.5), math.floor(goal.y + 0.5), math.floor(goal.z + 0.5))
+        local shared = relocatedBad[badKey]
+        if shared ~= nil then
+            if shared then
+                cache.dry = shared
+                Stats.Add("goalsOffBad")
+                return shared
+            end
+            Stats.Add("badGoalsNoMove")
+            return goal
+        end
+    end
+    local ux, uz = dx / length, dz / length
+    local moved, step = nil, 0
+    if not bad then
+        moved, step = findDryAlongRay(goal, ux, uz, 1, math.min(DRY_GOAL_WATER_STEPS, length), 1, goal.y, DRY_GOAL_WATER_DY, DRY_GOAL_WATER_STEPS)
+    else
+        local snapsLeft = DRY_GOAL_MAX_SNAPS
+        local maxSteps = math.min(DRY_GOAL_BAD_STEPS, length)
+        -- Proven unreachable roof/ledge (BadGoals.BelowY when available): relocate onto the recorded floor beneath it first.
+        local belowY = BadGoals.BelowY and BadGoals.BelowY(goal) or nil
+        if belowY then
+            moved, step, snapsLeft = findDryAlongRay(goal, ux, uz, 0, maxSteps, DRY_GOAL_PROBE_STRIDE, belowY, DRY_GOAL_FALLBACK_DY, snapsLeft)
+            if not moved then
+                moved, step, snapsLeft = findDryInRing(goal, feet, belowY, DRY_GOAL_FALLBACK_DY, snapsLeft)
+            end
+        end
+        -- Pull bad goals back to the bot's floor when within vertical band.
+        if not moved and math.abs(feet.y - goal.y) <= DRY_GOAL_SAME_BAND_DY then
+            moved, step, snapsLeft = findDryAlongRay(goal, ux, uz, DRY_GOAL_BAD_STRIDE, maxSteps, DRY_GOAL_BAD_STRIDE, feet.y, DRY_GOAL_BAD_DY, snapsLeft)
+        end
+        -- Probe lower floor bands near the goal so elevated bad goals without a recorded belowY drop to walkable ground
+        -- instead of sliding onto another disconnected spot on the same roof.
+        if not moved then
+            local dropMax = math.min(DRY_GOAL_DROP_MAX_STEPS, length)
+            for i = 1, #DRY_GOAL_DROP_OFFSETS do
+                if snapsLeft <= 0 then
+                    break
+                end
+                local probeY = goal.y - DRY_GOAL_DROP_OFFSETS[i]
+                moved, step, snapsLeft = findDryAlongRay(goal, ux, uz, 0, dropMax, DRY_GOAL_PROBE_STRIDE, probeY, DRY_GOAL_FALLBACK_DY, snapsLeft)
+                if not moved then
+                    moved, step, snapsLeft = findDryInRing(goal, feet, probeY, DRY_GOAL_FALLBACK_DY, snapsLeft)
+                end
+                if moved then
+                    break
+                end
+            end
+        end
+        -- Horizontal fallback around goal.y for non-roof bad goals on a distant slope.
+        if not moved and snapsLeft > 0 then
+            moved, step, snapsLeft = findDryAlongRay(goal, ux, uz, DRY_GOAL_PROBE_STRIDE, maxSteps, DRY_GOAL_PROBE_STRIDE, goal.y, DRY_GOAL_FALLBACK_DY, snapsLeft)
+            if not moved then
+                moved, step = findDryInRing(goal, feet, goal.y, DRY_GOAL_FALLBACK_DY, snapsLeft)
+            end
+        end
+        relocatedBad[badKey] = moved or false
+    end
+    if moved then
+        cache.dry = moved
+        Stats.Add(bad and "goalsOffBad" or "goalsOffWater")
+        Log.Limited(bad and "bad goal moved" or "dry goal", string.format("%s: goal [%.1f, %.1f, %.1f] is %s - moved %d m toward the bot, to [%.1f, %.1f, %.1f]",
+            bot.name, goal.x, goal.y, goal.z, bad and "one bots couldn't reach" or "by the water", math.floor(step + 0.5), moved.x, moved.y, moved.z))
+        return moved
     end
     Stats.Add(bad and "badGoalsNoMove" or "goalsInWater")
     return goal
