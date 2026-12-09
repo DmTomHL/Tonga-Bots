@@ -293,12 +293,23 @@ function Water.DryGoal(bot, feet, goal)
         return goal
     end
     local badKey = nil
+    local belowY = nil
+    local sameBand = false
     if bad then
         if relocatedBadVersion ~= BadGoals.version then
             relocatedBad = {}
             relocatedBadVersion = BadGoals.version
         end
-        badKey = string.format("%d:%d:%d", math.floor(goal.x + 0.5), math.floor(goal.y + 0.5), math.floor(goal.z + 0.5))
+        belowY = BadGoals.BelowY and BadGoals.BelowY(goal) or nil
+        sameBand = math.abs(feet.y - goal.y) <= DRY_GOAL_SAME_BAND_DY
+        local gx, gy, gz = math.floor(goal.x + 0.5), math.floor(goal.y + 0.5), math.floor(goal.z + 0.5)
+        if belowY then
+            badKey = string.format("B:%d:%d:%d", gx, gy, gz)
+        elseif sameBand then
+            badKey = string.format("S:%d:%d:%d:%d", math.floor(feet.y * 0.25 + 0.5), gx, gy, gz)
+        else
+            badKey = string.format("D:%d:%d:%d", gx, gy, gz)
+        end
         local shared = relocatedBad[badKey]
         if shared ~= nil then
             if shared then
@@ -318,7 +329,6 @@ function Water.DryGoal(bot, feet, goal)
         local snapsLeft = DRY_GOAL_MAX_SNAPS
         local maxSteps = math.min(DRY_GOAL_BAD_STEPS, length)
         -- Proven unreachable roof/ledge (BadGoals.BelowY when available): relocate onto the recorded floor beneath it first.
-        local belowY = BadGoals.BelowY and BadGoals.BelowY(goal) or nil
         if belowY then
             moved, step, snapsLeft = findDryAlongRay(goal, ux, uz, 0, maxSteps, DRY_GOAL_PROBE_STRIDE, belowY, DRY_GOAL_FALLBACK_DY, snapsLeft)
             if not moved then
@@ -326,7 +336,7 @@ function Water.DryGoal(bot, feet, goal)
             end
         end
         -- Pull bad goals back to the bot's floor when within vertical band.
-        if not moved and math.abs(feet.y - goal.y) <= DRY_GOAL_SAME_BAND_DY then
+        if not moved and sameBand then
             moved, step, snapsLeft = findDryAlongRay(goal, ux, uz, DRY_GOAL_BAD_STRIDE, maxSteps, DRY_GOAL_BAD_STRIDE, feet.y, DRY_GOAL_BAD_DY, snapsLeft)
         end
         -- Probe lower floor bands near the goal so elevated bad goals without a recorded belowY drop to walkable ground
