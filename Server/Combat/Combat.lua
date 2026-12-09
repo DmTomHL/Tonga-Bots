@@ -178,7 +178,8 @@ local function flagAttackGoal(bot, team, feet)
     if not p or not Points.IsCapturable(p) or Points.IsBase(p) or Points.Secured(p, team) then
         return nil
     end
-    local goal = flag.goal or p.position
+    -- (flag.goal is only this flag's while goalFor says so: after a flag switch it still holds the old one.)
+    local goal = (flag.goalFor == flag.key and flag.goal) or p.position
     if not goal then
         return nil
     end
@@ -323,6 +324,12 @@ local function fight(bot, combat, soldier, me, target, deltaTime, alive)
     if move.prone then
         armed = nil
     end
+    -- A margin each way (2 m, 0.05 suppression), so the flag push doesn't flip on and off at the thresholds and
+    -- cancel / re-request its path every tick.
+    local wasFlagPush = combat.flagPush
+    combat.flagPush = flagGoal ~= nil and not bot.cover.active
+        and aim.distance > FLAG_ATTACK_PUSH_MIN_ENEMY + (wasFlagPush and -2.0 or 0.0)
+        and combat.suppression < FLAG_PRONE_SUPPRESSION_MIN + (wasFlagPush and 0.05 or -0.05)
     local pushing = false
     if armed then
         -- (Airborne, the group retake still gathering: to its rally spot, not into the attackers on the gun.)
@@ -344,8 +351,7 @@ local function fight(bot, combat, soldier, me, target, deltaTime, alive)
             combat.crouchHold = 0
             bot.wantCrouch = false
         end
-    elseif flagGoal and aim.distance > FLAG_ATTACK_PUSH_MIN_ENEMY and not bot.cover.active
-        and combat.suppression < FLAG_PRONE_SUPPRESSION_MIN then
+    elseif combat.flagPush then
         pushing = Rush.PushTo(bot, me.transform, flagGoal, deltaTime)
         if pushing then
             combat.proneHold = 0
@@ -501,6 +507,7 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
     combat.engagedId = nil -- seen again later: react again
     combat.burstShotsLeft = 0
     Rush.StopPushing(bot) -- (no enemy in view: the walking path takes over)
+    combat.flagPush = false
     if owner.revive() then
         return "owned", "revive"
     end
