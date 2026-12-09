@@ -286,9 +286,11 @@ local function checkArea(bot, nav, feet)
                     if not goalOutside and realGoal ~= nil and flatDistance(feet, realGoal) > AREA_BYPASS_MIN_GOAL_DIST then
                         local retries = nav.areaBypassRetries or 0
                         if nav.areaBypass then
-                            -- Active bypass leg also left the area: flip side once and retry before giving up.
+                            -- Active bypass leg also left the area: clear bypass state, flip side, and retry before giving up.
                             nav.areaBypass = nil
+                            nav.areaBypassFor = nil
                             nav.areaBypassStartDist = nil
+                            nav.areaBypassTimer = 0
                             nav.areaBypassSide = -(nav.areaBypassSide or 1)
                             retries += 1
                             nav.areaBypassRetries = retries
