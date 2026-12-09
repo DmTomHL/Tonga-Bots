@@ -19,9 +19,12 @@ local READY_TIMEOUT = 14.0 -- (then the team's deploys pause 20 s)
 local MIN_WAIT = 4.0       -- (clients stream the bundle before the vehicle appears)
 local SCAN = 5.0
 
--- (Fixed-gun and AA tanks, plus squad call-ins: fixed guns aim by turning the hull and wedge in streets)
+-- (Fixed-gun tanks and squad call-ins: fixed guns aim by turning the hull and wedge in streets.)
 local NO_BOT = { "StugIV", "ChurchillGC", "ChurchillGunCarrier", "Archer", "Sturmtiger", "GrilleH", "Hummel", "Bishop",
-    "Vehicle_Tank_ValentineAA", "Vehicle_Tank_Wirbelwind", "ChurchillCrocodile", "Sherman_Calliope" }
+    "ChurchillCrocodile", "Sherman_Calliope" }
+-- Mobile AA tanks: deployed conditionally (at most AA_TANKS_PER_TEAM per team) only while enemy aircraft are active.
+local AA_TANKS = { "Vehicle_Tank_ValentineAA", "Vehicle_Tank_Wirbelwind" }
+local AA_TANKS_PER_TEAM = 1
 
 -- Tanker kits (only a crew kit gets a vehicle); SelectUnlockAssets refuses the other team's.
 local TANKER_KITS = { "Gameplay/Kits/GERTanker", "Gameplay/Kits/UKTanker", "Gameplay/Kits/JPNTanker", "Gameplay/Kits/USPacificTanker" }
@@ -35,12 +38,13 @@ local scanTimer = 0.0
 local refused = {}        -- spawner uniqueId .. ":" .. team -> Clock.now it may be tried again
 local pauseUntil = {}     -- team -> Clock.now
 local pending = {}        -- bot -> "tank" / "plane" while its deploy is under way
+local pendingAA = {}      -- bot -> true while an AA tank deploy is under way
 local occupied            -- (below)
 
 local levelStart = 0.0 -- (Clock.now at the level load: the refusal log's "s into the level")
 
 function TankDeploys.Reset()
-    spawners, scanTimer, refused, pauseUntil, pending, seenSpawners = {}, 0.0, {}, {}, {}, {}
+    spawners, scanTimer, refused, pauseUntil, pending, pendingAA, seenSpawners = {}, 0.0, {}, {}, {}, {}, {}
     levelStart = Clock.now
 end
 
@@ -133,9 +137,55 @@ local function rescan(deltaTime)
     end
 end
 
+local function isAATank(name)
+    local lower = (name or ""):lower()
+    return lower:find("valentineaa", 1, true) ~= nil
+        or lower:find("wirbelwind", 1, true) ~= nil
+        or lower:find("flakpanzer", 1, true) ~= nil
+        or lower:find("ostwind", 1, true) ~= nil
+end
+
+local function isAATankBundle(name)
+    for _, aa in ipairs(AA_TANKS) do
+        if name:find(aa, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function enemyPlaneActive(team)
+    for _, v in ipairs(Vehicles.List()) do
+        if (v.airplane or isPlane(v.type)) and v.crewTeam == 3 - team then
+            return true
+        end
+    end
+    return false
+end
+
+local function botAATanks(team)
+    local count = 0
+    for _, v in ipairs(Vehicles.List()) do
+        if v.armour and isAATank(v.type) and v.crewTeam == team then
+            count += 1
+        end
+    end
+    for bot in pairs(pendingAA) do
+        if not bot.player.isValid then
+            pendingAA[bot] = nil
+        elseif bot.player.teamId == team then
+            count += 1
+        end
+    end
+    return count
+end
+
 local function allowed(name)
     local lower = name:lower()
     if not (lower:find("/vehicle_tank_", 1, true) or lower:find("/vehicle_halftrack_", 1, true)) then
+        return false
+    end
+    if isAATankBundle(name) then
         return false
     end
     for _, no in ipairs(NO_BOT) do
@@ -224,6 +274,7 @@ end
 -- The options open to team for a kind of deploy: (spawner, bundles) pairs, and why the others are out.
 function TankDeploys.Collect(team, kind)
     local fits = kind == "plane" and allowedPlane or allowed
+    local wantAA = kind == "tank" and enemyPlaneActive(team) and botAATanks(team) < AA_TANKS_PER_TEAM
     -- The options: (spawner, bundle) open to this team.
     local options = {}
     local skipped = {} -- (why each spawner is out, for the no-option line)
@@ -237,15 +288,18 @@ function TankDeploys.Collect(team, kind)
         -- (A plane's spawner isn't tested for a parked vehicle: other planes stand by on airfields.)
         if spawner.isValid and (refused[key] or 0) < Clock.now and not Flying.LostOnSpawn(key) and spawner.canGiveVehicle and (kind == "plane" or not occupied(spawner))
             and not (asSpawn and not asSpawn.isEnabled) and not (at and Driving.Walled(at)) then
-            local bundles = {}
+            local bundles, aaBundles = {}, {}
             for _, name in ipairs(spawner:GetVehicleBundles(team)) do
-                if fits(name) then
+                if wantAA and isAATankBundle(name) then
+                    table.insert(aaBundles, name)
+                elseif fits(name) then
                     table.insert(bundles, name)
                 end
             end
-            if #bundles > 0 then
+            local chosen = #aaBundles > 0 and aaBundles or bundles
+            if #chosen > 0 then
                 -- (Airfields lie outside the soldiers' combat area; planes have their own, larger one.)
-                table.insert(options, { spawner = spawner, bundles = bundles, key = key,
+                table.insert(options, { spawner = spawner, bundles = chosen, key = key,
                     outside = kind ~= "plane" and at ~= nil and Game:IsOutsideCombatArea(at, team), at = at })
             else
                 table.insert(skipped, tostring(spawner.uniqueId) .. " no bundle")
@@ -308,8 +362,13 @@ function TankDeploys.Start(bot, kind, options, skipped)
             for _, key in ipairs(turnedAway) do
                 refused[key] = Clock.now + 60
             end
-            bot.tankDeploy = { spawner = option.spawner, bundle = bundle, key = option.key, waited = 0.0, kind = kind }
+            local isAA = kind == "tank" and isAATankBundle(bundle)
+            bot.tankDeploy = { spawner = option.spawner, bundle = bundle, key = option.key, waited = 0.0, kind = kind, isAA = isAA }
             pending[bot] = kind
+            if isAA then
+                pendingAA[bot] = true
+                Stats.Add("aaTankDeploysStarted")
+            end
             Stats.Add(kind == "plane" and "planeDeploysStarted" or "tankDeploysStarted")
             return true
         end
@@ -328,6 +387,7 @@ end
 
 local function finish(bot)
     pending[bot] = nil
+    pendingAA[bot] = nil
     bot.tankDeploy = nil
 end
 
@@ -420,6 +480,9 @@ function TankDeploys.Continue(bot, deltaTime)
         return true
     end
     Stats.Add("tankDeploysSpawned")
+    if deploy.isAA then
+        Stats.Add("aaTankDeploysSpawned")
+    end
     bot.kitClass = "Tanker"
     Driving.Adopt(bot, vehicle)
     return true
