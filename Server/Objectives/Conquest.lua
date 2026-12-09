@@ -20,6 +20,16 @@ local OBSTACLE_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.Dont
     RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
 local TWO_PI = 2 * math.pi
 local TEAMMATE_PENALTY = 60.0 -- metres of extra cost per teammate bot already going to the same flag
+local ROOF_DEMOTE_DY = 2.5 -- m tolerance to match an unreachable roof goal against cached topY
+local ROOF_SKIP_DY = 2.0 -- m vertical clearance below an invalidated roof surface
+local BAD_GOAL_REPICK_COOLDOWN = 4.0 -- s minimum interval between reactive bad-goal repicks in Move
+local SPREAD_STEPS = {
+    { 0.0, 0.50 },
+    { 1.05, 0.48 },
+    { -1.05, 0.48 },
+    { 2.09, 0.45 },
+    { -2.09, 0.45 },
+}
 
 -- Spots bots picked lately on and around flags ({ x, y, z, at }, the newest 64): patrol and support picks keep apart.
 local patrolSpots = {}
@@ -30,6 +40,15 @@ local floorCache = {}
 local cachedFlagCount = -1
 local cachedFirstKey = nil
 local cachedFlagSpacing = 90.0
+
+function Conquest.Reset()
+    patrolSpots = {}
+    patrolNext = 1
+    floorCache = {}
+    cachedFlagCount = -1
+    cachedFirstKey = nil
+    cachedFlagSpacing = 90.0
+end
 
 local function flat(a, b)
     return math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2)
@@ -115,19 +134,50 @@ function Conquest.LongStuck(bot, feet, distance)
 end
 
 -- A goal just went on the bad-goal list from this bot's own paths (BadGoals): its flag spot is picked again.
-function Conquest.GoalUnreachable(bot, feet, goal)
+-- When paths ended below an unreachable roof/ledge (belowY), demote the flag's cached topY to that reachable floor so
+-- other bots stop targeting the same roof.
+function Conquest.GoalUnreachable(bot, feet, goal, belowY)
     local o = bot.objective
     local flag = o and o.flag
     local dry = bot.steer.water.dryGoal
-    if not flag or not flag.goal or not (sameSpot(goal, flag.goal) or (dry and sameSpot(goal, dry.dry) and sameSpot(dry.goal, flag.goal))) then
+    if not flag then
         return
     end
-    flag.patrolTimer, flag.timer = 0, 0
+    -- Abandon an unreachable upper-ledge/roof flank waypoint immediately so the bot routes straight to the flag
+    -- instead of sliding horizontally by 4 m along the same unreachable roof.
+    if flag.flankActive and flag.flankPoint
+        and (sameSpot(goal, flag.flankPoint) or (dry and sameSpot(goal, dry.dry) and sameSpot(dry.goal, flag.flankPoint))) then
+        flag.flankActive = false
+        flag.flankPoint = nil
+        Stats.Add("flankBadDropped")
+        return
+    end
+    if not flag.goal or not (sameSpot(goal, flag.goal) or (dry and sameSpot(goal, dry.dry) and sameSpot(dry.goal, flag.goal))) then
+        return
+    end
+    if belowY and flag.key then
+        local fc = floorCache[flag.key]
+        if fc and fc.topY and math.abs(goal.y - fc.topY) <= ROOF_DEMOTE_DY then
+            fc.roofBadY = goal.y
+            fc.topY = belowY
+            fc.lowerY = belowY
+            fc.at = Clock.now
+            Stats.Add("flagRoofDemoted")
+        end
+    end
+    flag.patrolTimer = 0
+    flag.timer = 0
     markTaken(flag.goal)
     if flag.patrolling then
         flag.goal = feet
     else
+        local angle = math.random() * TWO_PI
+        local fraction = 0.4 * math.sqrt(math.random())
+        flag.offsetX = math.cos(angle) * fraction
+        flag.offsetZ = math.sin(angle) * fraction
         flag.goalFor = nil
+        flag.badGoalRepickAt = 0.0
+        flag.badGoalVersion = -1
     end
     Stats.Add("unreachableRepicks")
 end
@@ -144,9 +194,8 @@ local function spreadOnSurface(p, surface, offsetX, offsetZ, radius)
     -- Narrow deck/bridge: probe shortened offsets on the same elevation before falling back to `surface`.
     local baseAng = math.atan2(offsetZ, offsetX)
     local baseR = math.max(0.22, math.sqrt(offsetX * offsetX + offsetZ * offsetZ)) * radius
-    for _, step in ipairs({
-        { 0.0, 0.50 }, { 1.05, 0.48 }, { -1.05, 0.48 }, { 2.09, 0.45 }, { -2.09, 0.45 },
-    }) do
+    for i = 1, #SPREAD_STEPS do
+        local step = SPREAD_STEPS[i]
         local a = baseAng + step[1]
         local r = baseR * step[2]
         local alt = snapAt(p.position.x + math.cos(a) * r, surface.y + 0.5, p.position.z + math.sin(a) * r)
@@ -187,35 +236,48 @@ local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
             end
         end
     end
+    local roofBadY = (fc and (Clock.now - fc.at) < 300.0 and flat(fc, p.position) < 2.0) and fc.roofBadY or nil
     local drop = -0.5
     while drop <= 13.0 do
         local y = p.position.y - drop
-        local surface = snapAt(p.position.x, y, p.position.z)
-        local ring = 3.0
-        while not surface and ring <= 8.0 do
-            for k = 0, 7 do
-                local angle = 0.785398 * k
-                surface = snapAt(p.position.x + math.cos(angle) * ring, y, p.position.z + math.sin(angle) * ring)
-                if surface then
-                    break
+        if not roofBadY or y < roofBadY - ROOF_SKIP_DY then
+            local surface = snapAt(p.position.x, y, p.position.z)
+            local ring = 3.0
+            while not surface and ring <= 8.0 do
+                for k = 0, 7 do
+                    local angle = 0.785398 * k
+                    surface = snapAt(p.position.x + math.cos(angle) * ring, y, p.position.z + math.sin(angle) * ring)
+                    if surface then
+                        break
+                    end
                 end
+                ring += 2.5
             end
-            ring += 2.5
-        end
-        if surface then
-            if p.key then
-                local rec = floorCache[p.key]
-                if not rec or (Clock.now - rec.at) >= 300.0 or flat(rec, p.position) > 2.0 then
-                    floorCache[p.key] = { x = p.position.x, z = p.position.z, topY = surface.y, lowerY = nil, at = Clock.now }
-                elseif surface.y > rec.topY then
-                    rec.topY = surface.y
+            if surface and (not roofBadY or surface.y < roofBadY - ROOF_SKIP_DY) then
+                if p.key then
+                    local rec = floorCache[p.key]
+                    if not rec or (Clock.now - rec.at) >= 300.0 or flat(rec, p.position) > 2.0 then
+                        floorCache[p.key] = { x = p.position.x, z = p.position.z, topY = surface.y, lowerY = nil, roofBadY = nil, at = Clock.now }
+                    elseif not rec.roofBadY and surface.y > rec.topY then
+                        rec.topY = surface.y
+                    end
                 end
+                return spreadOnSurface(p, surface, offsetX, offsetZ, radius)
             end
-            return spreadOnSurface(p, surface, offsetX, offsetZ, radius)
         end
         drop += 1.5
     end
-    return NavMesh:Snap(vector.create(spot.x, p.position.y + 0.5, spot.z)) or spot
+    local snapped = NavMesh:Snap(vector.create(spot.x, p.position.y + 0.5, spot.z))
+    if snapped and BadGoals.Near(snapped) then
+        local belowY = BadGoals.BelowY and BadGoals.BelowY(snapped) or nil
+        if belowY then
+            local lower = snapAt(spot.x, belowY + 0.5, spot.z) or snapAt(p.position.x, belowY + 0.5, p.position.z)
+            if lower then
+                return lower
+            end
+        end
+    end
+    return snapped or spot
 end
 
 -- Per-bot flag state (bot.objective.flag), reset each life.
@@ -225,6 +287,9 @@ function Conquest.NewState()
         timer = 0.0,               -- > 0: keep it
         offsetX = 0.0, offsetZ = 0.0, -- its own spot in the zone (fractions of the radius)
         goal = nil, goalFor = nil, -- the resolved spot and the flag it belongs to
+        badGoalRepickAt = 0.0,
+        badGoalVersion = -1,
+        badFlankVersion = -1,
         patrolling = false,
         patrolTimer = 0.0,
         levelMismatchTimer = 0.0,
@@ -623,9 +688,28 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
     -- The game's players-inside list decides whether the bot is capturing; our spot may be on a floor it doesn't need.
     local inside = Points.IsInside(p, bot.player)
     local radius = Points.Radius(p)
-    if flag.goalFor ~= p.key then
+    local fc = p.key and floorCache[p.key] or nil
+    local fcFresh = fc and (Clock.now - fc.at) < 300.0 and flat(fc, p.position) < 2.0
+    local staleRoofGoal = fcFresh and fc.roofBadY and flag.goal and flag.goal.y >= fc.roofBadY - ROOF_SKIP_DY
+    local goalBad = false
+    if flag.goalFor == p.key and flag.goal and Clock.now >= (flag.badGoalRepickAt or 0)
+        and flag.badGoalVersion ~= BadGoals.version then
+        flag.badGoalVersion = BadGoals.version
+        goalBad = BadGoals.Near(flag.goal)
+    end
+    local needRepick = flag.goalFor ~= p.key
+        or ((staleRoofGoal or goalBad) and Clock.now >= (flag.badGoalRepickAt or 0))
+    if needRepick then
+        if flag.goalFor == p.key then
+            local angle = math.random() * TWO_PI
+            local fraction = 0.4 * math.sqrt(math.random())
+            flag.offsetX = math.cos(angle) * fraction
+            flag.offsetZ = math.sin(angle) * fraction
+            flag.badGoalRepickAt = Clock.now + BAD_GOAL_REPICK_COOLDOWN
+        end
         flag.goal = resolveGoal(p, flag.offsetX, flag.offsetZ, bot.player and bot.player.id or nil, feet.y)
         flag.goalFor = p.key
+        flag.badGoalVersion = BadGoals.version
         Log.Limited("flag goal", string.format("%s flag %s at y %.1f -> goal [%.1f, %.1f, %.1f] (%.1f m below the flag marker)", bot.name,
             p.name, p.position.y, flag.goal.x, flag.goal.y, flag.goal.z, p.position.y - flag.goal.y))
     end
@@ -722,6 +806,7 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
             if onMesh then
                 flag.flankPoint = onMesh
                 flag.flankActive = true
+                flag.badFlankVersion = -1
                 Stats.Add("flankRoutes")
                 Stats.Add("navUrbanFlanks")
                 Log.Limited("flank", string.format("%s flanking: by a point %.0f m to the %s of the straight line to %s %.0f m away",
@@ -729,11 +814,20 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
             end
         end
     end
-    if flag.flankActive then
+    if flag.flankActive and flag.flankPoint then
         local toFlank = flat(flag.flankPoint, feet)
         local flankToFlag = flat(flag.flankPoint, p.position)
-        if toFlank < 8 or centreDistance < flankToFlag or centreDistance < radius * 2 then
-            flag.flankActive = false -- there (or past it): on to the flag
+        local badFlank = false
+        if flag.badFlankVersion ~= BadGoals.version then
+            flag.badFlankVersion = BadGoals.version
+            badFlank = BadGoals.Near(flag.flankPoint)
+        end
+        if toFlank < 8 or centreDistance < flankToFlag or centreDistance < radius * 2 or badFlank then
+            flag.flankActive = false -- there, past it, or marked unreachable: on to the flag
+            if badFlank then
+                flag.flankPoint = nil
+                Stats.Add("flankBadDropped")
+            end
         else
             flag.holdTimer = 0
             bot.objective.activity = "flanking to " .. p.name

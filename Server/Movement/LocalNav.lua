@@ -16,6 +16,7 @@ local Clock = require('../Clock')
 local Stats = require('../Stats')
 local Doors = require('Doors')
 local Water = require('Water')
+local BadGoals = require('BadGoals')
 
 local LocalNav = {}
 
@@ -35,6 +36,7 @@ local ORCA_OPEN_PUSH = 0.82     -- decisive shoulder-passing push in tunnels & s
 local DOOR_GUIDE_RANGE = 3.05   -- approach distance where doorway centerline alignment engages
 local DOOR_STANDOFF = 1.38      -- alignment point distance along the door's normal (m)
 local DOOR_ENTRY_LAT = 0.32     -- lateral offset threshold for two-stage doorway entry alignment
+local DOOR_ENTRY_SWITCH_SQ = 0.65 * 0.65 -- switch from entry to exit centerline once inside 0.65 m (m^2)
 local SQUAD_PATH_TTL = 6.0      -- max age (s) of a shared squad corridor
 local SQUAD_GOAL_TOL = 10.0     -- max flat distance between shared goal and requesting bot's goal
 local SQUAD_ENTRY_DIST = 14.0   -- max flat distance from bot to the shared corridor's nearest waypoint
@@ -305,7 +307,9 @@ function LocalNav.PickOnlineFlank(bot, feet, goalPos, team, avgFlagSpacing, allo
     local latBase = clamp(dist * 0.24 * (0.80 + 0.20 * mapScale), 13.0, 34.0 * mapScale)
     local jitter = 0.82 + math.random() * 0.34
     local snapMax = 15.5
-    local midY = (feet.y + goalPos.y) * 0.5 + 2.0
+    -- Anchor snap query near the lower/reachable floor on multi-story maps so tunnels do not pull flanks onto roofs.
+    local midY = math.abs(feet.y - goalPos.y) <= 6.0 and (math.min(feet.y, goalPos.y) + 0.5)
+        or ((feet.y + goalPos.y) * 0.5)
     local crowdR = clamp(18.0 * mapScale, 14.0, 26.0)
 
     local bestMesh, bestOut, bestSide, bestScore, bestHeat, bestCrowd = nil, 0, side, -1e9, 0, 0
@@ -331,7 +335,8 @@ function LocalNav.PickOnlineFlank(bot, feet, goalPos, team, avgFlagSpacing, allo
         if onMesh then
             local snapD = flatDist(onMesh.x, onMesh.z, qx, qz)
             local outside = Game and Game.IsOutsideCombatArea and Game:IsOutsideCombatArea(onMesh, team) or false
-            if snapD < snapMax and not outside then
+            local badFlank = BadGoals and BadGoals.Near and BadGoals.Near(onMesh) or false
+            if snapD < snapMax and not outside and not badFlank then
                 -- Geometric progress sanity: ensure snapped point stays between start and goal with real lateral offset.
                 local along = (onMesh.x - feet.x) * ux + (onMesh.z - feet.z) * uz
                 local latActual = math.abs((onMesh.x - feet.x) * (-uz) + (onMesh.z - feet.z) * ux)
@@ -637,14 +642,18 @@ function LocalNav.DoorCenterlineTarget(feet, goalX, goalZ, goalY)
     end
 
     local exitSign = gAlong >= 0 and 1.0 or -1.0
-    -- Approaching off-center before the threshold: aim at the entry centerline first; once lined up or inside the
-    -- threshold, aim straight through to the opposite-side exit centerline.
+    -- Approaching off-center before the threshold: aim at the entry centerline first; if that point is already
+    -- within 0.65 m of feet, switch straight to the exit centerline so Steering never stalls inside its < 0.5 m gate.
     local tx, tz
     if math.abs(fAlong) > 0.65 and math.abs(fLat) > DOOR_ENTRY_LAT then
         local entrySign = -exitSign
         local off = math.min(DOOR_STANDOFF, math.abs(fAlong) * 0.75)
         tx = dpx + nx * (entrySign * off)
         tz = dpz + nz * (entrySign * off)
+        if flatDistSq(fx, fz, tx, tz) < DOOR_ENTRY_SWITCH_SQ then
+            tx = dpx + nx * (exitSign * DOOR_STANDOFF)
+            tz = dpz + nz * (exitSign * DOOR_STANDOFF)
+        end
     else
         tx = dpx + nx * (exitSign * DOOR_STANDOFF)
         tz = dpz + nz * (exitSign * DOOR_STANDOFF)

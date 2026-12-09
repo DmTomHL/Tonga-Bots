@@ -140,12 +140,14 @@ local function scanExits(feet, state, gdx, gdz, distances)
                         end
                     end
                     local land = vector.create(x, landY, z)
-                    if walled or not headroom(land, 1.8) then
+                    if walled then
                         break -- a wall above the ledge this way: nothing further out either
                     end
-                    -- Only navmesh land out of the water (under ExitSwimStateDepth), with dry footing 0.9 m past the
-                    -- lip so bots don't climb onto a narrow wet coping stone and immediately fall back into the canal.
-                    if not Water.OnLand(land) or Water.Depth(x, landY, z) >= SWIM_EXIT_DEPTH
+                    -- Low ceiling beam/pipe over a flooded subway trench: skip this spot but keep scanning further
+                    -- along the same ray for a dry ramp/staircase with full standing headroom.
+                    if not headroom(land, 1.8) then
+                        -- skip low-headroom spot and keep scanning along the trench
+                    elseif not Water.OnLand(land) or Water.Depth(x, landY, z) >= SWIM_EXIT_DEPTH
                         or Water.IsWaterAt(x + dx * 0.9, landY, z + dz * 0.9) then
                         Stats.Add("swimExitsOffMesh")
                     else
