@@ -303,12 +303,15 @@ function Water.DryGoal(bot, feet, goal)
         belowY = BadGoals.BelowY and BadGoals.BelowY(goal) or nil
         sameBand = math.abs(feet.y - goal.y) <= DRY_GOAL_SAME_BAND_DY
         local gx, gy, gz = math.floor(goal.x + 0.5), math.floor(goal.y + 0.5), math.floor(goal.z + 0.5)
+        -- (The search runs from the goal toward this bot, so the spot found depends on the side it comes from: share it
+        -- only with bots in the same quadrant around the goal, or one coming from the far side gets a spot behind a wall.)
+        local q = (dx >= 0 and 1 or 0) + (dz >= 0 and 2 or 0)
         if belowY then
-            badKey = string.format("B:%d:%d:%d", gx, gy, gz)
+            badKey = string.format("B:%d:%d:%d:%d", q, gx, gy, gz)
         elseif sameBand then
-            badKey = string.format("S:%d:%d:%d:%d", math.floor(feet.y * 0.25 + 0.5), gx, gy, gz)
+            badKey = string.format("S:%d:%d:%d:%d:%d", q, math.floor(feet.y * 0.25 + 0.5), gx, gy, gz)
         else
-            badKey = string.format("D:%d:%d:%d", gx, gy, gz)
+            badKey = string.format("D:%d:%d:%d:%d", q, gx, gy, gz)
         end
         local shared = relocatedBad[badKey]
         if shared ~= nil then
