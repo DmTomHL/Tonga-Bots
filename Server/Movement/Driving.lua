@@ -39,11 +39,45 @@ local function towableType(controllableType)
 end
 
 local TOWABLE_ARMOUR_RANGE = 150.0
+local AA_POST_RANGE = 40.0       -- m walking distance to claim an uncrewed AA emplacement
+local AA_CLAIM_RANGE = 500.0     -- m flat range within which a crewed enemy plane justifies manning AA
+local AA_MAX_GUNNERS_PER_TEAM = 1 -- max bots per team manning stationary/towable AA simultaneously
+
+local aaGunCache = {}
+
+local function aaGunType(controllableType)
+    if not controllableType or controllableType == "" or controllableType == "?" then
+        return false
+    end
+    local cached = aaGunCache[controllableType]
+    if cached ~= nil then
+        return cached
+    end
+    local res = false
+    if gunPostType(controllableType) then
+        local l = controllableType:lower()
+        res = l:find("_aa_", 1, true) ~= nil or l:find("bofors", 1, true) ~= nil
+            or l:find("flak", 1, true) ~= nil or l:find("type10", 1, true) ~= nil
+    end
+    aaGunCache[controllableType] = res
+    return res
+end
 
 -- Crewed enemy armour within `range` of `position`.
 local function enemyArmourNear(position, team, range)
     for _, v in ipairs(Vehicles.List()) do
         if v.armour and (v.crewTeam == 3 - team) and (v.position.x - position.x) ^ 2 + (v.position.z - position.z) ^ 2 <= range * range then
+            return true
+        end
+    end
+    return false
+end
+
+-- Crewed enemy combat aircraft within `range` (flat) of `position`.
+local function enemyPlaneNear(position, team, range)
+    local rangeSq = range * range
+    for _, v in ipairs(Vehicles.List()) do
+        if v.airplane and v.crewTeam == 3 - team and (v.position.x - position.x) ^ 2 + (v.position.z - position.z) ^ 2 <= rangeSq then
             return true
         end
     end
@@ -98,6 +132,23 @@ local PROG_PERIOD = 2.0        -- s stuck progress window (faster response befor
 
 local applySteering -- (below)
 local claims = {}       -- vehicle id .. ":0" -> the bot walking to / sitting in its driver seat
+
+-- Active AA emplacement gunners (seated or walking to claim) for `team`.
+local function teamAAGunners(team)
+    local count = 0
+    for _, v in ipairs(Vehicles.List()) do
+        if aaGunType(v.type) and v.crewTeam == team then
+            count += 1
+        end
+    end
+    for _, claimer in pairs(claims) do
+        local d = claimer.drive
+        if d and d.aaPost and d.phase == "walking" and claimer.player and claimer.player.isValid and claimer.player.teamId == team then
+            count += 1
+        end
+    end
+    return count
+end
 local reservations = {} -- vehicle id .. ":" .. seat -> { bot, untilTime }: a passenger seat, held 10 s at a time by the
                         -- bot walking to it (one bot per seat)
 local abandoned = {}    -- vehicle id -> { at, position }: left stuck by its crew
@@ -131,6 +182,7 @@ end
 
 function Driving.Reset()
     claims, reservations, abandoned, postBarred, unloads = {}, {}, {}, {}, {}
+    aaGunCache = {}
 end
 
 local function groundType(controllableType)
@@ -621,17 +673,24 @@ function Driving.Consider(bot, feet, goal)
     -- A gun post by the flag it holds (bot and gun within POST_FLAG_RANGE of it, gun within POST_RANGE of the bot).
     local o = bot.objective
     local flag = o and o.flag and Points.Get(o.flag.key)
+    local aaGunners = nil
     if flag and Points.Secured(flag, team) and flat(feet, flag.position) <= POST_FLAG_RANGE
         and (flag.contested or enemiesNear(flag.position, team, POST_ENEMY_RANGE)) then
         for _, v in ipairs(Vehicles.List()) do
             local id = v.id
             local key = seatKey(id, 0)
-            if gunPostType(v.type) and v.entity.isValid and v.entity.acceptsPlayers and not v.entity:GetPlayerInEntry(0)
+            local isAA = aaGunType(v.type)
+            if isAA and aaGunners == nil then
+                aaGunners = teamAAGunners(team)
+            end
+            if gunPostType(v.type) and (not isAA or aaGunners < AA_MAX_GUNNERS_PER_TEAM)
+                and v.entity.isValid and v.entity.acceptsPlayers and not v.entity:GetPlayerInEntry(0)
                 and not (claims[key] and claims[key] ~= bot) and Clock.now >= (postBarred[id] or 0)
                 and flat(feet, v.position) <= POST_RANGE and flat(flag.position, v.position) <= POST_FLAG_RANGE then
                 claims[key] = bot
                 bot.drive = newTrip(id, v.entity, v.type, 0, nil, "walking")
                 bot.drive.post = true
+                bot.drive.aaPost = isAA
                 bot.drive.postFlag = flag.key
                 Stats.Add("gunPostClaims")
                 Log.Limited("gun post", string.format("%s going to man the %s %.0f m away (flag %s)", bot.name, bot.drive.typeName,
@@ -644,7 +703,7 @@ function Driving.Consider(bot, feet, goal)
     for _, v in ipairs(Vehicles.List()) do
         local id = v.id
         local key = seatKey(id, 0)
-        if towableType(v.type) and v.entity.isValid and v.entity.acceptsPlayers and not v.entity:GetPlayerInEntry(0)
+        if towableType(v.type) and not aaGunType(v.type) and v.entity.isValid and v.entity.acceptsPlayers and not v.entity:GetPlayerInEntry(0)
             and not (claims[key] and claims[key] ~= bot) and Clock.now >= (postBarred[id] or 0)
             and flat(feet, v.position) <= POST_RANGE and enemyArmourNear(v.position, team, TOWABLE_ARMOUR_RANGE) then
             claims[key] = bot
@@ -654,6 +713,27 @@ function Driving.Consider(bot, feet, goal)
             Log.Limited("gun post", string.format("%s going to man the %s %.0f m away (enemy armour within %.0f m)", bot.name,
                 bot.drive.typeName, flat(feet, v.position), TOWABLE_ARMOUR_RANGE))
             return true
+        end
+    end
+    -- A stationary or towable AA gun anywhere inside our combat area: taken while a crewed enemy plane is in range,
+    -- capped at AA_MAX_GUNNERS_PER_TEAM per team so flags keep infantry and AA does not blanket the sky.
+    if (aaGunners or teamAAGunners(team)) < AA_MAX_GUNNERS_PER_TEAM then
+        for _, v in ipairs(Vehicles.List()) do
+            local id = v.id
+            local key = seatKey(id, 0)
+            if aaGunType(v.type) and v.entity.isValid and v.entity.acceptsPlayers and not v.entity:GetPlayerInEntry(0)
+                and not (claims[key] and claims[key] ~= bot) and Clock.now >= (postBarred[id] or 0)
+                and not Bounds.IsOutside(v.position, team)
+                and flat(feet, v.position) <= AA_POST_RANGE and enemyPlaneNear(v.position, team, AA_CLAIM_RANGE) then
+                claims[key] = bot
+                bot.drive = newTrip(id, v.entity, v.type, 0, nil, "walking")
+                bot.drive.post = true
+                bot.drive.aaPost = true
+                Stats.Add("aaPostClaims")
+                Log.Limited("gun post", string.format("%s going to man the %s %.0f m away (enemy aircraft within %.0f m)", bot.name,
+                    bot.drive.typeName, flat(feet, v.position), AA_CLAIM_RANGE))
+                return true
+            end
         end
     end
     -- Stranded on an HQ ship (even when its deck has soldier navmesh!) or off the navmesh (not swimming in mid-ocean)
