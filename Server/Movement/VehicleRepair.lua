@@ -1,7 +1,9 @@
 -- Real-health vehicle self-repair, defensive countermeasures, and critical-hit cover retreat (armour & planes).
 -- Reads VehicleEntity.health / maxHealth directly (real damage tracking, no timer-only guessing):
---   * holds self-repair (EIAFireCountermeasure, BFV's X) below 60% health during safe windows, keeping the hold while health rises and stopping near
---     full (>= 98%), on attrition cap / stall (8.0 s without rise), or immediately on fresh damage / combat;
+--   * holds self-repair (EIAFireCountermeasure, BFV's X) below 60% health once braked to <= 0.15 m/s (keeps turret
+--     tracking without aborting on distant sightlines, while holding fire/reload since EIAFire interrupts the ring),
+--     stopping near full (>= 98%), on attrition cap / stall (8.0 s without rise), or immediately on fresh damage /
+--     fixed-hull turn / slope roll / countermeasure / out-of-bounds;
 --   * counts repairs done strictly from real HP gained;
 --   * triggers smoke / quick-repair gadgets only when damaged AND recently hit (never looping every 25 s for life);
 --   * backs critically damaged ground armour (< 45% HP) briefly into smoke/cover when rear space is clear.
@@ -15,9 +17,11 @@ local VehicleRepair = {}
 
 local REPAIR_START_FRAC = 0.60     -- start hold-to-self-repair below 60% real health
 local REPAIR_STOP_FRAC = 0.98      -- stop once back near full health
-local REPAIR_STALL_TIME = 8.0 -- s with no HP rise -> stop (covers braking + 5.5-6.5 s heavy tank repair ring)
-local REPAIR_STOP_SPEED = 0.8 -- m/s max ground hull speed before starting self-repair hold
-local REPAIR_BRAKE_MAX = 2.0 -- s max wait for ground hull to halt before deferring self-repair
+local REPAIR_STALL_TIME = 8.0 -- s with no HP rise -> stop (covers 5.5-6.5 s heavy tank repair ring)
+local REPAIR_STOP_SPEED = 0.15 -- m/s max ground hull speed before starting self-repair hold
+local REPAIR_ROLL_ABORT_SPEED = 0.8 -- m/s ground hull speed during repair that indicates slope roll and aborts
+local REPAIR_BRAKE_MIN_SPEED = 0.15 -- m/s along-hull speed threshold for active counter-throttle braking before repair
+local REPAIR_BRAKE_MAX = 2.5 -- s max wait for ground hull to halt before deferring self-repair
 local REPAIR_MAX_DUR = 18.0        -- hard safety cap per repair hold
 local GROUND_SAFE_WAIT = 3.0       -- s since last hit before halting ground armour to repair
 local PLANE_SAFE_WAIT = 2.5        -- s since last hit before holding in-flight self-repair
@@ -213,7 +217,7 @@ local function tickCountermeasure(bot, s, triggerNow, hp, maxHp, statPrefix, lab
             local ammoAfter = readGadgetAmmo(s.entity)
             if s.counterAmmoBefore and ammoAfter and ammoAfter ~= s.counterAmmoBefore then
                 Stats.Add(statPrefix .. "CountermeasuresConfirmed")
-                Log.Limited("vehicle countermeasure", string.format("%s's %s gadget fired! [%s] -> [%s]",
+                Log.Limited("vehicle countermeasure", string.format("%s's %s gadget fired [%s] -> [%s]",
                     bot.name, label, s.counterAmmoBefore, ammoAfter))
             end
             s.counterAmmoBefore = nil
@@ -224,22 +228,26 @@ local function tickCountermeasure(bot, s, triggerNow, hp, maxHp, statPrefix, lab
 end
 
 -- Ends an active self-repair hold, counting real HP gained and setting the appropriate cooldown / attrition cap.
-local function finishRepair(bot, s, hp, maxHp, reason, statPrefix, label, speed)
+local function finishRepair(bot, s, hp, maxHp, reason, detail, statPrefix, label, speed)
     local healed = math.max(0.0, math.max(hp, s.repairBestHp) - s.repairStartHp)
     local held = Clock.now - (s.repairStartedAt or Clock.now)
+    local peakSpd = math.max(s.repairPeakSpeed or 0.0, speed or 0.0)
+    local afterCounter = s.counterEndedAt and string.format("%.1fs", Clock.now - s.counterEndedAt) or "none"
     s.repairing = false
+    s.repairPeakSpeed = 0.0
     if healed >= 1.0 then
         Stats.Add(statPrefix .. "RepairsDone")
         Stats.Add(statPrefix .. "RepairHpHealed", math.floor(healed + 0.5))
-        Log.Limited("vehicle repair", string.format("%s's %s repaired %.0f -> %.0f / %.0f (+%.0f hp in %.1fs, %s)",
-            bot.name, label, s.repairStartHp, hp, maxHp, healed, held, reason))
+        Log.Limited("vehicle repair", string.format("%s's %s repaired %.0f -> %.0f / %.0f (+%.0f hp in %.1fs, %s%s)",
+            bot.name, label, s.repairStartHp, hp, maxHp, healed, held, reason,
+            detail and ("/" .. detail) or ""))
     elseif reason == "stalled" or reason == "maxtime" then
         Stats.Add(statPrefix .. "RepairsNoHeal")
-        Log.Limited("vehicle repair", string.format("%s's %s repair hold produced no heal at %.0f / %.0f (held %.1fs, spd %.1f m/s, %s)",
-            bot.name, label, hp, maxHp, held, speed or 0.0, reason))
+        Log.Limited("vehicle repair", string.format("%s's %s repair hold produced no heal at %.0f / %.0f (held %.1fs, peakSpd %.1f m/s, afterCounter=%s, %s)",
+            bot.name, label, hp, maxHp, held, peakSpd, afterCounter, reason))
     else
-        Log.Limited("vehicle repair", string.format("%s's %s repair %s at %.0f -> %.0f / %.0f (held %.1fs)",
-            bot.name, label, reason, s.repairStartHp, hp, maxHp, held))
+        Log.Limited("vehicle repair", string.format("%s's %s repair %s (%s) at %.0f -> %.0f / %.0f (held %.1fs, spd %.1f m/s)",
+            bot.name, label, reason, detail or "unknown", s.repairStartHp, hp, maxHp, held, speed or 0.0))
     end
     if reason == "aborted" then
         Stats.Add(statPrefix .. "RepairsAborted")
@@ -256,12 +264,17 @@ local function finishRepair(bot, s, hp, maxHp, reason, statPrefix, label, speed)
 end
 
 -- Runs the real-health hold-to-self-repair state machine. Returns true while actively holding self-repair.
-local function tickSelfRepair(bot, s, hp, maxHp, frac, canRepair, safeWait, statPrefix, label, speed)
+local function tickSelfRepair(bot, s, hp, maxHp, frac, canRepair, abortWhy, safeWait, statPrefix, label, speed, checkRoll)
     local now = Clock.now
     if s.repairing then
+        if speed and speed > (s.repairPeakSpeed or 0.0) then
+            s.repairPeakSpeed = speed
+        end
         local hitDuring = hp < s.repairBestHp - 2.0 or s.lastHitAt > s.repairStartedAt + 0.25
-        if not canRepair or hitDuring then
-            finishRepair(bot, s, hp, maxHp, "aborted", statPrefix, label, speed)
+        local rolling = checkRoll and speed ~= nil and speed > REPAIR_ROLL_ABORT_SPEED
+        if hitDuring or not canRepair or rolling then
+            local detail = hitDuring and "hit" or (not canRepair and (abortWhy or "blocked")) or "rolling"
+            finishRepair(bot, s, hp, maxHp, "aborted", detail, statPrefix, label, speed)
             return false
         end
         if hp > s.repairBestHp + 0.5 then
@@ -269,15 +282,15 @@ local function tickSelfRepair(bot, s, hp, maxHp, frac, canRepair, safeWait, stat
             s.repairLastRiseAt = now
         end
         if frac >= REPAIR_STOP_FRAC then
-            finishRepair(bot, s, hp, maxHp, "full", statPrefix, label, speed)
+            finishRepair(bot, s, hp, maxHp, "full", nil, statPrefix, label, speed)
             return false
         end
         if now - s.repairLastRiseAt >= REPAIR_STALL_TIME then
-            finishRepair(bot, s, hp, maxHp, "stalled", statPrefix, label, speed)
+            finishRepair(bot, s, hp, maxHp, "stalled", nil, statPrefix, label, speed)
             return false
         end
         if now - s.repairStartedAt >= REPAIR_MAX_DUR then
-            finishRepair(bot, s, hp, maxHp, "maxtime", statPrefix, label, speed)
+            finishRepair(bot, s, hp, maxHp, "maxtime", nil, statPrefix, label, speed)
             return false
         end
         bot.action.selfRepair = true
@@ -298,8 +311,9 @@ local function tickSelfRepair(bot, s, hp, maxHp, frac, canRepair, safeWait, stat
     s.repairStartHp = hp
     s.repairBestHp = hp
     s.repairLastRiseAt = now
+    s.repairPeakSpeed = speed or 0.0
     Stats.Add(statPrefix .. "RepairsStarted")
-    Log.Limited("vehicle repair", string.format("%s's %s starting self-repair at %.0f / %.0f (%.0f%%, spd %.1f m/s)",
+    Log.Limited("vehicle repair", string.format("%s's %s starting self-repair at %.0f / %.0f (%.0f%%, spd %.2f m/s)",
         bot.name, label, hp, maxHp, frac * 100.0, speed or 0.0))
     bot.action.selfRepair = true
     return true
@@ -307,7 +321,8 @@ end
 
 -- Ground armoured vehicle (tank / LVT / halftrack / armoured car): countermeasures, critical retreat, and self-repair.
 -- Returns true while actively retreating or halted for self-repair (caller yields throttle/turn to the maneuver).
-function VehicleRepair.UpdateGround(bot, v, d, deltaTime, fighting, outsideBounds)
+-- `hullTurnNeeded`: true only when a fixed gun needs hull rotation to aim (distant sightlines do not abort self-repair).
+function VehicleRepair.UpdateGround(bot, v, d, deltaTime, hullTurnNeeded, outsideBounds)
     maybePrune()
     if not v or not v.armour or not bot.player.inVehicle then
         return false
@@ -337,11 +352,13 @@ function VehicleRepair.UpdateGround(bot, v, d, deltaTime, fighting, outsideBound
     local underFire = sinceHit < COUNTER_HIT_WINDOW
     tickCountermeasure(bot, s, underFire and frac < GROUND_COUNTER_FRAC, hp, maxHp, "veh", shortType, true)
 
+    local speed = math.sqrt((v.velocityX or 0.0) ^ 2 + (v.velocityZ or 0.0) ^ 2)
+
     -- Critically damaged under fire (0.4-3.0 s since hit, clear rear room): back up briefly into smoke / behind crest.
     if not outsideBounds and frac < GROUND_CRIT_FRAC and sinceHit >= 0.4 and sinceHit < 3.0 and (s.retreatCooldown or 0) <= Clock.now then
         s.brakeWait = 0.0
         if s.repairing then
-            finishRepair(bot, s, hp, maxHp, "aborted", "veh", shortType)
+            finishRepair(bot, s, hp, maxHp, "aborted", "retreat", "veh", shortType, speed)
         end
         if (s.retreatElapsed or 0) == 0 then
             s.rearProbeAt = nil -- fresh probe at start of each retreat
@@ -364,9 +381,13 @@ function VehicleRepair.UpdateGround(bot, v, d, deltaTime, fighting, outsideBound
         s.retreatElapsed = 0.0
     end
 
-    -- Self-repair only when out of active combat and inside the combat area (never stops fighting with an enemy in view).
-    local speed = math.sqrt((v.velocityX or 0.0) ^ 2 + (v.velocityZ or 0.0) ^ 2)
-    local canRepair = not outsideBounds and not fighting and s.counterStartedAt == nil
+    -- Ground self-repair: brake to a near-full stop inside the combat area and hold fire/reload during the cycle
+    -- (EIAFire resets the self-repair ring in BFV, while turret tracking / sightlines alone do not).
+    local abortWhy = outsideBounds and "outside"
+        or hullTurnNeeded and "hullTurn"
+        or s.counterStartedAt ~= nil and "counter"
+        or nil
+    local canRepair = abortWhy == nil
     local eligibleToStart = canRepair and not s.repairing and frac < REPAIR_START_FRAC
         and Clock.now >= s.repairCooldownUntil
         and Clock.now - s.lastHitAt >= GROUND_SAFE_WAIT
@@ -375,7 +396,19 @@ function VehicleRepair.UpdateGround(bot, v, d, deltaTime, fighting, outsideBound
     if eligibleToStart and speed > REPAIR_STOP_SPEED then
         s.brakeWait = (s.brakeWait or 0.0) + deltaTime
         if s.brakeWait <= REPAIR_BRAKE_MAX then
-            bot.move.forward = 0.0
+            local brakeForward = 0.0
+            if v.forward then
+                local fl = math.sqrt(v.forward.x * v.forward.x + v.forward.z * v.forward.z)
+                if fl > 1e-3 then
+                    local along = ((v.velocityX or 0.0) * v.forward.x + (v.velocityZ or 0.0) * v.forward.z) / fl
+                    if along > REPAIR_BRAKE_MIN_SPEED then
+                        brakeForward = -1.0
+                    elseif along < -REPAIR_BRAKE_MIN_SPEED then
+                        brakeForward = 1.0
+                    end
+                end
+            end
+            bot.move.forward = brakeForward
             bot.move.turn = 0.0
             bot.move.strafe = 0.0
             bot.action.fire = false
@@ -389,7 +422,7 @@ function VehicleRepair.UpdateGround(bot, v, d, deltaTime, fighting, outsideBound
         return false
     end
     s.brakeWait = 0.0
-    if tickSelfRepair(bot, s, hp, maxHp, frac, canRepair, GROUND_SAFE_WAIT, "veh", shortType, speed) then
+    if tickSelfRepair(bot, s, hp, maxHp, frac, canRepair, abortWhy, GROUND_SAFE_WAIT, "veh", shortType, speed, true) then
         bot.move.forward = 0.0
         bot.move.turn = 0.0
         bot.move.strafe = 0.0
@@ -436,8 +469,12 @@ function VehicleRepair.UpdatePlane(bot, f, deltaTime, safeCruise)
         tickCountermeasure(bot, s, underFire and frac < PLANE_COUNTER_FRAC, hp, maxHp, "plane", shortType, false)
     end
 
-    local canRepair = safeCruise and not f.press and s.counterStartedAt == nil
-    return tickSelfRepair(bot, s, hp, maxHp, frac, canRepair, PLANE_SAFE_WAIT, "plane", shortType)
+    local abortWhy = (not safeCruise) and "unsafeCruise"
+        or f.press and "bombPress"
+        or s.counterStartedAt ~= nil and "counter"
+        or nil
+    local canRepair = abortWhy == nil
+    return tickSelfRepair(bot, s, hp, maxHp, frac, canRepair, abortWhy, PLANE_SAFE_WAIT, "plane", shortType, nil, false)
 end
 
 return VehicleRepair

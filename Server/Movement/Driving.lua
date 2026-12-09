@@ -136,6 +136,12 @@ local steerAxesByType = {} -- vehicle typeName -> confirmed land steering axis s
 local halfLenCache = {}   -- typeName -> half-length in metres (memoized)
 
 local DEAD_STEER_MIN_RAD = 0.08 -- rad turned in commanded direction to confirm steering axis works
+local DEAD_STEER_TURN_CMD = 0.65 -- min steering command to run the dead-steering watchdog
+local DEAD_STEER_WINDOW = 2.0 -- s of unresponsive steering before recalibrating or flipping axis
+local DEAD_STEER_MIN_SPEED = 0.8 -- m/s min speed for rolling dead-steering watchdog
+local DEAD_STEER_TRACKED_SPEED = 1.5 -- m/s min speed for moving tracked recalibration
+local DEAD_STEER_PIVOT_THROTTLE = 0.15 -- max |move.forward| treated as an in-place tracked pivot
+local HULL_TURN_BUSY_THRESHOLD = 0.1 -- min TankGun hull-turn demand that defers ground self-repair
 local STEEP_TRACKED_PITCH = 0.29 -- ~16.9 deg tracked hillside stall threshold
 local STEEP_WHEELED_PITCH = 0.26 -- ~15.1 deg wheeled hillside stall threshold
 local STEEP_TRACKED_STEP = 1.65 -- m ground rise ahead for tracked steep stall
@@ -457,13 +463,15 @@ applySteering = function(bot, d, v, deltaTime)
         return
     end
     local rawTurn = move.turn
-    -- Runtime dead-steering watchdog: if strong steering (>= 0.65) while moving freely produces
-    -- < DEAD_STEER_MIN_RAD progress in the commanded direction over 2.0 s, flip to the other axis or recalibrate.
-    -- Never trigger while physically wedged/reversing at 0 m/s, and never flip tracked land hulls onto EIAStrafe.
+    -- Runtime dead-steering watchdog: if strong steering (>= DEAD_STEER_TURN_CMD) while moving freely or pivoting
+    -- produces < DEAD_STEER_MIN_RAD progress in the commanded direction over DEAD_STEER_WINDOW s, flip to the other
+    -- axis or recalibrate. Never trigger while wedged/reversing, and never flip tracked land hulls onto EIAStrafe.
     local spd = math.sqrt((v.velocityX or 0) ^ 2 + (v.velocityZ or 0) ^ 2)
     local wedgedOrReversing = (d.reverseCount or 0) > 0 or (d.stuckTimer or 0) >= 3.0
-    local activeTurnMove = spd >= 0.8 or (d.tracked and not wedgedOrReversing and (d.pivotTimer or 0) > 0)
-    if math.abs(rawTurn) >= 0.65 and activeTurnMove and not wedgedOrReversing then
+    local trackedPivot = d.tracked and not wedgedOrReversing
+        and ((d.pivotTimer or 0) > 0 or math.abs(move.forward) <= DEAD_STEER_PIVOT_THROTTLE)
+    local activeTurnMove = spd >= DEAD_STEER_MIN_SPEED or trackedPivot
+    if math.abs(rawTurn) >= DEAD_STEER_TURN_CMD and activeTurnMove and not wedgedOrReversing then
         local curYaw = hullYaw(v)
         local cmdSign = rawTurn > 0 and 1.0 or -1.0
         if (d.deadSteerTimer or 0) == 0 then
@@ -485,22 +493,22 @@ applySteering = function(bot, d, v, deltaTime)
             d.deadSteerTimer, d.deadSteerStartYaw, d.deadSteerMaxTurn = 0.0, curYaw, 0.0
         else
             d.deadSteerTimer = (d.deadSteerTimer or 0.0) + deltaTime
-            if d.deadSteerTimer >= 2.0 then
+            if d.deadSteerTimer >= DEAD_STEER_WINDOW then
                 local peakTurn = d.deadSteerMaxTurn or 0.0
                 d.deadSteerTimer, d.deadSteerMaxTurn = 0.0, 0.0
                 if d.tracked and not axis.strafe then
-                    -- Tracked land hulls steer on EIAYaw only; never corrupt them onto EIAStrafe when terrain resists a turn.
-                    if spd >= 1.5 then
+                    -- Tracked land hulls steer on EIAYaw only; recalibrate when moving freely or pivoting in place.
+                    if spd >= DEAD_STEER_TRACKED_SPEED or trackedPivot then
                         axis.known, axis.attempts, axis.flips = false, 0, 0
-                        if d.typeName and steerAxesByType[d.typeName] and not steerAxesByType[d.typeName].strafe then
+                        if d.typeName and d.typeName ~= "?" and steerAxesByType[d.typeName] and not steerAxesByType[d.typeName].strafe then
                             steerAxesByType[d.typeName] = nil
                         end
                         Stats.Add("steerAxisRecalibrate")
-                        Log.Limited("steer watchdog", string.format("steering watchdog for %s (%s): tracked EIAYaw turned only %.3f rad in 2.0 s at %.1f m/s -> re-calibrating",
-                            tostring(v.type), bot.name, peakTurn, spd))
+                        Log.Limited("steer watchdog", string.format("steering watchdog for %s (%s): tracked EIAYaw turned only %.3f rad in %.1f s at %.1f m/s%s -> re-calibrating",
+                            tostring(v.type), bot.name, peakTurn, DEAD_STEER_WINDOW, spd, trackedPivot and " (pivot)" or ""))
                     end
                 else
-                    if d.typeName and steerAxesByType[d.typeName] and steerAxesByType[d.typeName].strafe == axis.strafe then
+                    if d.typeName and d.typeName ~= "?" and steerAxesByType[d.typeName] and steerAxesByType[d.typeName].strafe == axis.strafe then
                         steerAxesByType[d.typeName] = nil
                     end
                     axis.flips = (axis.flips or 0) + 1
@@ -510,8 +518,8 @@ applySteering = function(bot, d, v, deltaTime)
                             axis.sign = axis.otherSign
                         end
                         Stats.Add("steerAxisFlipped")
-                        Log.Limited("steer watchdog", string.format("steering watchdog for %s (%s): turned only %.3f rad in 2.0 s at %.1f m/s -> switched to %s (sign %s)",
-                            tostring(v.type), bot.name, peakTurn, spd, axis.strafe and "EIAStrafe" or "EIAYaw", axis.sign > 0 and "+" or "-"))
+                        Log.Limited("steer watchdog", string.format("steering watchdog for %s (%s): turned only %.3f rad in %.1f s at %.1f m/s -> switched to %s (sign %s)",
+                            tostring(v.type), bot.name, peakTurn, DEAD_STEER_WINDOW, spd, axis.strafe and "EIAStrafe" or "EIAYaw", axis.sign > 0 and "+" or "-"))
                     else
                         axis.known, axis.attempts, axis.flips = false, 0, 0
                         Stats.Add("steerAxisRecalibrate")
@@ -1444,11 +1452,18 @@ local function drive(bot, deltaTime, alive)
             d.progressTimer, d.progressMark = 0.0, v.position -- (no back-off either)
         end
         -- Vehicle self-repair & defensive smoke/quick-repair (land armour only, never while swimming offshore).
+        -- Only fixed-hull turn demand defers self-repair; distant sightlines do not abort the hold.
         local onLandArmour = not (d.watercraft and not d.ashore)
-        if onLandArmour and VehicleRepair.UpdateGround(bot, v, d, deltaTime, d.fighting, bot.bounds and bot.bounds.outside) then
-            if bot.action.selfRepair or (VehicleRepair.IsRepairing and VehicleRepair.IsRepairing(v.id)) then
+        local hullTurnNeeded = stop == true and math.abs(turn or 0.0) > HULL_TURN_BUSY_THRESHOLD
+        if onLandArmour and VehicleRepair.UpdateGround(bot, v, d, deltaTime, hullTurnNeeded, bot.bounds and bot.bounds.outside) then
+            if bot.action.selfRepair then
                 d.calPhase = 0
                 bot.move.forward = 0.0
+                bot.move.turn = 0.0
+                bot.move.strafe = 0.0
+            elseif VehicleRepair.IsRepairing and VehicleRepair.IsRepairing(v.id) then
+                -- Pre-repair braking: preserve VehicleRepair's counter-throttle forward input while keeping steering zeroed.
+                d.calPhase = 0
                 bot.move.turn = 0.0
                 bot.move.strafe = 0.0
             else
