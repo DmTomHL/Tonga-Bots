@@ -229,7 +229,7 @@ local function assign(alive, botsById)
         local candidates = {}
         for _, entry in ipairs(alive) do
             local bot = botsById[entry.id]
-            if entry.team == team and bot and free(bot, entry.position) then
+            if entry.team == team and not entry.onGunPost and bot and free(bot, entry.position) then
                 table.insert(candidates, entry)
             end
         end
