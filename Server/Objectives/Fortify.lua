@@ -23,6 +23,11 @@ local TEAM_JOBS = 3           -- stations built at once per team
 -- Other fortifications (sandbags, wire, foxholes ...) within FORT_RANGE of a held flag. Not window boards or ladders
 -- (up a wall, out of the tool's reach), nor tower-sized pieces.
 local FORT_RANGE = 30.0
+local EMPLACEMENT_RANGE = 60.0      -- m from a held flag for Support-only emplacements (AA / AT / MG)
+local EMPLACEMENT_MAX_HEALTH = 800.0 -- maxHealth ceiling for buildable heavy emplacements (Bofors / Flak / AT)
+local EMPLACEMENT_PRIORITY = 10     -- sort after supply stations (1-2), ahead of generic sandbags (99)
+local TEAM_EMPLACEMENT_JOBS = 2     -- concurrent Support-only emplacement builds per team
+local FLAG_EMPLACEMENT_JOBS = 1     -- concurrent emplacement builds per flag
 local TEAM_FORT_JOBS = 4
 local FLAG_FORT_JOBS = 1
 local FORT_MAX_HEALTH = 300.0
@@ -75,6 +80,7 @@ local function scan()
         wirePieces = wires
         return list
     end
+    local skippedSpec = {}
     local iterator = EntityManager:GetIterator("ServerReconstructionEntity")
     local entity = iterator:Next()
     while entity do
@@ -89,9 +95,13 @@ local function scan()
                 table.insert(wires, { entity = piece, pos = transform.trans })
                 Stats.Add("navWireBuildsSkipped")
             end
-            local isFort = not isStation and not isWire and not FORT_SKIP[category] and (piece.maxHealth or 0) < FORT_MAX_HEALTH
-            if isStation or isFort then
-                local nearest, nearestDistance = nil, isStation and STATION_RANGE or FORT_RANGE
+            local isSpecialized = (piece.reconstructionType or 0) == 1
+            local isEmplacement = not isStation and not isWire and not FORT_SKIP[category]
+                and isSpecialized and (piece.maxHealth or 0) <= EMPLACEMENT_MAX_HEALTH
+            local isFort = not isStation and not isWire and not isEmplacement and not FORT_SKIP[category]
+                and (piece.maxHealth or 0) < FORT_MAX_HEALTH
+            if isStation or isEmplacement or isFort then
+                local nearest, nearestDistance = nil, isStation and STATION_RANGE or (isEmplacement and EMPLACEMENT_RANGE or FORT_RANGE)
                 for _, p in ipairs(points) do
                     local distance = flat(transform.trans, p.position)
                     if distance <= nearestDistance then
@@ -100,15 +110,24 @@ local function scan()
                 end
                 if nearest then
                     table.insert(list, { entity = piece, key = nearest.key, category = category ~= "" and category or "fortification",
-                        restriction = d.TeamRestriction or 0, distance = nearestDistance, fort = isFort })
+                        restriction = d.TeamRestriction or 0, distance = nearestDistance, fort = isFort, emplacement = isEmplacement })
+                elseif isEmplacement and not surveyed then
+                    local bestD = math.huge
+                    for _, p in ipairs(points) do
+                        bestD = math.min(bestD, flat(transform.trans, p.position))
+                    end
+                    table.insert(skippedSpec, string.format("%s(%.0fhp,%.0fm)", category ~= "" and category or "?", piece.maxHealth or 0, bestD))
                 end
+            elseif isSpecialized and not isStation and not isWire and not surveyed then
+                table.insert(skippedSpec, string.format("%s(%.0fhp,skip)", category ~= "" and category or "?", piece.maxHealth or 0))
             end
         end
         entity = iterator:Next()
     end
     wirePieces = wires
     table.sort(list, function(a, b)
-        local pa, pb = Build.SUPPLY_PRIORITY[a.category] or 99, Build.SUPPLY_PRIORITY[b.category] or 99
+        local pa = Build.SUPPLY_PRIORITY[a.category] or (a.emplacement and EMPLACEMENT_PRIORITY or 99)
+        local pb = Build.SUPPLY_PRIORITY[b.category] or (b.emplacement and EMPLACEMENT_PRIORITY or 99)
         if pa ~= pb then
             return pa < pb
         end
@@ -121,7 +140,7 @@ local function scan()
             local parts = {}
             local forts, fortsBuilt, kinds = 0, 0, {}
             for _, s in ipairs(list) do
-                if s.key == p.key and s.fort then
+                if s.key == p.key and (s.fort or s.emplacement) then
                     forts += 1
                     fortsBuilt += s.entity.isConstructed and 1 or 0
                     kinds[s.category] = (kinds[s.category] or 0) + 1
@@ -136,9 +155,12 @@ local function scan()
             for kind, n in pairs(kinds) do
                 table.insert(kindParts, kind .. " " .. n)
             end
-            Log.Info(string.format("fortify: flag %s - %d supply / repair station(s) within %.0f m%s; %d other fortification(s) within %.0f m, %d built {%s}",
-                p.name, #parts, STATION_RANGE, #parts > 0 and (": " .. table.concat(parts, "; ")) or "", forts, FORT_RANGE, fortsBuilt,
+            Log.Info(string.format("fortify: flag %s - %d supply / repair station(s) within %.0f m%s; %d other fortification(s) within %.0f/%.0f m, %d built {%s}",
+                p.name, #parts, STATION_RANGE, #parts > 0 and (": " .. table.concat(parts, "; ")) or "", forts, FORT_RANGE, EMPLACEMENT_RANGE, fortsBuilt,
                 table.concat(kindParts, ", ")))
+        end
+        if #skippedSpec > 0 then
+            Log.Info("fortify: skipped specialized piece(s): " .. table.concat(skippedSpec, ", "))
         end
     end
     return list
@@ -184,26 +206,35 @@ end
 -- team, and one the game's build tool takes.
 local function stationsFor(team)
     local list = {}
-    local stationCount, fortCount, perFlag = 0, 0, {}
+    local stationCount, empCount, fortCount, perFlag, perFlagEmp = 0, 0, 0, {}, {}
     for _, s in ipairs(stations) do
         local p = Points.Get(s.key)
         local piece = s.entity
-        -- (Stations first - the list is sorted so - up to TEAM_JOBS; then the other fortifications, up to
-        -- TEAM_FORT_JOBS, FLAG_FORT_JOBS a flag.)
-        local room = s.fort and (fortCount < TEAM_FORT_JOBS and (perFlag[s.key] or 0) < FLAG_FORT_JOBS) or (not s.fort and stationCount < TEAM_JOBS)
+        -- (Stations first, then Support-only emplacements, then other fortifications; each uses its own per-team cap.)
+        local room
+        if s.emplacement then
+            room = empCount < TEAM_EMPLACEMENT_JOBS and (perFlagEmp[s.key] or 0) < FLAG_EMPLACEMENT_JOBS
+        elseif s.fort then
+            room = fortCount < TEAM_FORT_JOBS and (perFlag[s.key] or 0) < FLAG_FORT_JOBS
+        else
+            room = stationCount < TEAM_JOBS
+        end
         if room and p and Points.Secured(p, team) and (s.restriction == 0 or s.restriction == team) and piece.isValid and piece.isEnabled
-            and not piece.isConstructed and ((piece.reconstructionType or 0) == 0 or (s.fort and piece.reconstructionType == 1))
+            and not piece.isConstructed and ((piece.reconstructionType or 0) == 0 or ((s.fort or s.emplacement) and piece.reconstructionType == 1))
             and not ((piece.currentHealth or 0) > 0 and (piece.team or 0) ~= 0 and piece.team ~= team) and Build.ToolCanBuild(piece, team) then
             noteProgress(piece)
             if buildableNow(s) then
                 table.insert(list, s)
-                if s.fort then
+                if s.emplacement then
+                    empCount += 1
+                    perFlagEmp[s.key] = (perFlagEmp[s.key] or 0) + 1
+                elseif s.fort then
                     fortCount += 1
                     perFlag[s.key] = (perFlag[s.key] or 0) + 1
                 else
                     stationCount += 1
                 end
-                if stationCount >= TEAM_JOBS and fortCount >= TEAM_FORT_JOBS then
+                if stationCount >= TEAM_JOBS and empCount >= TEAM_EMPLACEMENT_JOBS and fortCount >= TEAM_FORT_JOBS then
                     break
                 end
             end
@@ -268,7 +299,7 @@ local function assign(alive, botsById)
                     jobs[best.id] = old
                 else
                     jobs[best.id] = { station = s, at = at, since = Clock.now }
-                    Stats.Add(s.fort and "fortifyFortJobs" or "fortifyJobs")
+                    Stats.Add((s.fort or s.emplacement) and "fortifyFortJobs" or "fortifyJobs")
                     if specialized then
                         Stats.Add("fortifyEmplacementJobs")
                     end
@@ -406,7 +437,7 @@ function Fortify.Move(bot, transform, deltaTime)
     o.activity = string.format("building: %.0f / %.0f (%s, %s)", piece.currentHealth or 0, piece.maxHealth or 0, state, Build.Describe(bot))
     if state == "done" and not job.finishedLogged then
         job.finishedLogged = true
-        Stats.Add(job.station.fort and "fortifyFortsFinished" or "fortifyFinished")
+        Stats.Add((job.station.fort or job.station.emplacement) and "fortifyFortsFinished" or "fortifyFinished")
         if piece.reconstructionType == 1 then
             Stats.Add("fortifyEmplacementsFinished")
             Log.Info(string.format("fortify: %s built an emplacement (%s) by flag %s at [%.0f, %.0f, %.0f]", bot.name,
