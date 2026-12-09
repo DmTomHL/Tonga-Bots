@@ -69,11 +69,13 @@ function TankGun.OnSoldierHit(giver)
 end
 
 local mountLimitsCache = {}
+local aaGunCache = {}
 
 function TankGun.Reset()
     shots = {}
     recentDamage = {}
     mountLimitsCache = {}
+    aaGunCache = {}
 end
 
 local SOLDIER_RANGE, ARMOUR_RANGE = 150.0, 250.0  -- targeting, and the main gun's fire
@@ -140,6 +142,48 @@ local DRIVE_ON_AFTER = 6.0
 
 local FIXED_TRAVERSE = 0.2094 -- a fixed gun's own traverse, +-12 deg (Churchill Gun Carrier)
 
+-- Anti-air targeting and 3D ballistic lead (stationary/towable AA emplacements and mobile AA tanks).
+-- Accuracy ramps smoothly from far to near: wide flak bursts at 350-450 m, tighter tracking at or under 110 m.
+local AA_ENGAGE_RANGE = 450.0         -- m 3D max engagement range
+local AA_BELOW_MARGIN = 20.0          -- m max target altitude drop below gun
+local AA_DEFAULT_SPEED = 700.0        -- m/s fallback AA cannon muzzle speed
+local AA_MIN_GUN_SPEED = 200.0        -- m/s minimum valid weapon speed from GetWeapons
+local AA_MAX_PLANE_SPEED = 220.0      -- m/s sanity clamp on raw aircraft velocity sample
+local AA_MAX_FLIGHT_TIME = 1.2        -- s max ballistic lead flight time
+local AA_VEL_SMOOTH = 5.0             -- 1/s aircraft velocity EMA rate
+local AA_LEAD_NEAR = 0.88             -- lead fraction at close range (<= AA_WOBBLE_NEAR)
+local AA_LEAD_FAR = 0.65              -- lead fraction at max range (AA_ENGAGE_RANGE)
+local AA_YAW_RATE = 1.15              -- rad/s turret/mount yaw slew limit
+local AA_PITCH_RATE = 0.85            -- rad/s turret/mount pitch slew limit
+local AA_ON_AIM = 0.12                -- rad fire-cone tolerance around wanted aim
+local AA_PICK_INTERVAL = 0.35         -- s aircraft target re-pick period
+local AA_PICK_SIGHT_CHECKS = 3        -- max sky sightline raycasts per pick
+local AA_LINE_EVERY = 0.30            -- s periodic sky sightline and friendly-plane check
+local AA_LOST_TIME = 3.0              -- s blocked or out-of-arc timeout before dropping lock
+local AA_TARGET_CLEARANCE = 18.0      -- m sky sight ray stop margin short of aircraft
+local AA_RAY_START_OUT = 2.5          -- m ray start offset outside gun geometry
+local AA_GUN_HEIGHT = 2.0             -- m approximate barrel origin height above mount
+local AA_FRIENDLY_PLANE_RADIUS = 16.0 -- m clearance around friendly planes near line of fire
+local AA_KEEP_BONUS = 120.0           -- m score bonus to keep current aircraft lock
+local AA_ATTACKER_BONUS = 1000.0      -- m score bonus for an aircraft that recently damaged us
+local AA_REACT_BASE = 1.00            -- s base reaction delay on new aircraft lock
+local AA_REACT_VAR = 0.80             -- s random reaction jitter on new aircraft lock
+local AA_REACT_RANGE = 0.60           -- s extra reaction delay scaled by range fraction
+local AA_WOBBLE_NEAR = 110.0          -- m range below which aim spread stays at AA_WOBBLE_BASE
+local AA_WOBBLE_RAMP = 340.0          -- m distance span over which spread ramps to full (450 m)
+local AA_WOBBLE_BASE = 0.030          -- rad aim spread at close range
+local AA_WOBBLE_RANGE_MAX = 0.090     -- rad extra aim spread added at max range
+local AA_WOBBLE_FIRING = 1.30         -- spread multiplier while firing a burst
+local AA_WOBBLE_EVERY = 0.25          -- s base interval between wobble goal picks
+local AA_WOBBLE_EVERY_VAR = 0.20      -- s random jitter on wobble goal interval
+local AA_WOBBLE_SMOOTH = 5.0          -- 1/s wobble EMA follow rate
+local AA_BURST_MIN = 0.90             -- s minimum AA burst length
+local AA_BURST_VAR = 0.80             -- s random extra AA burst length (0.9-1.7 s)
+local AA_PAUSE_MIN = 1.30             -- s minimum cooling pause between AA bursts
+local AA_PAUSE_VAR = 0.90             -- s random extra cooling pause (1.3-2.2 s)
+local AA_PITCH_MARGIN = 0.03          -- rad elevation arc tolerance
+local AA_GUN_REREAD = 5.0             -- s interval to retry reading AA ballistics if low tier
+
 local TWO_PI = 2 * math.pi
 
 -- A casemate (fixed-gun, no turret) vehicle: true and the barrel's yaw off the hull's front (the Archer fires backward).
@@ -177,7 +221,8 @@ local function mountLimits(typeName)
     local lower = key:lower()
     local maxYaw, minPitch, maxPitch = math.pi, -0.32, 0.85
     if lower:find("_aa_", 1, true) or lower:find("bofors", 1, true) or lower:find("flak", 1, true)
-        or lower:find("type10", 1, true) or lower:find("coastal", 1, true) then
+        or lower:find("type10", 1, true) or lower:find("coastal", 1, true)
+        or lower:find("valentineaa", 1, true) or lower:find("wirbelwind", 1, true) or lower:find("ostwind", 1, true) then
         maxYaw, minPitch, maxPitch = math.pi, -0.18, 1.25 -- 360 deg yaw, -10..+72 deg pitch
     elseif lower:find("pak40", 1, true) or lower:find("6pounder", 1, true) then
         maxYaw, minPitch, maxPitch = 0.35, -0.18, 0.28 -- +-20 deg yaw (inside shield stop), -10..+16 deg pitch
@@ -187,6 +232,22 @@ local function mountLimits(typeName)
     end
     mountLimitsCache[key] = { maxYaw, minPitch, maxPitch }
     return maxYaw, minPitch, maxPitch
+end
+
+local function isAAGun(typeName)
+    if not typeName or typeName == "" or typeName == "?" then
+        return false
+    end
+    local cached = aaGunCache[typeName]
+    if cached ~= nil then
+        return cached
+    end
+    local l = typeName:lower()
+    local res = l:find("_aa_", 1, true) ~= nil or l:find("bofors", 1, true) ~= nil or l:find("flak", 1, true) ~= nil
+        or l:find("type10", 1, true) ~= nil or l:find("wirbelwind", 1, true) ~= nil
+        or l:find("ostwind", 1, true) ~= nil or l:find("valentineaa", 1, true) ~= nil
+    aaGunCache[typeName] = res
+    return res
 end
 
 -- True when `targetPos` lies within `maxYaw` and `[minPitch, maxPitch]` of the emplacement's fixed base `v.forward`.
@@ -435,6 +496,251 @@ local function pickTarget(bot, v, g, alive, me, mainGun, fixedMount)
     return nil
 end
 
+-- Reads an AA gun's muzzle speed and gravity from GetWeapons (preferring explosive AA cannons).
+local function readAAGun(bot, v, g, deltaTime)
+    g.aaGunTimer = (g.aaGunTimer or 0.0) - deltaTime
+    if g.aaGunVehicle ~= v.id then
+        g.aaGunVehicle, g.aaGun, g.aaGunTimer = v.id, nil, 0.0
+    end
+    if (g.aaGun and g.aaGun.tier == 3) or g.aaGunTimer > 0.0 then
+        return
+    end
+    g.aaGunTimer = AA_GUN_REREAD
+    local best, bestTier = nil, -1
+    for _, gun in ipairs(v.entity:GetWeapons()) do
+        if gun.speed and gun.speed >= AA_MIN_GUN_SPEED then
+            local tier = gun.explosive and (gun.position and 3 or 2) or 1
+            if tier > bestTier or (tier == bestTier and gun.speed > best.speed) then
+                best, bestTier = gun, tier
+            end
+        end
+    end
+    local before = g.aaGun
+    g.aaGun = best and { speed = best.speed, gravity = best.gravity or GRAVITY, read = true, tier = bestTier }
+        or { speed = AA_DEFAULT_SPEED, gravity = GRAVITY, read = false, tier = 0 }
+    if before and before.tier == g.aaGun.tier and before.speed == g.aaGun.speed then
+        return
+    end
+    Log.Limited("aa gun", string.format("%s in %s: AA shell %s - %.0f m/s, gravity %.2f (tier %d)", bot.name,
+        (v.type or "?"):match("[^/]+$") or "?", best and "read" or "assumed", g.aaGun.speed, g.aaGun.gravity, bestTier))
+end
+
+-- Clear sky sightline from gun origin toward `targetPos`, stopping AA_TARGET_CLEARANCE short of the aircraft.
+local function airSightClear(gunPos, targetPos)
+    local dx, dy, dz = targetPos.x - gunPos.x, targetPos.y - gunPos.y, targetPos.z - gunPos.z
+    local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if dist <= AA_TARGET_CLEARANCE + AA_RAY_START_OUT + 1.0 then
+        return true
+    end
+    local inv = 1.0 / dist
+    local s, e = inv * AA_RAY_START_OUT, inv * (dist - AA_TARGET_CLEARANCE)
+    Stats.Add("tankSightChecks")
+    return Perception.SightFraction(
+        vector.create(gunPos.x + dx * s, gunPos.y + dy * s, gunPos.z + dz * s),
+        vector.create(gunPos.x + dx * e, gunPos.y + dy * e, gunPos.z + dz * e)
+    ) > 1
+end
+
+-- True when a friendly aircraft lies within AA_FRIENDLY_PLANE_RADIUS of the segment gunPos -> aimPos.
+local function friendlyPlaneInLine(v, team, gunPos, aimPos)
+    local dx, dy, dz = aimPos.x - gunPos.x, aimPos.y - gunPos.y, aimPos.z - gunPos.z
+    local lenSq = dx * dx + dy * dy + dz * dz
+    if lenSq < 1e-2 then
+        return false
+    end
+    local rSq = AA_FRIENDLY_PLANE_RADIUS * AA_FRIENDLY_PLANE_RADIUS
+    for _, other in ipairs(Vehicles.List()) do
+        if other.airplane and other.id ~= v.id and other.crewTeam == team then
+            local p = other.position
+            local ox, oy, oz = p.x - gunPos.x, p.y - gunPos.y, p.z - gunPos.z
+            local t = (ox * dx + oy * dy + oz * dz) / lenSq
+            if t > 0.0 and t < 1.0 then
+                local px, py, pz = ox - dx * t, oy - dy * t, oz - dz * t
+                if px * px + py * py + pz * pz <= rSq then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function byAirScore(a, b)
+    return a.score < b.score
+end
+
+-- Picks the best crewed enemy combat aircraft inside range, mount arc, and sky sightline.
+local function pickAirTarget(bot, v, g, me, mMaxYaw, mMinPitch, mMaxPitch)
+    local team = bot.player.teamId
+    local gunPos = vector.create(me.x, me.y + AA_GUN_HEIGHT, me.z)
+    local candidates = {}
+    for _, other in ipairs(Vehicles.List()) do
+        if other.airplane and other.entity.isValid and other.crewTeam ~= team and (other.crewTeam == 1 or other.crewTeam == 2) then
+            local pilot = other.entity:GetPlayerInEntry(0)
+            local t = pilot and pilot.teamId ~= team and (pilot.teamId == 1 or pilot.teamId == 2) and other.entity.transform
+            local pos = t and t.trans
+            if pos and pos.y >= me.y - AA_BELOW_MARGIN then
+                local dist = vector.magnitude(pos - me)
+                if dist <= AA_ENGAGE_RANGE and withinMountArc(v, me, pos, mMaxYaw, mMinPitch, mMaxPitch) then
+                    local cid = "v" .. tostring(other.id)
+                    local isAttacker = g.attackerTimer > 0 and pilot.id == g.attackerId
+                    local isCurrent = g.airTarget ~= nil and g.airTarget.id == cid
+                    local score = dist - (isCurrent and AA_KEEP_BONUS or 0.0) - (isAttacker and AA_ATTACKER_BONUS or 0.0)
+                    table.insert(candidates, { id = cid, vehicleId = other.id, entity = other.entity, position = pos, d = dist,
+                        name = (other.type or "?"):match("[^/]+$") or "plane", vehicle = true, air = true, score = score })
+                end
+            end
+        end
+    end
+    if #candidates > 1 then
+        table.sort(candidates, byAirScore)
+    end
+    for i, c in ipairs(candidates) do
+        if i > AA_PICK_SIGHT_CHECKS then
+            break
+        end
+        if airSightClear(gunPos, c.position) then
+            return c
+        end
+    end
+    return nil
+end
+
+local function clearAirLock(g)
+    g.airTarget, g.airLeadId, g.airLeadPos, g.airBurstActive, g.airLostTimer = nil, nil, nil, false, 0.0
+end
+
+-- Anti-air tracking, 3D ballistic lead, and burst firing against enemy aircraft.
+-- Returns (handled, stopHull, target). When no aircraft is engageable, returns (false, false, nil) so ground combat runs.
+local function updateAntiAir(bot, v, g, deltaTime, me, seat, fixedMount, mMaxYaw, mMinPitch, mMaxPitch)
+    readAAGun(bot, v, g, deltaTime)
+    local team = bot.player.teamId
+    local target = g.airTarget
+    if target then
+        local pilot = target.entity and target.entity.isValid and target.entity:GetPlayerInEntry(0)
+        local t = pilot and pilot.teamId ~= team and (pilot.teamId == 1 or pilot.teamId == 2) and target.entity.transform
+        local pos = t and t.trans
+        local dist = pos and pos.y >= me.y - AA_BELOW_MARGIN and vector.magnitude(pos - me) or nil
+        if dist and dist <= AA_ENGAGE_RANGE then
+            target.position, target.d = pos, dist
+        else
+            target = nil
+            g.airPickTimer = 0.0
+        end
+    end
+    g.airPickTimer = (g.airPickTimer or 0.0) - deltaTime
+    if g.airPickTimer <= 0.0 then
+        g.airPickTimer = AA_PICK_INTERVAL
+        target = pickAirTarget(bot, v, g, me, mMaxYaw, mMinPitch, mMaxPitch) or target
+    end
+    if not target then
+        clearAirLock(g)
+        return false, false, nil
+    end
+    g.airTarget = target
+    local rangeFrac = math.clamp((target.d - AA_WOBBLE_NEAR) / AA_WOBBLE_RAMP, 0.0, 1.0)
+    -- 30 Hz smoothed 3D aircraft velocity from live entity transform.
+    if g.airLeadId == target.id and g.airLeadPos and deltaTime > 1e-4 then
+        local raw = (target.position - g.airLeadPos) / deltaTime
+        if vector.magnitude(raw) < AA_MAX_PLANE_SPEED then
+            local prev = g.airVel or vector.create(0, 0, 0)
+            g.airVel = prev + (raw - prev) * math.min(1.0, deltaTime * AA_VEL_SMOOTH)
+        end
+    else
+        g.airVel = vector.create(0, 0, 0)
+        g.airReaction = AA_REACT_BASE + math.random() * AA_REACT_VAR + rangeFrac * AA_REACT_RANGE
+        g.airBurstActive, g.airBurstTimer, g.airLineTimer, g.airBlocked, g.airLostTimer = false, 0.0, 0.0, false, 0.0
+        g.engagedId = target.id
+        Stats.Add("aaAirTargets")
+        Log.Limited("aa target", string.format("%s in %s: tracking %s at %.0f m (alt +%.0f m)", bot.name,
+            (v.type or "?"):match("[^/]+$") or "?", target.name, target.d, target.position.y - me.y))
+    end
+    g.airLeadId, g.airLeadPos = target.id, target.position
+    local gun = g.aaGun
+    local gunPos = vector.create(me.x, me.y + AA_GUN_HEIGHT, me.z)
+    local shellSpeed = math.max(gun.speed, AA_MIN_GUN_SPEED)
+    local vel = g.airVel or vector.create(0, 0, 0)
+    local leadScale = AA_LEAD_NEAR - (AA_LEAD_NEAR - AA_LEAD_FAR) * rangeFrac
+    local flight = math.min(target.d / shellSpeed, AA_MAX_FLIGHT_TIME)
+    local lead1 = target.position + vel * (flight * leadScale)
+    flight = math.min(vector.magnitude(lead1 - gunPos) / shellSpeed, AA_MAX_FLIGHT_TIME)
+    local aimAt = target.position + vel * (flight * leadScale) + vector.create(0, 0.5 * gun.gravity * flight * flight, 0)
+
+    -- Compute hull-relative wanted yaw/pitch. On fixedMount emplacements the seat turns with the gun, so use v.forward.
+    local rawRel, rawPitch = nil, nil
+    if not fixedMount then
+        local nativeYaw, nativePitch = bot.player:GetVehicleAimAt(aimAt)
+        if nativeYaw then
+            rawRel, rawPitch = -wrapPi(nativeYaw), nativePitch
+        end
+    end
+    if not rawRel then
+        local forward = (fixedMount and v.forward) or (seat and seat.forward) or v.forward
+        local fLen = forward and math.sqrt(forward.x * forward.x + forward.z * forward.z) or 0.0
+        if fLen < 1e-3 then
+            return true, not fixedMount, target
+        end
+        local ex, ez = aimAt.x - gunPos.x, aimAt.z - gunPos.z
+        local eh = math.max(math.sqrt(ex * ex + ez * ez), 0.5)
+        rawRel = wrapPi(math.atan2(ex, ez) - math.atan2(forward.x, forward.z))
+        rawPitch = math.atan2(aimAt.y - gunPos.y, eh) - math.atan2(forward.y, fLen)
+    end
+    local inArc = (mMaxYaw >= math.pi - 0.01 or math.abs(rawRel) <= mMaxYaw + 0.02)
+        and rawPitch >= mMinPitch - AA_PITCH_MARGIN and rawPitch <= mMaxPitch + AA_PITCH_MARGIN
+    local targetRel, targetPitch = math.clamp(rawRel, -mMaxYaw, mMaxYaw), math.clamp(rawPitch, mMinPitch, mMaxPitch)
+
+    -- Distance-progressive wobble: wide flak bracketing at 350-450 m, tighter tracking as the plane closes in.
+    g.airWobbleTimer = (g.airWobbleTimer or 0.0) - deltaTime
+    if g.airWobbleTimer <= 0.0 then
+        g.airWobbleTimer = AA_WOBBLE_EVERY + math.random() * AA_WOBBLE_EVERY_VAR
+        local spread = (AA_WOBBLE_BASE + rangeFrac * AA_WOBBLE_RANGE_MAX) * (g.airBurstActive and AA_WOBBLE_FIRING or 1.0)
+        g.airWobbleGoalYaw = (math.random() * 2.0 - 1.0) * spread
+        g.airWobbleGoalPitch = (math.random() * 2.0 - 1.0) * spread
+    end
+    local wAlpha = math.min(1.0, deltaTime * AA_WOBBLE_SMOOTH)
+    g.airWobbleYaw = (g.airWobbleYaw or 0.0) + ((g.airWobbleGoalYaw or 0.0) - (g.airWobbleYaw or 0.0)) * wAlpha
+    g.airWobblePitch = (g.airWobblePitch or 0.0) + ((g.airWobbleGoalPitch or 0.0) - (g.airWobblePitch or 0.0)) * wAlpha
+    local wantYaw = -math.clamp(targetRel + g.airWobbleYaw, -mMaxYaw, mMaxYaw)
+    local wantPitch = math.clamp(targetPitch + g.airWobblePitch, mMinPitch, mMaxPitch)
+    g.yaw = wrapPi((g.yaw or wantYaw) + math.clamp(wrapPi(wantYaw - (g.yaw or wantYaw)), -AA_YAW_RATE * deltaTime, AA_YAW_RATE * deltaTime))
+    g.pitch = (g.pitch or wantPitch) + math.clamp(wantPitch - (g.pitch or wantPitch), -AA_PITCH_RATE * deltaTime, AA_PITCH_RATE * deltaTime)
+    g.sentYaw, g.sentPitch = g.yaw < 0 and g.yaw + TWO_PI or g.yaw, g.pitch
+    bot.input:SetVehicleAim(g.sentYaw, g.sentPitch)
+
+    g.airReaction = (g.airReaction or 0.0) - deltaTime
+    g.airLineTimer = (g.airLineTimer or 0.0) - deltaTime
+    if g.airLineTimer <= 0.0 then
+        g.airLineTimer = AA_LINE_EVERY
+        g.airBlocked = not airSightClear(gunPos, target.position) or friendlyPlaneInLine(v, team, gunPos, aimAt)
+    end
+    if inArc and not g.airBlocked then
+        g.airLostTimer = 0.0
+    else
+        g.airLostTimer = (g.airLostTimer or 0.0) + deltaTime
+        if g.airLostTimer >= AA_LOST_TIME then
+            clearAirLock(g)
+            return false, false, nil
+        end
+    end
+    local slewedOn = math.abs(wrapPi(wantYaw - g.yaw)) < AA_ON_AIM and math.abs(wantPitch - g.pitch) < AA_ON_AIM
+    if inArc and slewedOn and g.airReaction <= 0.0 and not g.airBlocked then
+        g.airBurstTimer = (g.airBurstTimer or 0.0) - deltaTime
+        if g.airBurstTimer <= 0.0 then
+            g.airBurstActive = not g.airBurstActive
+            g.airBurstTimer = g.airBurstActive and (AA_BURST_MIN + math.random() * AA_BURST_VAR)
+                or (AA_PAUSE_MIN + math.random() * AA_PAUSE_VAR)
+        end
+        if g.airBurstActive then
+            bot.action.fire = true
+            Stats.Add("aaAirFireTicks")
+        end
+    else
+        g.airBurstActive = false
+        Stats.Add(not inArc and "aaAirArcBlocked" or (g.airBlocked and "aaAirLineBlocked" or "aaAirSlewWaits"))
+    end
+    return true, not fixedMount, target
+end
+
 -- Each think of a crew: the driver of an armoured vehicle (its main gun), or a rider (gunner = true: the seat's MG).
 -- Sets the gun's aim and the fire key. Returns stop, turn - the driver stands for this target (turn: the hull's steering
 -- toward it, when the gun can't reach it in elevation), and target (the table, or nil).
@@ -445,9 +751,6 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
     local mainGun = not gunner
     local seat = bot.player.seatTransform
     local me = seat and seat.trans or v.position
-    if mainGun then
-        readShell(bot, v, g, deltaTime)
-    end
     -- Hit while in the vehicle: that shooter first, for 8 s - a crew turning on whoever just fired at them.
     g.attackerTimer -= deltaTime
     do
@@ -471,6 +774,21 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
     local mMaxYaw, mMinPitch, mMaxPitch = math.pi, -1.2, 1.2
     if fixedMount then
         mMaxYaw, mMinPitch, mMaxPitch = mountLimits(v.type)
+    end
+    if (mainGun or fixedMount) and isAAGun(v.type) then
+        local aaMaxYaw, aaMinPitch, aaMaxPitch = mountLimits(v.type)
+        local airHandled, airStop, airTarget = updateAntiAir(bot, v, g, deltaTime, me, seat, fixedMount, aaMaxYaw, aaMinPitch, aaMaxPitch)
+        if airHandled then
+            g.target = airTarget
+            return airStop, 0, airTarget
+        end
+        if g.target and g.target.air then
+            g.target = nil
+            g.pickTimer = 0.0
+        end
+    end
+    if mainGun then
+        readShell(bot, v, g, deltaTime)
     end
     g.pickTimer = (g.pickTimer or 0) - deltaTime
     local target

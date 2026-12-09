@@ -57,11 +57,13 @@ end
 Vehicles.IsPlane = isPlane -- (Airborne's plane check too)
 
 local groundHullCache = {}
+local airplaneCache = {}
 
 function Vehicles.Reset()
     list, byId, trail, mines, known, parked, wrecks, wrecksById, beacons, placedBeacons, planes = {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
     seenTypes = {}
     groundHullCache = {}
+    airplaneCache = {}
     timer, trailTimer, discoverTimer = 0.0, 0.0, 0.0
 end
 
@@ -84,6 +86,19 @@ local function isGroundHull(controllableType)
         or lower:find("/veh_halftrack_", 1, true) ~= nil
         or lower:find("/veh_transport_", 1, true) ~= nil
     groundHullCache[controllableType] = res
+    return res
+end
+
+local function isAirplane(controllableType)
+    if not controllableType or controllableType == "" or controllableType == "?" then
+        return false
+    end
+    local cached = airplaneCache[controllableType]
+    if cached ~= nil then
+        return cached
+    end
+    local res = controllableType:lower():find("/veh_airplane_", 1, true) ~= nil
+    airplaneCache[controllableType] = res
     return res
 end
 
@@ -150,11 +165,11 @@ local function refresh(deltaTime)
                 end
             end
             local entry = { id = id, entity = vehicle, position = position, forward = transform.forward, armour = false,
-                groundHull = false, health = vehicle.health, maxHealth = vehicle.maxHealth,
+                groundHull = false, airplane = false, health = vehicle.health, maxHealth = vehicle.maxHealth,
                 crewTeam = crewTeam, velocityX = 0.0, velocityZ = 0.0, at = now }
             local old = byId[id]
             if old then
-                entry.armour, entry.groundHull, entry.type = old.armour, old.groundHull, old.type
+                entry.armour, entry.groundHull, entry.airplane, entry.type = old.armour, old.groundHull, old.airplane, old.type
                 local dt = now - old.at
                 if dt > 1e-3 then
                     local vx, vz = (position.x - old.position.x) / dt, (position.z - old.position.z) / dt
@@ -167,6 +182,7 @@ local function refresh(deltaTime)
                 entry.type = vehicle.controllableType or "?"
                 entry.armour = isArmour(entry.type)
                 entry.groundHull = isGroundHull(entry.type)
+                entry.airplane = isAirplane(entry.type)
                 -- (Each type once a level; built emplacements show up here as stationary guns.)
                 if not seenTypes[entry.type] then
                     seenTypes[entry.type] = true
