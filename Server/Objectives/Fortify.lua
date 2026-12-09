@@ -38,8 +38,9 @@ local GLANCE_EVERY = 6.0
 local GLANCE_TIME = 1.0
 local JOB_TIMEOUT = 45.0      -- a builder not building at its station this long after the job: released
 local UNREACHED_JOB_TIMEOUT = 18.0 -- s before releasing a fortify job the builder still has not reached ...
-local UNREACHED_PER_METRE = 0.2 -- ... plus this per metre of the walk there (a 150 m job gets 48 s)
-local RELEASE_TIME = 60.0     -- ... and not given that station again for this long
+local UNREACHED_PER_METRE = 0.3 -- ... plus this per metre of walk or path length (handles winding tunnels)
+local UNREACHED_MAX_TIMEOUT = 75.0 -- s upper cap when scaling unreached timeout by path length
+local RELEASE_TIME = 60.0     -- ... and not given that station or spot again for this long
 local FORTIFY_FLOOR_DY = 2.5 -- m vertical offset treated as a different floor when assigning builders
 local FORTIFY_FLOOR_PENALTY = 35.0 -- m extra assignment cost for cross-floor fortification pieces
 local FORTIFY_MAX_DY = 5.0 -- m maximum vertical offset to assign a non-station fortification piece
@@ -51,17 +52,64 @@ local wirePieces = {} -- { entity, pos } for proactive NavMesh obstacle marking 
 local jobs = {}       -- player id -> { station, at, stand, gainAt, lastHealth, sides, glanceAt, finishedLogged }
 local progress = {}   -- station uniqueId -> { health, at, builtOn, skipUntil }
 local released = {}   -- player id -> { station uniqueId -> until } (JOB_TIMEOUT)
+local releasedSpots = {} -- player id -> { "flagKey:category" -> until } (bars unreachable multi-piece spots)
 local refreshTimer, scanTimer, wireMarkTimer = 0.0, 0.0, 0.0
 local surveyed = false
 
 function Fortify.Reset()
-    stations, wirePieces, jobs, progress, released = {}, {}, {}, {}, {}
+    stations, wirePieces, jobs, progress, released, releasedSpots = {}, {}, {}, {}, {}, {}
     refreshTimer, scanTimer, wireMarkTimer = 0.0, 0.0, 0.0
     surveyed = false
 end
 
 local function flat(a, b)
     return math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2)
+end
+
+local function spotKey(station)
+    if not station or not station.key or not station.category then
+        return nil
+    end
+    return tostring(station.key) .. ":" .. tostring(station.category)
+end
+
+local function barJob(playerId, station)
+    local untilAt = Clock.now + RELEASE_TIME
+    local id = station.entity and station.entity.uniqueId
+    if id then
+        released[playerId] = released[playerId] or {}
+        released[playerId][id] = untilAt
+    end
+    local sk = spotKey(station)
+    if sk then
+        releasedSpots[playerId] = releasedSpots[playerId] or {}
+        releasedSpots[playerId][sk] = untilAt
+    end
+end
+
+local function isBarred(playerId, id, sk)
+    local byId = released[playerId]
+    if byId and byId[id] and Clock.now < byId[id] then
+        return true
+    end
+    local bySpot = sk and releasedSpots[playerId]
+    return bySpot ~= nil and bySpot[sk] ~= nil and Clock.now < bySpot[sk]
+end
+
+local function navPathLength(nav, feet)
+    local path = nav and nav.path
+    if not path or #path == 0 then
+        return 0.0
+    end
+    local start = nav.index or 1
+    if start > #path then
+        return 0.0
+    end
+    local total = flat(feet, path[start])
+    for i = start + 1, #path do
+        total += flat(path[i - 1], path[i])
+    end
+    return total
 end
 
 local function flagPoints()
@@ -244,6 +292,7 @@ local function assign(alive, botsById)
             local at = s.entity.transform.trans
             local best, bestCost, bestIndex = nil, math.huge, nil
             local id = s.entity.uniqueId
+            local sk = spotKey(s)
             -- A Specialized piece (MG / AT / AA emplacement, ReconstructionType 1): only a support's build tool takes it.
             local specialized = s.entity.reconstructionType == 1
             for index, entry in ipairs(candidates) do
@@ -260,7 +309,7 @@ local function assign(alive, botsById)
                 if support then
                     cost -= SUPPORT_BONUS
                 end
-                local barred = released[entry.id] and released[entry.id][id] and Clock.now < released[entry.id][id]
+                local barred = not keeping and isBarred(entry.id, id, sk)
                 if floorOk and d <= ASSIGN_RANGE and cost < bestCost and not barred and (support or not specialized) then
                     best, bestCost, bestIndex = entry, cost, index
                 end
@@ -271,9 +320,8 @@ local function assign(alive, botsById)
                 -- (Matched by the station's id: each scan makes new entries.)
                 local timeout = old and (old.reached and JOB_TIMEOUT or old.reachTimeout) or UNREACHED_JOB_TIMEOUT
                 if old and old.station.entity.uniqueId == id and not old.gainAt and Clock.now - old.since > timeout then
-                    -- No build hit yet (stuck or busy): someone else; this bot is barred from it for RELEASE_TIME.
-                    released[best.id] = released[best.id] or {}
-                    released[best.id][id] = Clock.now + RELEASE_TIME
+                    -- No build hit yet (stuck or busy): someone else; bar this bot from that spot for RELEASE_TIME.
+                    barJob(best.id, s)
                     Stats.Add("fortifyJobTimeouts")
                     Log.Limited("fortify timeout", string.format("fortify: %s's job at the %s by flag %s: no build hit in %.0f s - released",
                         tostring(best.player.name), s.category, tostring(Points.Get(s.key).name), timeout))
@@ -379,9 +427,7 @@ function Fortify.Move(bot, transform, deltaTime)
             job.navFailBase = failed
         end
         if not job.reached and failed - job.navFailBase >= NAV_FAIL_ABORT then
-            local id = piece.uniqueId
-            released[bot.player.id] = released[bot.player.id] or {}
-            released[bot.player.id][id] = Clock.now + RELEASE_TIME
+            barJob(bot.player.id, job.station)
             jobs[bot.player.id] = nil
             Build.Stop(bot)
             Stats.Add("fortifyJobTimeouts")
@@ -391,6 +437,15 @@ function Fortify.Move(bot, transform, deltaTime)
         end
         o.activity = string.format("to the station (%.0f m)", d)
         Navigator.NavigateTo(bot, transform, stand, deltaTime, d > 15)
+        if not job.reached and not job.pathSized and bot.nav and bot.nav.path and #bot.nav.path > 0
+            and bot.nav.goal and flat(bot.nav.goal, stand) < 4.0 then
+            local pathLen = navPathLength(bot.nav, feet)
+            local scaled = math.min(UNREACHED_MAX_TIMEOUT, UNREACHED_JOB_TIMEOUT + pathLen * UNREACHED_PER_METRE)
+            if scaled > (job.reachTimeout or 0) then
+                job.reachTimeout = scaled
+            end
+            job.pathSized = true
+        end
         return true
     end
     job.reached = true
