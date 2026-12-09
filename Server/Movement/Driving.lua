@@ -392,7 +392,8 @@ applySteering = function(bot, d, v, deltaTime)
         axis = { known = false, strafe = false, sign = 1.0, attempts = 0, flips = 0 }
         steerAxes[axisKey] = axis
     end
-    if not axis.known and d.typeName then
+    -- (Unknown types all read "?", so they don't share an axis.)
+    if not axis.known and d.typeName and d.typeName ~= "?" then
         local shared = steerAxesByType[d.typeName]
         if shared and (not d.tracked or not shared.strafe) then
             axis.known = true
@@ -438,7 +439,7 @@ applySteering = function(bot, d, v, deltaTime)
                 local otherTurned = axis.strafe and yawDelta or strafeDelta
                 axis.sign = turned < 0 and 1.0 or -1.0
                 axis.otherSign = math.abs(otherTurned) > 0.02 and (otherTurned < 0 and 1.0 or -1.0) or nil
-                if d.typeName and not axis.strafe then
+                if d.typeName and d.typeName ~= "?" and not axis.strafe then
                     steerAxesByType[d.typeName] = {
                         strafe = axis.strafe,
                         sign = axis.sign,
@@ -1423,8 +1424,7 @@ local function drive(bot, deltaTime, alive)
     -- An armoured vehicle's main gun (Combat/TankGun): with a target the tank stands and fights (not counted as stuck).
     if v and v.armour and bot.player.inVehicle then
         local gunStart = Perf.Start()
-        local holdIdleAim = VehicleRepair.IsRepairing and VehicleRepair.IsRepairing(v.id) or false
-        local stop, turn, target = TankGun.Update(bot, v, alive, deltaTime, false, false, holdIdleAim)
+        local stop, turn, target = TankGun.Update(bot, v, alive, deltaTime, false, false)
         Perf.Stop("tankGun", gunStart) -- (TEST PERF: inside "driving")
         -- Outside the combat area the gun fires on the move: stopping there to fight gets the crew killed as deserters.
         if bot.bounds and bot.bounds.outside then
@@ -2110,7 +2110,7 @@ local function drive(bot, deltaTime, alive)
     end
     local progPeriod = sailing and 3.5 or PROG_PERIOD
     local resetMoved = sailing and 1.5 or 2.0
-    -- Fast steep-slope traction-stall detector: if pitched past climbable grade (>20 deg wheeled / >24.5 deg tracked)
+    -- Fast steep-slope traction-stall detector: if pitched past climbable grade (>17.5 deg wheeled / >19.9 deg tracked)
     -- with speed collapsed < 1.4 m/s for 0.55 s, trigger contour-aligned K-turn immediately instead of grinding 2 s!
     local fwdPitchY = forward.y / math.max(fwdLength, 1e-3)
     local stallPitchLimit = d.tracked and 0.34 or 0.30
