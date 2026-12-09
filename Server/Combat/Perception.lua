@@ -189,21 +189,11 @@ function Perception.Snapshot()
                 and flatDistSq(entry.player.seatTransform.trans, post.position) <= driftSq then
                 safePos = entry.player.seatTransform.trans
             end
-            table.insert(alive, {
-                id = entry.id,
-                team = entry.team,
-                player = entry.player,
-                soldier = entry.soldier,
-                position = safePos,
-                pose = entry.pose,
-                fwdX = entry.fwdX or 0,
-                fwdZ = entry.fwdZ or 1,
-                loaded = entry.loaded,
-                firingId = entry.firingId,
-                manDown = false,
-                inVehicle = false,
-                onGunPost = true,
-            })
+            -- (The snapshot's entries are new each call, so change it in place: keeps health / maxHealth / slot.)
+            entry.position = safePos
+            entry.inVehicle = false
+            entry.onGunPost = true
+            table.insert(alive, entry)
         end
         lastEntry[entry.id] = entry
     end

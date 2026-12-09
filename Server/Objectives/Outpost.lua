@@ -405,7 +405,8 @@ local function assign(alive)
     for team = 1, 2 do
         local free = {}
         for _, entry in ipairs(alive) do
-            if entry.team == team and (not getBot or getBot(entry.player)) then
+            -- (Not a gunner on a post: Perception lists them as on foot now, but they're seated.)
+            if entry.team == team and not entry.onGunPost and (not getBot or getBot(entry.player)) then
                 table.insert(free, entry)
             end
         end
