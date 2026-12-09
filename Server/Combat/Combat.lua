@@ -21,6 +21,7 @@ local TankGun = require('TankGun')
 local Cover = require('Cover')
 local ShotTracer = require('ShotTracer')
 local GameMode = require('../Objectives/GameMode')
+local Points = require('../Objectives/Points')
 local Rush = require('../Objectives/Rush')
 local Airborne = require('../Objectives/Airborne')
 local Build = require('../Objectives/Build')
@@ -41,6 +42,9 @@ local Combat = {}
 -- Steering's obstacle probe flags: the waist-high cover test before a crouch.
 local OBSTACLE_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll,
     RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
+local FLAG_ATTACK_PUSH_MIN_ENEMY = 22.0 -- m minimum enemy range to keep pushing an unsecured flag while fighting
+local FLAG_ATTACK_PUSH_STOP_DIST = 12.0 -- m distance from flag goal where combat push stops
+local FLAG_PRONE_SUPPRESSION_MIN = 0.60 -- minimum suppression before a flag attacker drops prone
 
 local getBot = nil -- player -> Bot, set by Combat.InstallHooks
 
@@ -161,14 +165,42 @@ function Combat.Reset(bot)
     bot.antiTank = freshAntiTank
 end
 
--- Stance while fighting: prone past 45 m or under heavy suppression (3-6 s; rare, each pose change moves the gun);
+local function flagAttackGoal(bot, team, feet)
+    if GameMode.IsRushLike() then
+        return nil
+    end
+    local o = bot.objective
+    local flag = o and o.flag
+    if not flag or not flag.key or not o.rush then
+        return nil
+    end
+    local p = Points.Get(flag.key)
+    if not p or not Points.IsCapturable(p) or Points.IsBase(p) or Points.Secured(p, team) then
+        return nil
+    end
+    -- (flag.goal is only this flag's while goalFor says so: after a flag switch it still holds the old one.)
+    local goal = (flag.goalFor == flag.key and flag.goal) or p.position
+    if not goal then
+        return nil
+    end
+    local dx = goal.x - feet.x
+    local dz = goal.z - feet.z
+    if dx * dx + dz * dz <= FLAG_ATTACK_PUSH_STOP_DIST * FLAG_ATTACK_PUSH_STOP_DIST then
+        return nil
+    end
+    return goal
+end
+
+-- Stance while fighting: prone past 45 m (unless pushing an unsecured flag) or under heavy suppression (3-6 s);
 -- crouch at 15-45 m only behind waist-high cover (4-8 s, then 6-10 s standing), via the pose setter, never the button.
 -- Hold position; strafe taps only between bursts (moving widens the gun's spread).
-local function updateStance(bot, combat, me, aim, deltaTime)
+local function updateStance(bot, combat, me, aim, deltaTime, attackingFlag)
     local move = bot.move
     local range = aim.distance
     if combat.proneHold <= 0 and combat.reactionTimer <= 0 then
-        if (range > 45 and math.random() < 0.12 * deltaTime) or (combat.suppression > 0.6 and math.random() < 0.6 * deltaTime) then
+        local openProne = not attackingFlag and range > 45 and math.random() < 0.12 * deltaTime
+        local suppressedProne = combat.suppression > FLAG_PRONE_SUPPRESSION_MIN and math.random() < 0.6 * deltaTime
+        if openProne or suppressedProne then
             combat.proneHold = 3 + math.random() * 3
             Stats.Add("proneHolds")
             Log.Limited("prone", string.format("%s going prone for %.1f s at %.1f m (suppression %.2f)", bot.name, combat.proneHold, range, combat.suppression))
@@ -281,13 +313,23 @@ local function fight(bot, combat, soldier, me, target, deltaTime, alive)
     end
     Stats.Add("fightTicks")
     Firing.Update(bot, combat, bot.action, soldier, target, aim, live, info, deltaTime, getBot)
-    -- Then, each overriding the last one's move: stance, the Rush push, cover, swimming.
-    updateStance(bot, combat, me, aim, deltaTime)
-    local move = bot.move
     -- Plant / defuse modes, own objective armed within 120 m: keep moving to it while fighting, or the fuse runs out.
-    local armed = GameMode.HasPlantObjectives() and not move.prone and Mcoms.NearestArmedOwn(me.team, me.feet, 120) or nil
+    local armed = GameMode.HasPlantObjectives() and Mcoms.NearestArmedOwn(me.team, me.feet, 120) or nil
     -- An attacker with an MCOM to arm pushes on: an aggressive one leaves cover, the others finish theirs first.
     local attackTarget = not armed and GameMode.IsRushLike() and Rush.AttackTarget(bot, me.feet) or nil
+    local flagGoal = (not armed and not attackTarget) and flagAttackGoal(bot, me.team, me.feet) or nil
+    -- Then, each overriding the last one's move: stance, objective push, cover, swimming.
+    updateStance(bot, combat, me, aim, deltaTime, flagGoal ~= nil)
+    local move = bot.move
+    if move.prone then
+        armed = nil
+    end
+    -- A margin each way (2 m, 0.05 suppression), so the flag push doesn't flip on and off at the thresholds and
+    -- cancel / re-request its path every tick.
+    local wasFlagPush = combat.flagPush
+    combat.flagPush = flagGoal ~= nil and not bot.cover.active
+        and aim.distance > FLAG_ATTACK_PUSH_MIN_ENEMY + (wasFlagPush and -2.0 or 0.0)
+        and combat.suppression < FLAG_PRONE_SUPPRESSION_MIN + (wasFlagPush and 0.05 or -0.05)
     local pushing = false
     if armed then
         -- (Airborne, the group retake still gathering: to its rally spot, not into the attackers on the gun.)
@@ -304,8 +346,19 @@ local function fight(bot, combat, soldier, me, target, deltaTime, alive)
         pushing = Rush.AttackerPush(bot, me.transform, deltaTime, alive)
         if pushing then
             -- On its feet, walking while it fights.
-            combat.proneHold, move.prone = 0, false
-            combat.crouchHold, bot.wantCrouch = 0, false
+            combat.proneHold = 0
+            move.prone = false
+            combat.crouchHold = 0
+            bot.wantCrouch = false
+        end
+    elseif combat.flagPush then
+        pushing = Rush.PushTo(bot, me.transform, flagGoal, deltaTime)
+        if pushing then
+            combat.proneHold = 0
+            move.prone = false
+            combat.crouchHold = 0
+            bot.wantCrouch = false
+            Stats.Add("flagAttackPushTicks")
         end
     else
         Rush.StopPushing(bot)
@@ -453,12 +506,13 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
 
     combat.engagedId = nil -- seen again later: react again
     combat.burstShotsLeft = 0
+    Rush.StopPushing(bot) -- (no enemy in view: the walking path takes over)
+    combat.flagPush = false
     if owner.revive() then
         return "owned", "revive"
     end
     -- Rush, own objective armed within 120 m: the rally and the defuse come before watching where an enemy was.
     if GameMode.HasPlantObjectives() then
-        Rush.StopPushing(bot) -- (no enemy in view: the walking path takes over)
         if owner.commit() then
             return "owned", "defuse first"
         end
