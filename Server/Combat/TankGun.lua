@@ -541,20 +541,24 @@ local function airSightClear(gunPos, targetPos)
     ) > 1
 end
 
--- True when a friendly aircraft lies within AA_FRIENDLY_PLANE_RADIUS of the segment gunPos -> aimPos.
+-- True when a friendly aircraft lies within AA_FRIENDLY_PLANE_RADIUS of the line of fire from gunPos through aimPos,
+-- out to AA_ENGAGE_RANGE (flak flies on past the aim point).
 local function friendlyPlaneInLine(v, team, gunPos, aimPos)
     local dx, dy, dz = aimPos.x - gunPos.x, aimPos.y - gunPos.y, aimPos.z - gunPos.z
     local lenSq = dx * dx + dy * dy + dz * dz
     if lenSq < 1e-2 then
         return false
     end
+    local maxT = math.max(1.0, AA_ENGAGE_RANGE / math.sqrt(lenSq))
     local rSq = AA_FRIENDLY_PLANE_RADIUS * AA_FRIENDLY_PLANE_RADIUS
     for _, other in ipairs(Vehicles.List()) do
         if other.airplane and other.id ~= v.id and other.crewTeam == team then
-            local p = other.position
+            -- (Live position: the list refreshes every 0.25 s, 25-40 m of flight at plane speeds.)
+            local transform = other.entity.isValid and other.entity.transform
+            local p = transform and transform.trans or other.position
             local ox, oy, oz = p.x - gunPos.x, p.y - gunPos.y, p.z - gunPos.z
             local t = (ox * dx + oy * dy + oz * dz) / lenSq
-            if t > 0.0 and t < 1.0 then
+            if t > 0.0 and t < maxT then
                 local px, py, pz = ox - dx * t, oy - dy * t, oz - dz * t
                 if px * px + py * py + pz * pz <= rSq then
                     return true
