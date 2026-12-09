@@ -57,8 +57,9 @@ local SUPPLY_MATE_RADIUS = 25.0 -- teammate bonus radius in meters
 local SUPPLY_FLAG_ENEMY_CLEAR = 28.0 -- min enemy clearance in meters at fallback held flag
 local VEHICLE_NEAR_OFFSET = 12.0 -- meters from leader for fallback vehicle spot
 
-local STATE_AVAILABLE = 0
-local STATE_INSUFFICIENT_POINTS = 1
+-- Item states from TONGA's SquadManager: 0 Disabled, 1 Idle, 2 Reserved, 3 InUse, 4 CoolDown (ready = idle and affordable).
+local STATE_DISABLED = 0
+local STATE_IDLE = 1
 local ARTILLERY_PROMOTE_FRAC = 0.75 -- fraction of artillery cost that promotes a smoke goal to artillery
 local ARTILLERY_DEFAULT_COST = 17750
 local FALLBACK_MIN_COST_FRAC = 0.40 -- min cost ratio for fallback when desired item is cooling or capped
@@ -602,6 +603,16 @@ local function pickTarget(role, leader, leaderTf, alive)
     return nil, "unknown role"
 end
 
+-- A squad with a real player in it is the human's to spend, even before the lead passes to them.
+local function squadHasHuman(teamId, squadId)
+    for _, mate in ipairs(PlayerManager:GetPlayersBySquad(teamId, squadId)) do
+        if mate.onlineId ~= 0 then
+            return true
+        end
+    end
+    return false
+end
+
 -- Executes a reinforcement call for `botLeader` and records stats, logs, and optional debug notice.
 local function executeCall(botLeader, role, item, target, reasonLabel)
     local teamId, squadId = botLeader.teamId, botLeader.squadId
@@ -652,7 +663,8 @@ function Reinforcements.Update(bots, deltaTime, alive)
         local player = bot and bot.player
         if player and player.isValid and player.onlineId == 0 and player.isSquadLeader
             and isValidTeam(player.teamId)
-            and player.squadId and player.squadId >= 1 and player.squadId <= MAX_SQUAD_ID then
+            and player.squadId and player.squadId >= 1 and player.squadId <= MAX_SQUAD_ID
+            and not squadHasHuman(player.teamId, player.squadId) then
             table.insert(leaders, player)
         end
     end
@@ -701,16 +713,15 @@ function Reinforcements.Update(bots, deltaTime, alive)
                 end
                 -- Promote a smoke squad to sector artillery once it has saved most of artillery's cost,
                 -- leaving supply-drop squads unaffected so early ammo crates remain frequent.
-                if goal == "smoke" and byRole.artillery
-                    and (byRole.artillery.state == STATE_AVAILABLE
-                        or byRole.artillery.state == STATE_INSUFFICIENT_POINTS)
+                if goal == "smoke" and byRole.artillery and byRole.artillery.state ~= STATE_DISABLED
                     and (pts or 0) >= math.floor((byRole.artillery.cost or ARTILLERY_DEFAULT_COST) * ARTILLERY_PROMOTE_FRAC) then
                     goal = "artillery"
                     squadGoals[key] = goal
                 end
                 local item = goal and byRole[goal]
-                -- When the desired item is cooling or capped (not saving for points), allow a comparable-cost fallback.
-                if item and not item.ready and item.state ~= STATE_INSUFFICIENT_POINTS then
+                -- When the desired item is cooling or capped (not idle, i.e. not just saving for points), allow a
+                -- comparable-cost fallback.
+                if item and not item.ready and item.state ~= STATE_IDLE then
                     local minFbCost = (item.cost or 0) * FALLBACK_MIN_COST_FRAC
                     for _, fb in ipairs(FALLBACK_ROLES) do
                         local fbItem = byRole[fb]
@@ -726,6 +737,9 @@ function Reinforcements.Update(bots, deltaTime, alive)
                         local target, whyTarget = pickTarget(goal, player, tf, alive)
                         if target then
                             executeCall(player, goal, item, target, whyTarget)
+                        else
+                            -- (No target: back off instead of repeating the sky search every sweep.)
+                            squadNextTry[key] = Clock.now + FAIL_COOLDOWN
                         end
                     end
                 end
