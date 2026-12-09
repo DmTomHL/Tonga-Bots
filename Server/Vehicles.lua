@@ -17,7 +17,7 @@ local OBSTACLE_TTL = 4.0 -- s NavMesh:MarkObstacle lifetime (renewed every 2 s, 
 local OBSTACLE_INSET = 0.6 -- m inset from half-width matching parked obstacle margin
 local WRECK_OBSTACLE_ARMOUR_RADIUS = 1.0 -- m compact center obstacle radius for destroyed armour wrecks
 local WRECK_OBSTACLE_LIGHT_RADIUS = 0.65 -- m compact center obstacle radius for destroyed light wrecks
-local WRECK_LIVE_CLEARANCE_SQ = 100.0 -- m^2 (10 m) skip wreck NavMesh mark while a live crewed vehicle sits nearby
+local WRECK_LIVE_CLEARANCE_SQ = 9.0 -- m^2 (3 m) skip wreck NavMesh mark only while a live crewed hull sits on it
 local ARMOUR_FOOTPRINT_LEN = 7.0
 local ARMOUR_FOOTPRINT_WID = 3.4
 local LIGHT_FOOTPRINT_LEN = 4.5
@@ -56,10 +56,12 @@ local function isPlane(controllableType)
 end
 Vehicles.IsPlane = isPlane -- (Airborne's plane check too)
 
+local groundHullCache = {}
+
 function Vehicles.Reset()
     list, byId, trail, mines, known, parked, wrecks, wrecksById, beacons, placedBeacons, planes = {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
     seenTypes = {}
-    groundHullCache, airplaneCache = {}, {}
+    groundHullCache = {}
     timer, trailTimer, discoverTimer = 0.0, 0.0, 0.0
 end
 
@@ -67,9 +69,6 @@ local function isArmour(controllableType)
     local lower = controllableType and controllableType:lower() or ""
     return lower:find("/veh_tank_", 1, true) ~= nil or lower:find("/veh_armoredcar_", 1, true) ~= nil
 end
-
-local groundHullCache = {}
-local airplaneCache = {}
 
 local function isGroundHull(controllableType)
     if not controllableType then
@@ -85,19 +84,6 @@ local function isGroundHull(controllableType)
         or lower:find("/veh_halftrack_", 1, true) ~= nil
         or lower:find("/veh_transport_", 1, true) ~= nil
     groundHullCache[controllableType] = res
-    return res
-end
-
-local function isAirplane(controllableType)
-    if not controllableType then
-        return false
-    end
-    local cached = airplaneCache[controllableType]
-    if cached ~= nil then
-        return cached
-    end
-    local res = controllableType:lower():find("/veh_airplane_", 1, true) ~= nil
-    airplaneCache[controllableType] = res
     return res
 end
 
@@ -164,13 +150,11 @@ local function refresh(deltaTime)
                 end
             end
             local entry = { id = id, entity = vehicle, position = position, forward = transform.forward, armour = false,
-                groundHull = false, airplane = false, everCrewed = crewTeam ~= 0,
-                health = vehicle.health, maxHealth = vehicle.maxHealth,
+                groundHull = false, health = vehicle.health, maxHealth = vehicle.maxHealth,
                 crewTeam = crewTeam, velocityX = 0.0, velocityZ = 0.0, at = now }
             local old = byId[id]
             if old then
-                entry.armour, entry.groundHull, entry.airplane, entry.type = old.armour, old.groundHull, old.airplane, old.type
-                entry.everCrewed = old.everCrewed or crewTeam ~= 0
+                entry.armour, entry.groundHull, entry.type = old.armour, old.groundHull, old.type
                 local dt = now - old.at
                 if dt > 1e-3 then
                     local vx, vz = (position.x - old.position.x) / dt, (position.z - old.position.z) / dt
@@ -183,7 +167,6 @@ local function refresh(deltaTime)
                 entry.type = vehicle.controllableType or "?"
                 entry.armour = isArmour(entry.type)
                 entry.groundHull = isGroundHull(entry.type)
-                entry.airplane = isAirplane(entry.type)
                 -- (Each type once a level; built emplacements show up here as stationary guns.)
                 if not seenTypes[entry.type] then
                     seenTypes[entry.type] = true
@@ -199,12 +182,12 @@ local function refresh(deltaTime)
             end
         end
     end
-    -- Detect recently destroyed ground hulls that left the active entity list so bots avoid the lingering wreck.
+    -- Detect recently destroyed ground hulls that left the active entity list so bots avoid the lingering wreck. Only
+    -- damaged ones: a spawner despawning an intact vehicle isn't a wreck.
     for id, old in pairs(byId) do
         if not freshById[id] and old.groundHull then
             local damaged = old.health and old.maxHealth and old.maxHealth > 0 and old.health < old.maxHealth - 1.0
-            local moved = (old.velocityX * old.velocityX + old.velocityZ * old.velocityZ) > 0.25
-            if old.everCrewed or damaged or moved then
+            if damaged then
                 recordWreck(id, old.position, old.forward, old.armour, old.type, now)
             end
         end
@@ -319,13 +302,13 @@ local function nearLiveCrewedVehicle(pos)
 end
 
 -- The navmesh does not know dynamic vehicles or wrecks: mark abandoned empty vehicles (after ABANDONED_WAIT s) and
--- lingering destroyed wrecks (compact center mark only when no live crewed vehicle sits within 10 m, so live tanks
--- never poison their own NavMesh start cell).
+-- lingering destroyed wrecks (compact center mark, skipped only while a live crewed hull sits within 3 m of it, so a
+-- live tank never poisons its own NavMesh start cell but one stuck behind the wreck still gets routed around it).
 local function blockParked()
     local seen = {}
     local now = Clock.now
     for _, v in ipairs(list) do
-        if v.crewTeam == 0 and not v.airplane then
+        if v.crewTeam == 0 then
             local state = parked[v.id]
             if not state or (state.x - v.position.x) ^ 2 + (state.z - v.position.z) ^ 2 > 0.25 then
                 state = { x = v.position.x, z = v.position.z, since = now }
