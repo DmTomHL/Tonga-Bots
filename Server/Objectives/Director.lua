@@ -5,6 +5,7 @@ local Clock = require('../Clock')
 local Log = require('../Log')
 local Stats = require('../Stats')
 local Points = require('Points')
+local SquadLead = require('SquadLead')
 local Perception = require('../Combat/Perception')
 local Vehicles = require('../Vehicles')
 
@@ -15,6 +16,11 @@ local LOG_PERIOD = 30.0
 
 local timer = 0.0
 local logTimer = 0.0
+
+function Director.Reset()
+    timer = 0.0
+    logTimer = 0.0
+end
 
 local function flat(a, b)
     return math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2)
@@ -166,11 +172,6 @@ local function updateTeam(team, units, objectives, logNow)
                         o.directorProgressAt = Clock.now
                     end
                     local inside = Points.IsInside(objectives[f], u.bot.player)
-                    if inside and not o.directorArrivedAt then
-                        o.directorArrivedAt = Clock.now
-                    elseif not inside then
-                        o.directorArrivedAt = nil
-                    end
                     local progressing = Clock.now - o.directorProgressAt < 45
                     if counts[f] < share and (hostile == 1 or progressing or inside) then
                         u.used = true
@@ -216,7 +217,6 @@ local function updateTeam(team, units, objectives, logNow)
                         o.directorRole = 1
                         o.directorBest = flat(objectives[best].position, u.position)
                         o.directorProgressAt = Clock.now
-                        o.directorArrivedAt = nil
                         Stats.Add("directorAssignments")
                     end
                     u.used = true
@@ -278,14 +278,19 @@ function Director.Update(bots, deltaTime, alive)
     for team = 1, 2 do
         local units = {}
         for _, bot in ipairs(bots) do
-            if bot.objective and bot.player.teamId == team then
-                local entry = Perception.Find(alive, bot.player.id)
-                -- (Crews too, so tank drivers get a director flag.)
-                local position = entry and entry.position or Vehicles.CrewPosition(bot)
-                if position then
-                    table.insert(units, { bot = bot, position = position, used = false })
-                else
-                    bot.objective.directorKey = nil
+            local o = bot.objective
+            if o and bot.player.teamId == team then
+                -- Skip bots escorting a human squad leader or locked to a valid human squad order so they don't
+                -- starve team flag budgets or ping-pong with SquadLead at 1 Hz.
+                if o.escort == nil and not SquadLead.HasActiveOrder(bot) then
+                    local entry = Perception.Find(alive, bot.player.id)
+                    -- (Crews too, so tank drivers get a director flag.)
+                    local position = entry and entry.position or Vehicles.CrewPosition(bot)
+                    if position then
+                        table.insert(units, { bot = bot, position = position, used = false })
+                    else
+                        o.directorKey = nil
+                    end
                 end
             end
         end

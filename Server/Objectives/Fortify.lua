@@ -55,7 +55,7 @@ local NAV_FAIL_ABORT = 2 -- nav failures since the job started before abandoning
 
 local stations = {}   -- { entity, key (flag), category, restriction, distance }
 local wirePieces = {} -- { entity, pos } for proactive NavMesh obstacle marking while constructed
-local jobs = {}       -- player id -> { station, at, stand, gainAt, lastHealth, sides, glanceAt, finishedLogged }
+local jobs = {}       -- player id -> { station, at, stand, gainAt, lastHealth, sides, glanceAt }
 local progress = {}   -- station uniqueId -> { health, at, builtOn, skipUntil }
 local released = {}   -- player id -> { station uniqueId -> until } (JOB_TIMEOUT)
 local releasedSpots = {} -- player id -> { "flagKey:category" -> until } (bars unreachable multi-piece spots)
@@ -81,7 +81,7 @@ end
 
 local function barJob(playerId, station)
     local untilAt = Clock.now + RELEASE_TIME
-    local id = station.entity and station.entity.uniqueId
+    local id = station.entity and station.entity.isValid and station.entity.uniqueId or nil
     if id then
         released[playerId] = released[playerId] or {}
         released[playerId][id] = untilAt
@@ -121,7 +121,7 @@ end
 local function flagPoints()
     local list = {}
     for _, p in ipairs(Points.List()) do
-        if not Points.IsBase(p) and p.position and (p.position.x ^ 2 + p.position.z ^ 2) > 2500 then
+        if not Points.IsBase(p) and p.position and (p.position.x ^ 2 + p.position.z ^ 2) > 1 then
             table.insert(list, p)
         end
     end
@@ -240,6 +240,8 @@ local function noteProgress(piece)
     local p = progress[id]
     if not p or health > p.health + 0.01 then
         progress[id] = { health = health, at = Clock.now, builtOn = p and p.builtOn, skipUntil = p and p.skipUntil or 0 }
+    elseif health < p.health - 0.01 then
+        p.health = health
     end
 end
 
@@ -261,8 +263,8 @@ local function buildableNow(s)
     return true
 end
 
--- The team's stations to build now: by a flag it holds, enabled, unfinished, open to it, not part-built by the other
--- team, and one the game's build tool takes.
+-- The team's stations to build now: by an active (capturable or staging) flag it holds in the combat area, enabled,
+-- unfinished, open to it, not part-built by the other team, and one the game's build tool takes.
 local function stationsFor(team)
     local list = {}
     local stationCount, emplacementCount, fortCount = 0, 0, 0
@@ -279,8 +281,10 @@ local function stationsFor(team)
         else
             room = stationCount < TEAM_JOBS
         end
-        if room and p and Points.Secured(p, team) and (s.restriction == 0 or s.restriction == team) and piece.isValid and piece.isEnabled
-            and not piece.isConstructed and ((piece.reconstructionType or 0) == 0 or ((s.fort or s.emplacement) and piece.reconstructionType == 1))
+        if room and p and Points.Secured(p, team) and (Points.IsCapturable(p) or Points.IsStaging(p))
+            and p.position and not Game:IsOutsideCombatArea(p.position, team)
+            and (s.restriction == 0 or s.restriction == team) and piece.isValid and piece.isEnabled
+            and not piece.isConstructed and ((piece.reconstructionType or 0) == 0 or (s.emplacement and piece.reconstructionType == 1))
             and not ((piece.currentHealth or 0) > 0 and (piece.team or 0) ~= 0 and piece.team ~= team) and Build.ToolCanBuild(piece, team) then
             noteProgress(piece)
             if buildableNow(s) then
@@ -303,19 +307,42 @@ local function stationsFor(team)
     return list
 end
 
--- A bot free for a station: not in a build test, not capturing an unsecured flag.
+-- A bot free for a station: not in a build test, not escorting a squad leader, not retreating, not capturing an unsecured flag.
 local function free(bot, feet)
     if bot.buildTest then
         return false
     end
-    local key = bot.objective and bot.objective.flag.key
+    local o = bot.objective
+    if o and (o.escort ~= nil or o.retreating) then
+        return false
+    end
+    local key = o and o.flag.key
     local p = key and Points.Get(key)
     return not (p and not Points.Secured(p, bot.player.teamId) and flat(p.position, feet) < Points.Radius(p) * 1.5)
+end
+
+local function clearOrphanBuiltOn(activeJobs, aliveSet)
+    local assignedIds = {}
+    for playerId, job in pairs(activeJobs) do
+        if (not aliveSet or aliveSet[playerId]) and job.station and job.station.entity and job.station.entity.isValid then
+            assignedIds[job.station.entity.uniqueId] = true
+        end
+    end
+    for id, p in pairs(progress) do
+        if p.builtOn and not assignedIds[id] then
+            p.builtOn = nil
+        end
+    end
 end
 
 local function assign(alive, botsById)
     local previous = jobs
     jobs = {}
+    local aliveSet = {}
+    for _, entry in ipairs(alive) do
+        aliveSet[entry.id] = true
+    end
+    clearOrphanBuiltOn(previous, aliveSet)
     for team = 1, 2 do
         local candidates = {}
         for _, entry in ipairs(alive) do
@@ -335,7 +362,8 @@ local function assign(alive, botsById)
                 local d = flat(entry.position, at)
                 local dy = d < FORTIFY_FLOOR_RANGE and math.abs(entry.position.y - at.y) or 0.0
                 local old = previous[entry.id]
-                local keeping = old and old.station.entity.uniqueId == id
+                local oldId = old and old.station.entity.isValid and old.station.entity.uniqueId or nil
+                local keeping = oldId == id
                 local floorOk = keeping or not (s.fort or s.emplacement) or dy <= FORTIFY_MAX_DY
                 local cost = keeping and (d - 1e6) or d
                 if not keeping and dy > FORTIFY_FLOOR_DY then
@@ -353,15 +381,16 @@ local function assign(alive, botsById)
             if best then
                 table.remove(candidates, bestIndex)
                 local old = previous[best.id]
+                local oldId = old and old.station.entity.isValid and old.station.entity.uniqueId or nil
                 -- (Matched by the station's id: each scan makes new entries.)
                 local timeout = old and (old.reached and JOB_TIMEOUT or old.reachTimeout) or UNREACHED_JOB_TIMEOUT
-                if old and old.station.entity.uniqueId == id and not old.gainAt and Clock.now - old.since > timeout then
+                if oldId == id and not old.gainAt and Clock.now - old.since > timeout then
                     -- No build hit yet (stuck or busy): someone else; bar this bot from that spot for RELEASE_TIME.
                     barJob(best.id, s)
                     Stats.Add("fortifyJobTimeouts")
                     Log.Limited("fortify timeout", string.format("fortify: %s's job at the %s by flag %s: no build hit in %.0f s - released",
                         tostring(best.player.name), s.category, tostring(Points.Get(s.key).name), timeout))
-                elseif old and old.station.entity.uniqueId == id then
+                elseif oldId == id then
                     old.station = s
                     jobs[best.id] = old
                 else
@@ -381,6 +410,7 @@ local function assign(alive, botsById)
             end
         end
     end
+    clearOrphanBuiltOn(jobs, nil)
 end
 
 -- Once a simulation tick (flag modes). botsById: player id -> Bot (only bots get jobs).
@@ -431,13 +461,18 @@ function Fortify.Move(bot, transform, deltaTime)
         return false
     end
     local o = bot.objective
+    if o and (o.escort ~= nil or o.retreating) then
+        jobs[bot.player.id] = nil
+        Build.Stop(bot)
+        return false
+    end
     local flagName = tostring(Points.Get(job.station.key) and Points.Get(job.station.key).name)
     o.why = string.format("build the %s by flag %s", job.station.category, flagName)
     local feet = transform.trans
-    if job.stand and job.gainAt and Clock.now - job.gainAt > STAND_RETRY then
+    if job.stand and job.sideAt and Clock.now - job.sideAt > STAND_RETRY then
         job.sides = (job.sides or 0) + 1
-        job.stand = Build.StandSpot(base, feet, STAND_DISTANCE, job.sides * 2.1)
-        job.gainAt = Clock.now
+        job.stand = Build.StandSpot(base, feet, STAND_DISTANCE, job.sides * 2.1) or job.stand
+        job.sideAt = Clock.now
         Stats.Add("fortifySideMoves")
     end
     job.stand = job.stand or Build.StandSpot(base, feet, STAND_DISTANCE)
@@ -501,24 +536,26 @@ function Fortify.Move(bot, transform, deltaTime)
     end
     if state == "building" then
         local health = piece.currentHealth or 0
-        if not job.gainAt or health > (job.lastHealth or 0) + 0.01 then
+        job.sideAt = job.sideAt or Clock.now
+        if job.lastHealth ~= nil and health > job.lastHealth + 0.01 then
             job.gainAt = Clock.now
+            job.sideAt = Clock.now
         end
         job.lastHealth = health
         -- No gain for 5 s: log what is on the eye line to the station (only see-through hits pass). Once per job.
-        if job.gainAt and Clock.now - job.gainAt > 5 and not job.probed then
+        if job.sideAt and Clock.now - job.sideAt > 5 and not job.probed then
             job.probed = true
             local eye = feet + vector.create(0, Perception.EyeHeight(0), 0)
             local parts = {}
             for _, h in ipairs({ 0.4, 1.0 }) do
                 local to = base + vector.create(0, h, 0)
-                local hits = RaycastManager:CollisionRaycast(eye, to, 5, 8, PROBE_FLAGS)
+                local dist3d = math.sqrt((to.x - eye.x) ^ 2 + (to.y - eye.y) ^ 2 + (to.z - eye.z) ^ 2)
+                local hits = RaycastManager:CollisionRaycast(eye, to, 5, MaterialFlags.MfSeeThrough, PROBE_FLAGS)
                 local list = {}
                 for _, hit in ipairs(hits) do
-                    table.insert(list, string.format("%.2f (flags 0x%x)", hit.fraction * flat(eye, to), hit.material or 0))
+                    table.insert(list, string.format("%.2f (flags 0x%x)", (hit.fraction or 0) * dist3d, hit.material or 0))
                 end
-                table.insert(parts, string.format("to %.1f m over the base, %.1f m: %d hit(s) [%s]", h, math.sqrt((to.x - eye.x) ^ 2 +
-                    (to.y - eye.y) ^ 2 + (to.z - eye.z) ^ 2), #hits, table.concat(list, ", ")))
+                table.insert(parts, string.format("to %.1f m over the base, %.1f m: %d hit(s) [%s]", h, dist3d, #hits, table.concat(list, ", ")))
             end
             Stats.Add("fortifyStallProbes")
             Log.Limited("fortify probe", string.format("fortify: %s no gain 5 s at the %s by flag %s, %.0f/%.0f, %.1f m from its base (%s): %s",
@@ -527,8 +564,7 @@ function Fortify.Move(bot, transform, deltaTime)
         end
     end
     o.activity = string.format("building: %.0f / %.0f (%s, %s)", piece.currentHealth or 0, piece.maxHealth or 0, state, Build.Describe(bot))
-    if state == "done" and not job.finishedLogged then
-        job.finishedLogged = true
+    if state == "done" then
         Stats.Add((job.station.fort or job.station.emplacement) and "fortifyFortsFinished" or "fortifyFinished")
         if piece.reconstructionType == 1 then
             Stats.Add("fortifyEmplacementsFinished")
@@ -547,6 +583,10 @@ end
 
 -- An enemy in view: keep building while it is over BUILD_IGNORE_RANGE away and nobody has hit the builder lately.
 function Fortify.Commit(bot, transform, enemy)
+    local o = bot.objective
+    if o and (o.escort ~= nil or o.retreating) then
+        return false
+    end
     local job = jobs[bot.player.id]
     if not job or flat(transform.trans, job.stand or job.at) > 4.0 or (bot.combat.attackerTimer or 0) > 0 then
         return false

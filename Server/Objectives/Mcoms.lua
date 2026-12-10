@@ -38,7 +38,8 @@ local function objectiveStateOf(m, defenderTeam, defuseAt)
         return "off"
     end
     local partner = defuseAt[m]
-    return partner ~= nil and partner.usable[defenderTeam] == true and "armed" or "active"
+    local def = defenderTeam ~= 0 and defenderTeam or (m.ownerTeam == 1 and 2 or m.ownerTeam == 2 and 1 or 0)
+    return partner ~= nil and def ~= 0 and partner.usable[def] == true and "armed" or "active"
 end
 
 -- After a refresh: the arming interactions' transitions - armed, defused (armed -> active), destroyed, and a sector falling
@@ -50,8 +51,10 @@ local function noteObjectiveChanges(mcoms)
             attackerTeam = m.ownerTeam
         end
     end
-    -- (Frontlines: both teams own arming interactions - the one that may arm now is attacking.)
-    if GameMode.IsFrontlines() then
+    -- (Frontlines: both teams own arming interactions - the one that may arm now is attacking. Keep updating states
+    -- even when attackerTeam == 0 so the last destroyed MCOM records mcomDestroyed and deactivated ones turn "off".)
+    local frontlines = GameMode.IsFrontlines()
+    if frontlines then
         attackerTeam = 0
         for _, m in ipairs(mcoms) do
             if m.kind == 1 and m.enabled and not m.destroyed and attackerTeam == 0 then
@@ -59,10 +62,10 @@ local function noteObjectiveChanges(mcoms)
             end
         end
     end
-    if attackerTeam ~= 1 and attackerTeam ~= 2 then
+    if not frontlines and attackerTeam ~= 1 and attackerTeam ~= 2 then
         return
     end
-    local defenderTeam = attackerTeam == 1 and 2 or 1
+    local defenderTeam = attackerTeam == 1 and 2 or attackerTeam == 2 and 1 or 0
     -- Each arming interaction's defusing partner: the defusing one on the same spot.
     local defuseAt = {}
     for _, m in ipairs(mcoms) do
@@ -89,15 +92,17 @@ local function noteObjectiveChanges(mcoms)
                     Stats.Add("mcomArmed")
                     -- Log who can stop it (living defenders near it when armed) and the attackers holding it.
                     local near, nearest, holders = { 0, 0, 0 }, math.huge, 0
+                    local att = attackerTeam ~= 0 and attackerTeam or m.ownerTeam
+                    local def = defenderTeam ~= 0 and defenderTeam or (att == 1 and 2 or att == 2 and 1 or 0)
                     for _, s in ipairs(PlayerManager:GetSoldierSnapshot()) do
                         if not s.inVehicle and not s.manDown and s.position then
                             local d = math.sqrt((s.position.x - m.position.x) ^ 2 + (s.position.z - m.position.z) ^ 2)
-                            if s.team == defenderTeam then
+                            if s.team == def then
                                 nearest = math.min(nearest, d)
                                 near[1] += d <= 10 and 1 or 0
                                 near[2] += d <= 20 and 1 or 0
                                 near[3] += d <= 40 and 1 or 0
-                            elseif s.team == attackerTeam and d <= 20 then
+                            elseif s.team == att and d <= 20 then
                                 holders += 1
                             end
                         end
@@ -179,7 +184,6 @@ local function refresh()
                 local enabled = interaction.isEnabled == true
                 local m = {
                     key = id,
-                    entity = interaction,
                     kind = kind,
                     position = position,
                     enabled = enabled,

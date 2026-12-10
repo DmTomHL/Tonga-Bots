@@ -99,17 +99,32 @@ local function find(key)
     return nil
 end
 
--- Where a defender heads for an armed objective: straight in, no rally out front first.
-local function defenseGoal(m)
-    return m.position
-end
-
 -- While fighting, a defender keeps moving to its own armed objective (over 2 m away) instead of holding position, or it
 -- never gets to defuse. True when it set a move this tick. bot.objective.rush.push: { request, path, goal, repath }.
 local PUSH_RANGE = 120.0
 
-function Rush.PushWhileFighting(bot, transform, deltaTime, alive)
-    local state = bot.objective.rush
+-- Walks at point with forward / strafe against the body's facing, the view left on the fight. False when there's
+-- nowhere to step (on it, no facing, water ahead).
+local function stepToward(bot, transform, point)
+    local feet = transform.trans
+    local dx, dz = point.x - feet.x, point.z - feet.z
+    local d = math.sqrt(dx * dx + dz * dz)
+    local f, r = transform.forward, transform.right
+    local rowF, rowR = math.sqrt(f.x * f.x + f.z * f.z), math.sqrt(r.x * r.x + r.z * r.z)
+    if d < 0.5 or rowF < 1e-3 or rowR < 1e-3 then
+        return false
+    end
+    if not bot.steer.water.swimming and not Water.InWater(feet.x, feet.y, feet.z)
+        and Water.IsWaterAt(feet.x + dx / d * 1.5, feet.y, feet.z + dz / d * 1.5) then
+        return false -- not into the water
+    end
+    bot.move.forward = (dx * f.x + dz * f.z) / (d * rowF)
+    bot.move.strafe = -(dx * r.x + dz * r.z) / (d * rowR) -- (as Cover's stepToward: strafe against row 0)
+    bot.move.sprint = false
+    return true
+end
+
+function Rush.PushWhileFighting(bot, transform, deltaTime)
     local feet = transform.trans
     local team = bot.player.teamId
     local armed = Mcoms.NearestArmedOwn(team, feet, PUSH_RANGE)
@@ -117,7 +132,7 @@ function Rush.PushWhileFighting(bot, transform, deltaTime, alive)
         Rush.StopPushing(bot)
         return false
     end
-    return Rush.PushTo(bot, transform, defenseGoal(armed, team, feet, alive), deltaTime)
+    return Rush.PushTo(bot, transform, armed.position, deltaTime)
 end
 
 -- The push itself: along its own navmesh path to `goal`, as forward / strafe so the aim stays on the enemy.
@@ -155,28 +170,7 @@ function Rush.PushTo(bot, transform, goal, deltaTime)
         end
         nextPoint = goal
     end
-    return Rush.StepToward(bot, transform, nextPoint)
-end
-
--- Walks at point with forward / strafe against the body's facing, the view left on the fight. False when there's
--- nowhere to step (on it, no facing, water ahead).
-function Rush.StepToward(bot, transform, point)
-    local feet = transform.trans
-    local dx, dz = point.x - feet.x, point.z - feet.z
-    local d = math.sqrt(dx * dx + dz * dz)
-    local f, r = transform.forward, transform.right
-    local rowF, rowR = math.sqrt(f.x * f.x + f.z * f.z), math.sqrt(r.x * r.x + r.z * r.z)
-    if d < 0.5 or rowF < 1e-3 or rowR < 1e-3 then
-        return false
-    end
-    if not bot.steer.water.swimming and not Water.InWater(feet.x, feet.y, feet.z)
-        and Water.IsWaterAt(feet.x + dx / d * 1.5, feet.y, feet.z + dz / d * 1.5) then
-        return false -- not into the water
-    end
-    bot.move.forward = (dx * f.x + dz * f.z) / (d * rowF)
-    bot.move.strafe = -(dx * r.x + dz * r.z) / (d * rowR) -- (as Cover's stepToward: strafe against row 0)
-    bot.move.sprint = false
-    return true
+    return stepToward(bot, transform, nextPoint)
 end
 
 -- Smoke on the defender's own armed objective before it goes in with an enemy in view: objective 6-25 m away, enemy
@@ -201,15 +195,16 @@ end
 
 -- Drops the push path and cancels its pending search (a search nobody collects stays queued).
 function Rush.StopPushing(bot)
-    local push = bot.objective and bot.objective.rush and bot.objective.rush.push
+    local push = bot and bot.objective and bot.objective.rush and bot.objective.rush.push
     if push and push.request ~= 0 then
         NavMesh:CancelPath(push.request)
     end
-    if bot.objective and bot.objective.rush then
+    if bot and bot.objective and bot.objective.rush then
         bot.objective.rush.push = nil
     end
 end
 
+-- Clears pending push paths and any active MCOM claim owned by this bot.
 -- The guard spot 12-30 m out on the enemy's side (within 70 degrees of the direction from the objective to their mean
 -- position), 6 m from other guards' spots, cover toward them preferred. Only a third of the guards hold the ring at
 -- the objective, so the team doesn't pack into one spot.
@@ -257,7 +252,7 @@ local function pickOuterSpot(bot, state, m, team, alive)
 end
 
 -- The bot's objective this tick (state.key; nil between sectors or when retreating), re-picked when it stops being a
--- task and every 3 s. Returns it and the team rules (defender, isArmed, isTask, isDefuse) Rush.Update uses.
+-- task and every 3 s. Returns it and the team rules (defender, isArmed, isDefuse) Rush.Update uses.
 local function chooseTarget(bot, feet, deltaTime)
     local mcoms = Mcoms.List()
     local team = bot.player.teamId
@@ -335,7 +330,7 @@ local function chooseTarget(bot, feet, deltaTime)
         state.key = best and best.key or nil
         target = best
     end
-    return target, defender, isArmed, isTask, isDefuse
+    return target, defender, isArmed, isDefuse
 end
 
 function Rush.Update(bot, transform, deltaTime, alive)
@@ -347,7 +342,7 @@ function Rush.Update(bot, transform, deltaTime, alive)
     local o = bot.objective
     local state = o.rush
     local feet = transform.trans
-    local target, defender, isArmed, isTask, isDefuse = chooseTarget(bot, feet, deltaTime)
+    local target, defender, isArmed, isDefuse = chooseTarget(bot, feet, deltaTime)
 
     if not target then
         -- Between sectors: the nearest live objective inside this team's combat area (defenders fall back, attackers
@@ -400,16 +395,17 @@ function Rush.Update(bot, transform, deltaTime, alive)
         Stats.Add(d < 10 and "rushArmTicksUnder10" or d < 30 and "rushArmTicks10to30" or d < 60 and "rushArmTicks30to60"
             or d < 120 and "rushArmTicks60to120" or "rushArmTicksOver120")
     end
-    -- One soldier at the button: the bot doing it claims it (renewed every tick within 4 m); others guard unless a full
-    -- metre closer than a fresh claimant, so two bots side by side don't keep swapping and restarting the hold.
+    -- One soldier at the button: the bot doing it claims it (renewed every tick within 4 m); others guard while the
+    -- claimant is actively holding interact or unless a full metre closer than a fresh non-holding claimant.
     if toArmOrDefuse then
         local claim = claims[target.key]
         local claimantAlive = claim ~= nil and Perception.Find(alive, claim.playerId) ~= nil
-        if claim and claim.playerId ~= bot.player.id and claimantAlive and Clock.now - claim.at < 0.5 and claim.distance <= d + 1 then
+        if claim and claim.playerId ~= bot.player.id and claimantAlive and Clock.now - claim.at < 0.5
+            and ((claim.holding and state.hold <= 0) or claim.distance <= d + 1) then
             toArmOrDefuse = false
             Stats.Add("mcomYields")
         elseif d < math.min(target.useRadius, 4) and onItsFloor then -- (a claim from 6.5 m made the rest wait on a bot still out of range)
-            claims[target.key] = { playerId = bot.player.id, distance = d, at = Clock.now }
+            claims[target.key] = { playerId = bot.player.id, distance = d, at = Clock.now, holding = state.hold > 0 }
         end
     end
     local outer = not toArmOrDefuse and state.role == 2
@@ -547,6 +543,8 @@ function Rush.Update(bot, transform, deltaTime, alive)
         Log.Limited("defuse hold break", string.format("%s's defuse hold at the %s was broken for %.2f s after %.1f s - the game starts it over; holding again",
             bot.name, name, Clock.now - (state.holdAt or 0), state.hold))
         state.hold = 0
+    elseif not continuous and state.hold > 0 and Clock.now - (state.holdAt or 0) >= 0.5 then
+        state.hold = 0
     end
     state.holdAt = Clock.now
     if continuous then
@@ -575,6 +573,9 @@ function Rush.Update(bot, transform, deltaTime, alive)
             bot.name, continuous and cycle - 0.5 or target.holdTime + 1.5, d, name, tostring(weapons and weapons.currentWeaponSlot), before, state.reach))
     end
     bot.action.interact = state.hold < (continuous and cycle - 0.5 or target.holdTime + 1.5)
+    if claims[target.key] and claims[target.key].playerId == bot.player.id then
+        claims[target.key].holding = state.hold > 0
+    end
     o.activity = string.format("holding interact to %s (%.1f of %.1f s, %.1f m)", what, state.hold, target.holdTime, d)
     if state.hold < deltaTime * 1.5 then
         Stats.Add(defender and "mcomDefuseTries" or "mcomArmTries")
@@ -615,7 +616,7 @@ end
 
 -- While fighting, an attacker keeps walking to its MCOM, aiming and firing (Rush.PushTo); stops within ARM_COMMIT_RANGE.
 -- True when it set a move this tick.
-function Rush.AttackerPush(bot, transform, deltaTime, alive)
+function Rush.AttackerPush(bot, transform, deltaTime)
     local feet = transform.trans
     local target = Rush.AttackTarget(bot, feet)
     if not target or flat(target.position, feet) <= ARM_COMMIT_RANGE then
@@ -637,7 +638,7 @@ end
 
 -- Rush with an enemy in view: true when the MCOM task should run instead of the fight - a bot already holding interact
 -- (the hold must be unbroken), a defender within 6 m of its armed objective, or an attacker within ARM_COMMIT_RANGE.
-function Rush.Commit(bot, transform, enemy, alive)
+function Rush.Commit(bot, transform, enemy)
     local o = bot.objective
     local feet = transform.trans
     local team = bot.player.teamId
@@ -648,11 +649,14 @@ function Rush.Commit(bot, transform, enemy, alive)
     local defuseRush = armed ~= nil and armedDistance <= 6
     -- Attackers fighting: how far from the nearest objective they can arm (with the walking ticks in Rush.Update).
     local attackerTeam = Mcoms.Teams()
-    local nearest, nearestKey = math.huge, nil
+    local nearest = math.huge
     if team == attackerTeam then
         for _, m in ipairs(Mcoms.List()) do
-            if m.kind == 1 and m.usable[team] and flat(m.position, feet) < nearest then
-                nearest, nearestKey = flat(m.position, feet), m.key
+            if m.kind == 1 and m.usable[team] then
+                local d = flat(m.position, feet)
+                if d < nearest then
+                    nearest = d
+                end
             end
         end
         if nearest < math.huge then
@@ -660,13 +664,14 @@ function Rush.Commit(bot, transform, enemy, alive)
                 or nearest < 120 and "rushFightTicks60to120" or "rushFightTicksOver120")
         end
     end
+    local holding = o.rush.hold > 0 and o.rush.key ~= nil and (Clock.now - (o.rush.holdAt or 0)) < 0.5
     -- An attacker within ARM_COMMIT_RANGE of its MCOM goes for the button with an enemy in view.
     local armRun = false
-    if team == attackerTeam and o.rush.hold <= 0 then
+    if team == attackerTeam and not holding then
         local target = Rush.AttackTarget(bot, feet)
         armRun = target ~= nil and flat(target.position, feet) <= ARM_COMMIT_RANGE
     end
-    local committing = (o.rush.hold > 0 and o.rush.key ~= nil) or defuseRush or armRun
+    local committing = holding or defuseRush or armRun
     if committing ~= o.rushCommitting then
         o.rushCommitting = committing
         if committing then
@@ -680,27 +685,13 @@ function Rush.Commit(bot, transform, enemy, alive)
 end
 
 -- A defender with its own objective armed within 120 m (a sprint covers it inside the fuse) and no enemy in view:
--- the rally, then the defuse, before anything else. True while it drives the bot.
+-- defuse before anything else. True while it drives the bot.
 function Rush.DefuseFirst(bot, transform, deltaTime, alive)
     local feet = transform.trans
     local team = bot.player.teamId
     local armed = Mcoms.NearestArmedOwn(team, feet, 120)
     if not armed then
         return false
-    end
-    local goal = defenseGoal(armed, team, feet, alive)
-    if flat(goal, armed.position) > 1 then
-        local dg = flat(goal, feet)
-        bot.objective.why = "rally for the defuse"
-        bot.objective.activity = string.format("gathering at the rally (%.0f m)", dg)
-        Stats.Add("defenseGatherTicks")
-        if dg > 3 then
-            -- (No sprint in the last 40 m to the objective: the gun is up for the guards there.)
-            Navigator.NavigateTo(bot, transform, goal, deltaTime, dg > 15 and flat(armed.position, feet) > 40)
-        else
-            Steering.Hold(bot) -- at the rally: wait for the group
-        end
-        return true
     end
     if Rush.Update(bot, transform, deltaTime, alive) then
         Stats.Add("defuseFirstTicks")
@@ -710,24 +701,40 @@ function Rush.DefuseFirst(bot, transform, deltaTime, alive)
 end
 
 -- Where the bot's Rush task points (for Targeting's hint), or nil.
-function Rush.Hint(bot, transform, deltaTime)
+function Rush.Hint(bot, transform)
     local m = find(bot.objective.rush.key)
-    if m and not m.destroyed then
-        return m.position -- (the objective picked on foot is kept in a seat; a destroyed one isn't pointed at)
+    if m and m.enabled and not m.destroyed then
+        return m.position -- (the objective picked on foot is kept in a seat; a disabled/destroyed one isn't pointed at)
     end
-    -- A driver (seat 0) with no pick yet (the pick only runs on foot): the nearest live objective in its combat area.
+    -- A driver (seat 0) with no pick yet (the pick only runs on foot): the nearest active objective in its combat area.
     if bot.player.inVehicle and (bot.player.controlledEntryId or 0) == 0 then
         local team, feet = bot.player.teamId, transform.trans
+        local attackerTeam, defenderTeam = Mcoms.Teams()
         local best, bestDistance = nil, math.huge
         for _, other in ipairs(Mcoms.List()) do
-            if other.kind == 1 and not other.destroyed and not Game:IsOutsideCombatArea(other.position, team) then
+            if other.kind == 1 and other.enabled and not other.destroyed
+                and (other.ownerTeam == attackerTeam or other.ownerTeam == 0)
+                and not Game:IsOutsideCombatArea(other.position, team) then
                 local d = flat(other.position, feet)
                 if d < bestDistance then
                     best, bestDistance = other.position, d
                 end
             end
         end
-        return best
+        if not best then
+            for _, other in ipairs(Mcoms.List()) do
+                if other.kind == 2 and other.enabled and other.usable[defenderTeam]
+                    and not Game:IsOutsideCombatArea(other.position, team) then
+                    local d = flat(other.position, feet)
+                    if d < bestDistance then
+                        best, bestDistance = other.position, d
+                    end
+                end
+            end
+        end
+        if best then
+            return best
+        end
     end
     return bot.objective.rush.next
 end

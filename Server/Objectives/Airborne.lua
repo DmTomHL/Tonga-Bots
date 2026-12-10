@@ -18,8 +18,8 @@ local Airborne = {}
 
 local BOMB_HINT = "ID_M_DEFUSE_EXPLOSIVES"
 local REFRESH = 0.25
--- The pickup's trigger sphere (EBX _SubSystems/Pickup SphereData Radius 1.5): a fetching bot walks onto the bomb's spot.
-local PICKUP_RADIUS = 1.5
+-- Within this distance (flat m) of an active enemy gun a bomb carrier commits to planting with an enemy in view.
+local ARM_COMMIT_RANGE = 6.0
 -- The bomb's own interaction (EBX Airborne_Bomb UseWithinRadius 2): a defender taps interact within this.
 local BOMB_USE_RADIUS = 2.0
 -- A carrier: an attacker this close to the bomb (flat), within 2.5 m of its height.
@@ -122,10 +122,10 @@ local GUARD_COVER_M = 2.0
 local GUARD_SIGHT_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll,
     RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
 
-local bombs = {}          -- { key, entity, position, defusable, carrierId, carrierName, since }
+local bombs = {}          -- { key, position, defusable, carrierId, carrierName, since }
 local bombData = {}       -- interaction uniqueId -> true (a bomb) / false
 local fetchers = {}       -- player id -> bomb key: the bots sent for a loose bomb this refresh
-local escorts = {}        -- player id -> the carrier's snapshot entry it escorts this refresh
+local escorts = {}        -- player id -> { id, position, name }: the carrier it escorts this refresh
 local threatened = {}     -- gun key -> { gun, toward, distance, untilTime }: the guns a bomb is coming for
 local gatherChoice = {}   -- defender player id -> the urgent gun key it goes to (the split, kept until the urgent set changes)
 local gatherCounts = {}   -- gun key -> living defenders whose pick it is (this refresh)
@@ -155,12 +155,18 @@ local function flat(a, b)
     return math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2)
 end
 
--- A paratroop plane, by its ControllableType (Vehicles' test, which also keeps bots from using or shooting them).
-Airborne.IsPlane = Vehicles.IsPlane
-
 -- botOf(player): its Bot or nil - who is a human, for the human bomb claim (from init.lua, as ArmourHits).
 function Airborne.Install(botOf)
     getBot = botOf
+end
+
+local function clearTakenSpots(playerId)
+    if not playerId then
+        return
+    end
+    for _, taken in pairs(takenSpots) do
+        taken[playerId] = nil
+    end
 end
 
 function Airborne.Reset()
@@ -251,7 +257,7 @@ local function readBombs(alive, attackerTeam, defenderTeam)
         if transform then
             local position = transform.trans
             local enabled = interaction.isEnabled == true
-            table.insert(found, { key = id, entity = interaction, position = position,
+            table.insert(found, { key = id, position = position,
                 defusable = enabled and interaction:IsEnabledForTeam(defenderTeam) == true })
         end
         entity = iterator:Next()
@@ -328,6 +334,7 @@ local function readBombs(alive, attackerTeam, defenderTeam)
             Stats.Add("bombsGone")
             Log.Limited("bomb gone", string.format("airborne: bomb %d gone (last: %s)", key, state))
             lastBombState[key], landing[key], lastSpot[key], carriers[key] = nil, nil, nil, nil
+            bombTargets[key], droppedSince[key], entryTrails[key] = nil, nil, nil
         end
     end
     return found
@@ -428,15 +435,20 @@ function Airborne.Update(deltaTime, alive)
             for _, entry in ipairs(alive) do
                 local d = flat(entry.position, carrier.position)
                 if entry.team == attackerTeam and entry.id ~= carrier.id and fetchers[entry.id] == nil and escorts[entry.id] == nil
-                    and d <= ESCORT_RANGE then
+                    and (not getBot or getBot(entry.player)) and d <= ESCORT_RANGE then
                     table.insert(near, { id = entry.id, d = d })
                 end
             end
             table.sort(near, function(a, b)
                 return a.d < b.d
             end)
+            local carrierInfo = {
+                id = carrier.id,
+                position = carrier.position,
+                name = tostring(carrier.player and carrier.player.isValid and carrier.player.name or "?"),
+            }
             for i = 1, math.min(ESCORTS, #near) do
-                escorts[near[i].id] = carrier
+                escorts[near[i].id] = carrierInfo
             end
         end
     end
@@ -469,9 +481,21 @@ function Airborne.Update(deltaTime, alive)
                 -- (The carrier within STAGE_CARRIER_RANGE of a gun: its defenders go in, attackers on it or not.)
                 local carrierNear = (carrier ~= nil and d <= STAGE_CARRIER_RANGE)
                     or (previous ~= nil and previous.refreshedAt == Clock.now and previous.carrierNear)
-                threatened[gun.key] = { gun = gun, toward = at, distance = d, untilTime = Clock.now + THREAT_LINGER,
-                    urgentUntil = urgentUntil, occupiers = previous and previous.occupiers or 0, carrierNear = carrierNear,
-                    refreshedAt = Clock.now }
+                local sameTick = previous ~= nil and previous.refreshedAt == Clock.now
+                local isCarried = carrier ~= nil
+                local keepPrev = sameTick and ((previous.carried and not isCarried)
+                    or (previous.carried == isCarried and previous.distance <= d))
+                threatened[gun.key] = {
+                    gun = gun,
+                    toward = keepPrev and previous.toward or at,
+                    distance = keepPrev and previous.distance or d,
+                    carried = keepPrev and previous.carried or isCarried,
+                    untilTime = Clock.now + THREAT_LINGER,
+                    urgentUntil = urgentUntil,
+                    occupiers = previous and previous.occupiers or 0,
+                    carrierNear = carrierNear,
+                    refreshedAt = Clock.now,
+                }
             end
         end
     end
@@ -693,7 +717,7 @@ end
 -- or after JUMP_AFTER s). True when the bot is in a plane (the caller applies the input and stops there).
 function Airborne.InPlane(bot, transform)
     local vehicle = bot.player.inVehicle and bot.player.vehicle
-    if not vehicle or not Airborne.IsPlane(vehicle.controllableType) then
+    if not vehicle or not Vehicles.IsPlane(vehicle.controllableType) then
         return false
     end
     local move = bot.move
@@ -802,8 +826,11 @@ local function walkOnto(bot, transform, point, deltaTime)
         if o.walkOntoPoint == nil or flat(o.walkOntoPoint, point) > 0.5 or d < o.walkOntoBest - 0.3 then
             o.walkOntoPoint, o.walkOntoBest, o.walkOntoAt = point, d, Clock.now
         end
-        if o.walkOntoStraight and Doors.Nearest(point, 6.0) and flat(Doors.Nearest(point, 6.0), feet) <= 0.8 then
-            o.walkOntoDoorPassed = true -- (at the door: in, straight)
+        if o.walkOntoStraight then
+            local door = Doors.Nearest(point, 6.0)
+            if door and flat(door, feet) <= 0.8 then
+                o.walkOntoDoorPassed = true -- (at the door: in, straight)
+            end
         end
         if Clock.now - o.walkOntoAt > WALK_ONTO_STALL and d > 0.4 then
             -- Straight only along a clear line; through the nearest door first when a wall is in the way (a bomb in a
@@ -894,6 +921,13 @@ local function attackerMove(bot, transform, deltaTime, alive)
                 end
                 o.exitTrail = nil
             else
+                o.carrierHolding = false
+                o.carrierHoldAt = nil
+                o.carrierHoldStart = nil
+                if o.rush then
+                    o.rush.hold = 0
+                    o.rush.key = nil
+                end
                 Stats.Add("carrierRetraceTicks")
                 o.why = "carry the bomb out the way it came in"
                 o.activity = string.format("%d point(s) to go", #o.exitTrail)
@@ -904,6 +938,15 @@ local function attackerMove(bot, transform, deltaTime, alive)
         end
         local gun, gd = targetGun(carried.key, feet)
         if not gun then
+            o.carrierHolding = false
+            o.carrierHoldAt = nil
+            o.carrierHoldStart = nil
+            o.carrierSideActive = false
+            o.carrierSideUntil = nil
+            if o.rush then
+                o.rush.hold = 0
+                o.rush.key = nil
+            end
             return false
         end
         local team = bot.player.teamId
@@ -912,19 +955,69 @@ local function attackerMove(bot, transform, deltaTime, alive)
             o.rush.key, o.rush.retarget = gun.key, 3.0
         end
         if gun.usable[team] and Rush.Update(bot, transform, deltaTime, alive) then
+            o.carrierHolding = false
+            o.carrierHoldAt = nil
+            o.carrierHoldStart = nil
+            o.carrierSideActive = false
+            o.carrierSideUntil = nil
             return true
+        end
+        if o.rush then
+            o.rush.hold = 0
+            o.rush.key = nil
         end
         -- Not plantable yet for the attackers: walk onto the plant spot and hold interact there, as a player carrying
         -- the bomb does, with the game's state logged.
         o.why = string.format("carry the bomb to the gun at [%.0f, %.0f]", gun.position.x, gun.position.z)
-        if gd > 1.5 then
-            walkOnto(bot, transform, gun.position, deltaTime)
+        if o.carrierSideFor ~= gun.key then
+            o.carrierSideActive = false
+            o.carrierSideUntil = nil
+            o.carrierHoldStart = nil
+        elseif o.carrierSideActive and o.carrierSideUntil and Clock.now > o.carrierSideUntil then
+            o.carrierSideActive = false
+            o.carrierSideUntil = nil
+        end
+        local holdTarget = gun.position
+        if o.carrierSideActive and o.carrierSide then
+            holdTarget = vector.create(gun.position.x + math.cos(o.carrierSide) * 1.2, gun.position.y,
+                gun.position.z + math.sin(o.carrierSide) * 1.2)
+        end
+        local gunDy = math.abs(gun.position.y - feet.y)
+        local targetDist = flat(holdTarget, feet)
+        local atGun = gunDy <= 2.5 and ((o.carrierSideActive and targetDist <= 0.6) or (not o.carrierSideActive and gd <= 1.5))
+        if not atGun then
+            o.carrierHolding = false
+            o.carrierHoldAt = nil
+            o.carrierHoldStart = nil
+            walkOnto(bot, transform, holdTarget, deltaTime)
             o.activity = string.format("%.0f m to go", gd)
+            return true
+        end
+        o.carrierSideUntil = nil
+        o.carrierHoldStart = o.carrierHoldStart or Clock.now
+        local held = Clock.now - o.carrierHoldStart
+        local holdNeed = (gun.holdTime or 2.0) + 1.5
+        if held > holdNeed + 0.5 then
+            -- Refused for > holdNeed: release interact and step 90 degrees around the gun to retry instead of locking.
+            o.carrierHoldStart = nil
+            o.carrierHolding = false
+            o.carrierHoldAt = nil
+            o.carrierSideFor = gun.key
+            o.carrierSide = o.carrierSideActive and (o.carrierSide + 1.5708)
+                or (math.atan2(feet.z - gun.position.z, feet.x - gun.position.x) + 1.5708)
+            o.carrierSideActive = true
+            o.carrierSideUntil = Clock.now + 4.0
+            Stats.Add("carrierHoldRetries")
+            Log.Limited("carrier hold retry", string.format("%s carrier plant refused for > %.1f s at [%.0f, %.0f] (%.1f m, dy %.1f) - stepping round to retry",
+                bot.name, holdNeed, gun.position.x, gun.position.z, gd, gun.position.y - feet.y))
             return true
         end
         Steering.Face(bot, transform, gun.position.x - feet.x, gun.position.z - feet.z, deltaTime)
         bot.wantCrouch = true
-        bot.action.interact = true
+        local pressing = held < holdNeed
+        bot.action.interact = pressing
+        o.carrierHolding = pressing
+        o.carrierHoldAt = pressing and Clock.now or nil
         Stats.Add("carrierHoldTicks")
         o.activity = string.format("holding interact at the gun (%.1f m)", gd)
         if Clock.now >= (o.carrierHoldLog or 0) then
@@ -936,6 +1029,15 @@ local function attackerMove(bot, transform, deltaTime, alive)
         return true
     end
     o.carrying = false
+    o.carrierHolding = false
+    o.carrierHoldAt = nil
+    o.carrierHoldStart = nil
+    o.carrierSideActive = false
+    o.carrierSideUntil = nil
+    if o.rush then
+        o.rush.hold = 0
+        o.rush.key = nil
+    end
     local bomb = fetchTarget(bot)
     if bomb then
         Stats.Add("bombFetchTicks")
@@ -1109,7 +1211,7 @@ local function attackerMove(bot, transform, deltaTime, alive)
         local carrierDistance = flat(carrier.position, feet)
         local spot = vector.create(carrier.position.x + math.cos(rush.ringBearing) * ESCORT_RADIUS, carrier.position.y,
             carrier.position.z + math.sin(rush.ringBearing) * ESCORT_RADIUS)
-        o.why = "escort the bomb carrier " .. tostring(carrier.player.name)
+        o.why = "escort the bomb carrier " .. tostring(carrier.name)
         o.activity = string.format("%.0f m from the carrier", carrierDistance)
         -- Never in its way: within ESCORT_MIN_M of the carrier it backs off, facing it, to ESCORT_MIN_M + 1 (it could
         -- block a doorway the carrier needs).
@@ -1181,13 +1283,13 @@ guardSpot = function(bot, cache, rush, gun, radius)
     end
     -- Its team's spots already taken round this gun: a new one keeps GUARD_SPOT_SPACING m from each (else they pack
     -- into the few open gaps).
+    clearTakenSpots(bot.player.id)
     local takenKey = tostring(gun.key) .. ":" .. tostring(bot.player.teamId)
     local taken = takenSpots[takenKey]
     if not taken then
         taken = {}
         takenSpots[takenKey] = taken
     end
-    taken[bot.player.id] = nil
     local function spaced(p)
         for _, other in pairs(taken) do
             if flat(other, p) < GUARD_SPOT_SPACING then
@@ -1256,12 +1358,19 @@ local function defenderMove(bot, transform, deltaTime, alive)
     local bomb = fetchTarget(bot)
     -- (Not in the middle of a defuse hold: leaving it starts the defuse over - Rush.HoldingDefuse.)
     if bomb and bomb.defusable and not Rush.HoldingDefuse(bot) then
+        if o.rush then
+            o.rush.hold = 0
+            o.rush.key = nil
+        end
+        o.carrierHolding = false
+        o.carrierHoldAt = nil
         -- A dropped bomb: destroy it (a tap of interact within 2 m - its interaction's hold is 0).
         Stats.Add("bombDestroyTicks")
         local d = flat(bomb.position, feet)
+        local dy = math.abs(bomb.position.y - feet.y)
         o.why = "destroy the dropped bomb"
         o.activity = string.format("to the bomb at [%.0f, %.0f] (%.0f m)", bomb.position.x, bomb.position.z, d)
-        if d > BOMB_USE_RADIUS * 0.75 then
+        if d > BOMB_USE_RADIUS * 0.75 or dy > 2.5 then
             walkOnto(bot, transform, bomb.position, deltaTime)
             return true
         end
@@ -1281,6 +1390,12 @@ local function defenderMove(bot, transform, deltaTime, alive)
     local armed = Mcoms.NearestArmedOwn(team, feet, 150)
     local rally = armed and Airborne.RetakeGoal(bot, armed, feet)
     if rally then
+        if o.rush then
+            o.rush.hold = 0
+            o.rush.key = nil
+        end
+        o.carrierHolding = false
+        o.carrierHoldAt = nil
         Stats.Add("retakeRallyTicks")
         local dr = flat(rally, feet)
         o.why = string.format("retake rally for the planted gun at [%.0f, %.0f]", armed.position.x, armed.position.z)
@@ -1297,6 +1412,12 @@ local function defenderMove(bot, transform, deltaTime, alive)
         Stats.Add("gunDefuseTicks")
         return true
     end
+    if o.rush then
+        o.rush.hold = 0
+        o.rush.key = nil
+    end
+    o.carrierHolding = false
+    o.carrierHoldAt = nil
     -- Else guard a gun of its own pick. (Not Rush's guard rule: a plant only opens for the carrier, so no gun ever reads
     -- plantable and Rush would send every defender to the nearest gun.)
     local guns = liveGuns()
@@ -1454,7 +1575,7 @@ end
 -- Where a defender goes for its planted gun `armed` (Mcoms kind 2) during its group retake: the rally spot while the
 -- group is still gathering, or nil - pushing (the defuse as usual), no retake known, or the bot already within
 -- RETAKE_STAY_RANGE of the gun (in the fight there). defenderMove and Combat's fight-time push use it.
-function Airborne.RetakeGoal(bot, armed, feet)
+function Airborne.RetakeGoal(_, armed, feet)
     local r = retakes[armed.key]
     if not r or r.pushing or flat(armed.position, feet) <= RETAKE_STAY_RANGE then
         return nil
@@ -1469,9 +1590,10 @@ function Airborne.IsFetcher(playerId, position, than)
     return bomb ~= nil and not bomb.carrierId and bomb.placed and flat(bomb.position, position) <= than
 end
 
--- True when the player with this id carries a bomb (Targeting's carrier-first rule).
-function Airborne.IsCarrier(playerId)
-    return playerId ~= nil and carriedBy(playerId) ~= nil
+-- True when the player (playerId or Bot) carries a bomb (Targeting's carrier-first rule, Revive exclusion).
+function Airborne.IsCarrier(playerOrId)
+    local id = type(playerOrId) == "table" and (playerOrId.player and playerOrId.player.id or playerOrId.id) or playerOrId
+    return id ~= nil and carriedBy(id) ~= nil
 end
 
 -- Nothing to fight: Airborne's objective moves the bot. False when there is nothing to do (the caller hunts / roams).
@@ -1485,7 +1607,7 @@ end
 
 -- An enemy in view. True when the objective takes the bot over anyway (as Rush.Commit): the carrier at the button keeps
 -- holding, a defender within 6 m of a dropped bomb destroys it, a defender at its planted gun defuses.
-function Airborne.Commit(bot, transform, enemy, alive)
+function Airborne.Commit(bot, transform, enemy)
     local feet = transform.trans
     local attackerTeam = Mcoms.Teams()
     if bot.player.teamId ~= attackerTeam then
@@ -1509,10 +1631,26 @@ function Airborne.Commit(bot, transform, enemy, alive)
         end
         bot.objective.gunDefuseRun = false
         -- (Not running for the gun from further out with the enemy in view: the runners died short of it.)
-        return Rush.Commit(bot, transform, enemy, alive)
+        return Rush.Commit(bot, transform, enemy)
     end
-    if carriedBy(bot.player.id) then
-        return Rush.Commit(bot, transform, enemy, alive)
+    local carried = carriedBy(bot.player.id)
+    if carried then
+        local o = bot.objective
+        local holding = (o.rush.hold > 0 and o.rush.key ~= nil and (Clock.now - (o.rush.holdAt or 0)) < 0.5)
+            or (o.carrierHolding and o.carrierHoldAt ~= nil and (Clock.now - o.carrierHoldAt) < 0.5)
+        local gun, gd = targetGun(carried.key, feet)
+        local nearGun = gun ~= nil and gd <= ARM_COMMIT_RANGE
+        local committing = holding or nearGun
+        if committing ~= o.rushCommitting then
+            o.rushCommitting = committing
+            if committing then
+                Stats.Add(nearGun and not holding and "mcomArmRuns" or "mcomCommits")
+                Log.Limited("mcom commit", string.format("%s (bomb carrier) %s with an enemy in view %.0f m away",
+                    bot.name, holding and "keeps holding interact at the gun" or "goes for the gun",
+                    enemy and flat(enemy.position, feet) or -1))
+            end
+        end
+        return committing
     end
     -- A loose bomb it was sent for within FETCH_COMMIT_RANGE: it goes for it with the enemy in view (a dropped bomb is
     -- taken back ~30 s after the drop).

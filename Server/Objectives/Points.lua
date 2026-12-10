@@ -16,6 +16,7 @@ local byKey = {}
 local refreshTimer = 0.0
 local knownCount = -1
 local bases = {}          -- key -> true: an HQ base (owned and captured when the point set appeared)
+local wasDisabled = {}    -- key -> true: seen with not p.enabled (sector 2..N flags start disabled)
 local lastState = {}      -- key -> { team, bits } at the last refresh
 local enabledAt = {}      -- key -> Clock.now it gained Enabled (0: not enabled)
 local lostAt = {}         -- key -> { [team] = Clock.now that team lost it }
@@ -46,7 +47,7 @@ end
 function Points.Reset()
     list, byKey = {}, {}
     knownCount = -1
-    bases, lastState, enabledAt, lostAt, maxCapture = {}, {}, {}, {}, {}
+    bases, wasDisabled, lastState, enabledAt, lostAt, maxCapture = {}, {}, {}, {}, {}, {}
     sectorFalls, defenderTeam, lastFallAt = 0, 0, -1e9
     refreshTimer = 0.0
 end
@@ -71,11 +72,6 @@ function Points.Threatened(p, team)
     return p.team == team and p.controlled and p.contested and Points.IsCapturable(p) and not Points.IsBase(p)
 end
 
--- A flag the team can deploy on: held, in play (a held flag of a rear sector isn't a spawn), not an HQ base.
-function Points.IsSpawnFlag(p, team)
-    return p.team == team and p.controlled and p.enabled and not Points.IsBase(p)
-end
-
 function Points.RecentlyLost(p, team)
     local lost = lostAt[p.key]
     return lost ~= nil and lost[team] ~= nil and Clock.now - lost[team] < 120
@@ -88,7 +84,7 @@ end
 -- Sector modes between sectors: the next sector's flags are Enabled but not yet capturable for a while. The flags
 -- switched on last (within 10 s of the newest) are where both sides go meanwhile.
 function Points.IsStaging(p)
-    if not GameMode.HasSectors() or not p.enabled or Points.IsBase(p) then
+    if not GameMode.HasSectors() or GameMode.HasPlantObjectives() or not p.enabled or Points.IsBase(p) then
         return false
     end
     local newest = 0
@@ -129,7 +125,7 @@ end
 local function track(points)
     if #points ~= knownCount then
         knownCount = #points
-        bases, lastState, enabledAt, lostAt = {}, {}, {}, {}
+        bases, wasDisabled, lastState, enabledAt, lostAt = {}, {}, {}, {}, {}
         sectorFalls, defenderTeam = 0, 0
         -- HQ bases: already owned AND captured when the point set appears.
         local baseCount = 0
@@ -148,11 +144,20 @@ local function track(points)
     for _, p in ipairs(points) do
         local before = lastState[p.key]
         local bits = bitsOf(p)
+        if not p.enabled then
+            wasDisabled[p.key] = true
+        end
         -- A "base" the game makes capturable is a real flag: Breakthrough's defenders own and hold every flag from the
         -- start, like an HQ, until its sector opens. Conquest's HQ bases never get CaptureEnabled.
-        if bases[p.key] and Points.IsCapturable(p) then
+        -- Likewise, a previously disabled point that switches on in a sector mode is the next sector's staging flag
+        -- (not an HQ base); clearing it here keeps Points.IsStaging pointed at the next sector instead of fallen flags.
+        local capturable = Points.IsCapturable(p)
+        local stagingSectorFlag = sectors and p.enabled and wasDisabled[p.key]
+            and (GameMode.Current() ~= "Breakthrough" or defenderTeam == 0 or p.team == defenderTeam)
+        if bases[p.key] and (capturable or stagingSectorFlag) then
             bases[p.key] = nil
-            Log.Limited("base became flag", "objectives: " .. describe(p) .. " became capturable - a flag, not an HQ base")
+            Log.Limited("base became flag", "objectives: " .. describe(p)
+                .. (capturable and " became capturable" or " enabled in sector mode") .. " - a flag, not an HQ base")
         end
         if p.enabled then
             if (enabledAt[p.key] or 0) == 0 and (not before or bit32.band(before.bits, 0x02) == 0) then
@@ -215,7 +220,6 @@ local function refresh()
             end
             local p = {
                 key = key,
-                entity = point,
                 name = name,
                 position = position,
                 radius = point.radius,
@@ -225,7 +229,6 @@ local function refresh()
                 enabled = point.isEnabled == true,
                 locked = point.isLocked == true,
                 contested = point.isContested == true,
-                flagLocation = point.flagLocation or 0,
                 maxCapture = maxCapture[key],
                 inside = inside,
                 insideCount = insideCount,

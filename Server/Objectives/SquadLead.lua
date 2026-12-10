@@ -45,16 +45,16 @@ function SquadLead.OnSquadOrder(player, x, y, z)
 end
 
 -- The bot's squad's human leader with a living soldier on foot, or nil (cached CACHE_TIME s per bot).
-function SquadLead.Leader(bot)
+local function leaderOf(bot)
     local s = bot.squadLead
     if not s then
         s = { at = -1e9, leader = nil }
         bot.squadLead = s
     end
+    local me = bot.player
     if Clock.now - s.at >= CACHE_TIME then
         s.at = Clock.now
         s.leader = nil
-        local me = bot.player
         if me.squadId ~= 0 then
             for _, mate in ipairs(PlayerManager:GetPlayersBySquad(me.teamId, me.squadId)) do
                 if mate ~= me and mate.onlineId ~= 0 and mate.isSquadLeader then
@@ -64,25 +64,85 @@ function SquadLead.Leader(bot)
         end
     end
     local leader = s.leader
-    if not leader or not leader.isValid or leader.inVehicle then
+    if not leader or not leader.isValid or leader.teamId ~= me.teamId or leader.squadId ~= me.squadId or not leader.isSquadLeader then
+        s.leader = nil
+        return nil
+    end
+    if leader.inVehicle then
         return nil
     end
     local soldier = leader.soldier
     return soldier and soldier.isAlive and leader or nil
 end
 
--- Before the flag choice: the leader's flag becomes the bot's pick. Returns the leader's feet / escort spot, or nil.
+-- True when the bot is locked to a valid active human squad order or following a living human leader at a flag.
+function SquadLead.HasActiveOrder(bot)
+    local o = bot and bot.objective
+    local me = bot and bot.player
+    if not o or not me or me.squadId == 0 then
+        return false
+    end
+    local leader = leaderOf(bot)
+    local humanLeader = bot.squadLead and bot.squadLead.leader
+    if not humanLeader or not humanLeader.isValid then
+        return false
+    end
+    local orderKey = me.teamId .. ":" .. me.squadId
+    local ordered = orders[orderKey]
+    if ordered then
+        local live = Points.Get(ordered.key)
+        if live and Points.IsCapturable(live) and not Points.IsBase(live) then
+            return true
+        end
+        orders[orderKey] = nil
+    end
+    if leader and o.squadLeadFlag then
+        local live = Points.Get(o.squadLeadFlag)
+        if live and Points.IsCapturable(live) and not Points.IsBase(live) then
+            return true
+        end
+    end
+    return false
+end
+
+local function clearSquadLeadFlag(o)
+    if o.squadLeadFlag then
+        if o.directorKey == o.squadLeadFlag then
+            o.directorKey = nil
+        end
+        o.squadLeadFlag = nil
+    end
+end
+
+-- Before the flag choice: the leader's flag becomes the bot's pick. Returns the escort spot, or nil.
 function SquadLead.Think(bot)
-    local leader = SquadLead.Leader(bot)
+    local leader = leaderOf(bot)
     local o = bot.objective
     -- The leader's order first (a human-led squad only; bot.squadLead.leader is kept while the leader is dead).
     local humanLeader = bot.squadLead.leader
-    local ordered = humanLeader and humanLeader.isValid and orders[bot.player.teamId .. ":" .. bot.player.squadId]
+    local orderKey = bot.player.teamId .. ":" .. bot.player.squadId
+    local ordered = humanLeader and humanLeader.isValid and orders[orderKey]
+    if ordered then
+        local live = Points.Get(ordered.key)
+        if not live or not Points.IsCapturable(live) or Points.IsBase(live) then
+            orders[orderKey] = nil
+            ordered = nil
+            clearSquadLeadFlag(o)
+        else
+            ordered = live
+        end
+    end
     if ordered then
         o.directorKey = ordered.key
+        local held = Points.Secured(ordered, bot.player.teamId)
+        o.directorRole = held and 2 or 1
+        o.defenderRole = held
         o.escort = nil
         if o.squadLeadFlag ~= ordered.key then
             o.squadLeadFlag = ordered.key
+            if o.flag then
+                o.flag.timer = 0
+            end
             Stats.Add("squadOrderFlagPicks")
             Log.Limited("squad order", string.format("%s follows its leader %s's order: flag %s", bot.name,
                 tostring(humanLeader.name), ordered.name))
@@ -91,6 +151,7 @@ function SquadLead.Think(bot)
     end
     if not leader then
         o.escort = nil
+        clearSquadLeadFlag(o)
         return nil
     end
     local at = leader.soldier.worldTransform.trans
@@ -105,15 +166,21 @@ function SquadLead.Think(bot)
     end
     if best then
         o.directorKey = best.key
+        local held = Points.Secured(best, bot.player.teamId)
+        o.directorRole = held and 2 or 1
+        o.defenderRole = held
         o.escort = nil
         if o.squadLeadFlag ~= best.key then
             o.squadLeadFlag = best.key
+            if o.flag then
+                o.flag.timer = 0
+            end
             Stats.Add("squadLeadFlagPicks")
             Log.Limited("squad lead flag", string.format("%s goes with its leader %s to flag %s", bot.name, tostring(leader.name), best.name))
         end
-        return at
+        return nil
     end
-    o.squadLeadFlag = nil
+    clearSquadLeadFlag(o)
     -- Vehicle drivers (tanks/LVTs/cars) skip the 10-25 m pedestrian escort leash when no flag is ordered, so they
     -- keep pushing frontline objectives instead of parking idly behind the human squad leader.
     if bot.drive and bot.drive.phase == "driving" then
