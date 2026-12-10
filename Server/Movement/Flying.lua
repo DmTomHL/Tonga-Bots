@@ -1639,6 +1639,9 @@ function Flying.Update(bot, deltaTime)
     -- rollLead s ahead, by the error's own rate: the bank lags its want and would swing the heading through the aim.
     local errorRate = (f.lastHeadingError and deltaTime > 0) and wrapPi(headingError - f.lastHeadingError) / deltaTime or 0
     f.lastHeadingError = headingError
+    if f.pullingUp or ceiling or outside then
+        f.bombLining = false
+    end
     -- (Gain 5 in a dive: at 3 the heading stayed off.)
     local fine = f.diving or f.bombLining
     -- (A longer lead on a bomb line-up: the bank lags its want ~1 s there.)

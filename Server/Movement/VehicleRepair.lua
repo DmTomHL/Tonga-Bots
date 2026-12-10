@@ -321,8 +321,8 @@ end
 
 -- Ground armoured vehicle (tank / LVT / halftrack / armoured car): countermeasures, critical retreat, and self-repair.
 -- Returns true while actively retreating or halted for self-repair (caller yields throttle/turn to the maneuver).
--- `hullTurnNeeded`: true only when a fixed gun needs hull rotation to aim (distant sightlines do not abort self-repair).
-function VehicleRepair.UpdateGround(bot, v, d, deltaTime, hullTurnNeeded, outsideBounds)
+-- `hullTurnNeeded`: true when a fixed gun needs hull rotation; `closeThreat`: true for enemy armour or close targets.
+function VehicleRepair.UpdateGround(bot, v, d, deltaTime, hullTurnNeeded, outsideBounds, closeThreat)
     maybePrune()
     if not v or not v.armour or not bot.player.inVehicle then
         return false
@@ -385,6 +385,7 @@ function VehicleRepair.UpdateGround(bot, v, d, deltaTime, hullTurnNeeded, outsid
     -- (EIAFire resets the self-repair ring in BFV, while turret tracking / sightlines alone do not).
     local abortWhy = outsideBounds and "outside"
         or hullTurnNeeded and "hullTurn"
+        or closeThreat and "closeThreat"
         or s.counterStartedAt ~= nil and "counter"
         or nil
     local canRepair = abortWhy == nil
@@ -419,6 +420,9 @@ function VehicleRepair.UpdateGround(bot, v, d, deltaTime, hullTurnNeeded, outsid
         end
         s.brakeWait = 0.0
         s.repairCooldownUntil = Clock.now + REPAIR_ABORT_CD
+        Stats.Add("vehRepairBrakeTimeouts")
+        Log.Limited("veh repair brake", string.format("vehicle repair: %s's %s could not brake below %.2f m/s in %.1f s (speed %.2f m/s) - deferred",
+            bot.name, shortType, REPAIR_STOP_SPEED, REPAIR_BRAKE_MAX, speed))
         return false
     end
     s.brakeWait = 0.0

@@ -140,8 +140,8 @@ local DEAD_STEER_TURN_CMD = 0.65 -- min steering command to run the dead-steerin
 local DEAD_STEER_WINDOW = 2.0 -- s of unresponsive steering before recalibrating or flipping axis
 local DEAD_STEER_MIN_SPEED = 0.8 -- m/s min speed for rolling dead-steering watchdog
 local DEAD_STEER_TRACKED_SPEED = 1.5 -- m/s min speed for moving tracked recalibration
-local DEAD_STEER_PIVOT_THROTTLE = 0.15 -- max |move.forward| treated as an in-place tracked pivot
 local HULL_TURN_BUSY_THRESHOLD = 0.1 -- min TankGun hull-turn demand that defers ground self-repair
+local REPAIR_CLOSE_THREAT_RANGE = 75.0 -- m target distance below which ground self-repair is blocked or aborted
 local STEEP_TRACKED_PITCH = 0.29 -- ~16.9 deg tracked hillside stall threshold
 local STEEP_WHEELED_PITCH = 0.26 -- ~15.1 deg wheeled hillside stall threshold
 local STEEP_TRACKED_STEP = 1.65 -- m ground rise ahead for tracked steep stall
@@ -410,7 +410,11 @@ applySteering = function(bot, d, v, deltaTime)
             d.calPhase = 0
         end
     end
-    if not axis.known and axis.attempts < 4 and (d.calPhase or 0) == 0
+    local allowCalibration = (move.forward or 0) > 0.05
+    if not allowCalibration and (d.calPhase or 0) ~= 0 then
+        d.calPhase = 0
+    end
+    if not axis.known and axis.attempts < 4 and (d.calPhase or 0) == 0 and allowCalibration
         and (d.reverseTimer or 0) <= 0 and (d.pivotTimer or 0) <= 0
         and (d.reverseCount or 0) == 0 and (d.stuckTimer or 0) < 4.0 then
         d.calPhase, d.calTimer, d.calStartYaw = 1, 0.7, hullYaw(v)
@@ -468,8 +472,7 @@ applySteering = function(bot, d, v, deltaTime)
     -- axis or recalibrate. Never trigger while wedged/reversing, and never flip tracked land hulls onto EIAStrafe.
     local spd = math.sqrt((v.velocityX or 0) ^ 2 + (v.velocityZ or 0) ^ 2)
     local wedgedOrReversing = (d.reverseCount or 0) > 0 or (d.stuckTimer or 0) >= 3.0
-    local trackedPivot = d.tracked and not wedgedOrReversing
-        and ((d.pivotTimer or 0) > 0 or math.abs(move.forward) <= DEAD_STEER_PIVOT_THROTTLE)
+    local trackedPivot = d.tracked and not wedgedOrReversing and (d.pivotTimer or 0) > 0
     local activeTurnMove = spd >= DEAD_STEER_MIN_SPEED or trackedPivot
     if math.abs(rawTurn) >= DEAD_STEER_TURN_CMD and activeTurnMove and not wedgedOrReversing then
         local curYaw = hullYaw(v)
@@ -500,7 +503,8 @@ applySteering = function(bot, d, v, deltaTime)
                     -- Tracked land hulls steer on EIAYaw only; recalibrate when moving freely or pivoting in place.
                     if spd >= DEAD_STEER_TRACKED_SPEED or trackedPivot then
                         axis.known, axis.attempts, axis.flips = false, 0, 0
-                        if d.typeName and d.typeName ~= "?" and steerAxesByType[d.typeName] and not steerAxesByType[d.typeName].strafe then
+                        if not trackedPivot and d.typeName and d.typeName ~= "?"
+                            and steerAxesByType[d.typeName] and not steerAxesByType[d.typeName].strafe then
                             steerAxesByType[d.typeName] = nil
                         end
                         Stats.Add("steerAxisRecalibrate")
@@ -1452,10 +1456,11 @@ local function drive(bot, deltaTime, alive)
             d.progressTimer, d.progressMark = 0.0, v.position -- (no back-off either)
         end
         -- Vehicle self-repair & defensive smoke/quick-repair (land armour only, never while swimming offshore).
-        -- Only fixed-hull turn demand defers self-repair; distant sightlines do not abort the hold.
+        -- Defer or abort self-repair when a fixed gun needs hull rotation or an enemy is close / armoured.
         local onLandArmour = not (d.watercraft and not d.ashore)
         local hullTurnNeeded = stop == true and math.abs(turn or 0.0) > HULL_TURN_BUSY_THRESHOLD
-        if onLandArmour and VehicleRepair.UpdateGround(bot, v, d, deltaTime, hullTurnNeeded, bot.bounds and bot.bounds.outside) then
+        local closeThreat = target ~= nil and (target.vehicle or (target.d or math.huge) <= REPAIR_CLOSE_THREAT_RANGE)
+        if onLandArmour and VehicleRepair.UpdateGround(bot, v, d, deltaTime, hullTurnNeeded, bot.bounds and bot.bounds.outside, closeThreat) then
             if bot.action.selfRepair then
                 d.calPhase = 0
                 bot.move.forward = 0.0
@@ -2315,6 +2320,7 @@ local function drive(bot, deltaTime, alive)
     local yawRate = (d.lastHeading and deltaTime > 1e-4) and (wrapPi(heading - d.lastHeading) / deltaTime) or 0.0
     d.smoothYawRate = (d.smoothYawRate or 0.0) + (yawRate - (d.smoothYawRate or 0.0)) * 0.4
 
+    local vehBlocker = nil
     if d.reverseTimer > 0 or d.pivotTimer > 0 then
         -- (reversing / pivoting K-turn set above)
     elseif parked then
@@ -2340,7 +2346,6 @@ local function drive(bot, deltaTime, alive)
         local minClear = PROBE_MAX_LEN
         local centerClear = PROBE_MAX_LEN
         local obsHit = false
-        local vehBlocker = nil
         if not sailing then
             local probeLen = math.clamp(PROBE_MIN_LEN + math.max(d.speed or 0, 0) * 0.45, PROBE_MIN_LEN, PROBE_MAX_LEN)
             local pL, pM, pR, widePref = sampleBumperClearance(d, position, fwdX, fwdZ, heading, probeLen, fwdSlopeY)
