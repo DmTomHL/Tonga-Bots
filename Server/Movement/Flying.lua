@@ -36,6 +36,8 @@ local drops = {}           -- giver player id -> { bot, flight, key, at, target,
 local flights = {}         -- plane uniqueId -> its bot's flight (Flying.OnVehicleDamage)
 local gunners = {}         -- player id -> when it last worked a plane's gunner seat (Flying.Gunner)
 local threats = {}         -- AA that hit a bot plane: { position, team (the gun's), untilT }
+local gunnerRefused = {}   -- plane uniqueId -> Clock.now until which squad gunner spawns skip it
+local lostOnSpawn = {}     -- TankDeploys spawner key -> Clock.now until which plane deploys skip it
 local AA_MEMORY = 90.0     -- s an AA gun's spot is kept
 local AA_RADIUS = 350.0    -- m (flat) round it: no runs on targets there
 local AIR_ATTACK_MIN = 200.0 -- m (flat): an enemy plane closer than this isn't picked (it's past before the turn)
@@ -106,9 +108,22 @@ end
 
 -- (Diagnostics: each gun tick's round traced along the nose against the target's real position when it arrives -
 -- how far it passes over / under and right / left of the chest. The game reports only rounds that hit.)
+local TRACED_MAX = 500
 local shots = {}
-local traced = { n = 0, near = 0, up = {}, side = {} }
+local traced = { n = 0, near = 0, idx = 0, up = {}, side = {} }
 local lastTrace = {}
+
+function Flying.Reset()
+    threats = {}
+    lostOnSpawn = {}
+    gunnerRefused = {}
+    drops = {}
+    shots = {}
+    gunners = {}
+    lastTrace = {}
+    flights = {}
+    traced = { n = 0, near = 0, idx = 0, up = {}, side = {} }
+end
 
 -- For a real gun hit (Combat's damage hook): what the tracer said of the pilot's latest arriving round.
 function Flying.TraceAtHit(pilotName)
@@ -124,7 +139,7 @@ local function traceShot(bot, f, p, forward, target, gun)
         local speed = gun.speed + math.max(v.x * forward.x + v.y * forward.y + v.z * forward.z, 0)
         local flight = vector.magnitude(target.position - p) / speed
         table.insert(shots, { due = Clock.now + flight, at = Clock.now, p = p, forward = forward, speed = speed,
-            gravity = gun.gravity, target = target.id, pilot = bot.name, plane = f.short, range = flight * speed, flight = f })
+            gravity = gun.gravity, target = target.id, pilot = bot.name, plane = f.short, range = flight * speed })
     end
 end
 local function median(list)
@@ -150,14 +165,15 @@ local function settleShots()
                 local miss = d - s.forward * along
                 local right = vector.normalize(vector.create(s.forward.z, 0, -s.forward.x))
                 -- (d is target minus round: the round passed over it when d points down.)
-                local over = -(miss.y - (miss.x * right.x + miss.z * right.z) * right.y)
+                local over = -miss.y
                 local side = -(miss.x * right.x + miss.z * right.z)
                 traced.n += 1
                 if vector.magnitude(miss) < 1.5 then
                     traced.near += 1
                 end
-                table.insert(traced.up, over)
-                table.insert(traced.side, side)
+                traced.idx = (traced.idx or 0) % TRACED_MAX + 1
+                traced.up[traced.idx] = over
+                traced.side[traced.idx] = side
                 lastTrace[s.pilot] = { at = Clock.now, over = over, side = side, victim = entry.player.name }
                 -- (No aim trim from these: the tracer's sideways error isn't where rounds really go; a trim cut hits.)
                 Log.Limited("plane round", string.format("PlaneTrace: %s's %s round at %.0f m passed %.1f m %s, %.1f m %s of %s",
@@ -265,7 +281,29 @@ local function dropBomb(bot, f, l, target, range, lead, height, miss)
     Log.Limited("plane bomb", string.format("%s's %s: bomb release (%s) at %s%s - %.0f m off, %.0f m over it, %.0f m/s, lead %.0f m, gravity %.1f, %s",
         bot.name, f.short, key, target.ground and ("the " .. target.vehicleType .. " of ") or "", target.player.name, range, height, f.speed, lead,
         f.bombGravity or BOMB_GRAVITY, miss or "?"))
-    f.target, f.runKind, f.extendUntil = nil, nil, Clock.now + EXTEND_TIME
+    f.target, f.targetAir, f.targetGround, f.runKind, f.prevAlong, f.extendUntil = nil, nil, nil, nil, nil, Clock.now + EXTEND_TIME
+end
+
+-- True if slot 2 may plausibly hold a secondary gun (never probe slot 2 during a gun dive if slot 2 is already known
+-- to be bombs/empty, or if the loadout has <= 1 non-bomb gun weapon).
+local function slot2MayBeGun(vehicle, f)
+    if f.secondary == "gun" then
+        return true
+    end
+    if f.secondary == "bomb" or f.secondary == "none" or f.bombConfirmed == "weapon2" then
+        return false
+    end
+    local gunWeapons = 0
+    for _, w in ipairs(vehicle:GetWeaponAmmo() or {}) do
+        local name = w.name or ""
+        local low = name:lower()
+        local util = low:find("repair", 1, true) or low:find("smoke", 1, true)
+            or low:find("flare", 1, true) or low:find("counter", 1, true) or low:find("emergency", 1, true)
+        if not util and not isBombWeapon(name) then
+            gunWeapons += 1
+        end
+    end
+    return gunWeapons >= 2
 end
 
 -- The second weapon slot, learned per flight (loadouts are random): "gun" (cannons - every dive fires it), "bomb" or
@@ -276,15 +314,20 @@ local function settleSecondary(bot, f)
         return
     end
     f.secondaryProbe = nil
+    local roundsNow = weaponRounds(f.vehicle)
     local spent, bombed = {}, false
     for name, before in pairs(probe.before) do
-        local now = weaponRounds(f.vehicle)[name]
+        local now = roundsNow[name]
         if now and now < before then
             table.insert(spent, string.format("%s %d", name, before - now))
             bombed = bombed or isBombWeapon(name)
         end
     end
     f.secondary = bombed and "bomb" or #spent > 0 and "gun" or "none"
+    -- If slot 2 is a gun, skip trying weapon2 when probing bomb keys so planes with bombs on weapon3 drop on pass 1.
+    if f.secondary == "gun" and not f.bombConfirmed and (f.bombKey or 1) == 1 then
+        f.bombKey = 2
+    end
     Stats.Add("planeSecondary_" .. f.secondary)
     Log.Limited("plane secondary", string.format("%s's %s: the second weapon slot is %s (%s)", bot.name, f.short,
         f.secondary == "gun" and "a gun - strafing on it" or f.secondary == "bomb" and "a bomb" or "empty",
@@ -308,24 +351,25 @@ local function pressBombKey(bot, f)
     settleSecondary(bot, f)
     if f.holdSecondary and not press then
         f.holdSecondary = false
+        f.needGunReturn = true
         action.selectWeapon = 2
         return
     end
     f.holdSecondary = false
-    -- (After a bomb slot: one tap of select-weapon 1, the guns back in hand.)
-    if action.selectWeapon == 1 then
-        action.selectWeapon = nil
-    elseif action.selectWeapon and not press then
-        action.selectWeapon = 1
+    if press and Clock.now > press.untilT then
+        f.press = nil
+        press = nil
     end
     if not press then
-        return
-    end
-    if Clock.now > press.untilT then
-        f.press = nil
+        -- (After a bomb slot or secondary-slot hold: one tap of select-weapon 1, the guns back in hand.)
+        if f.needGunReturn then
+            f.needGunReturn = false
+            action.selectWeapon = 1
+        end
         return
     end
     -- The slot selected, then fire held once it's in hand (the press's last BOMB_FIRE s).
+    f.needGunReturn = true
     action.selectWeapon = BOMB_SLOT[press.key] or 2
     action.fire = press.untilT - Clock.now < BOMB_FIRE
     -- When each bomb really left, against the press (logged only: the release assumes BOMB_PRESS - BOMB_FIRE).
@@ -351,49 +395,57 @@ local function settleDrops()
             drops[id] = nil
         elseif not drop.checked and Clock.now - drop.stepAt > BOMB_CHECK then
             drop.checked = true
-            local plane = drop.flight.vehicle
-            local after = plane.isValid and weaponRounds(plane) or {}
-            local changed, bombed, bombedName = {}, false, nil
-            for name, before in pairs(drop.before) do
-                local now = after[name]
-                if now and now < before then
-                    table.insert(changed, string.format("%s %d -> %d", name, before, now))
-                    if isBombWeapon(name) then
-                        bombed = true
-                        bombedName = bombedName or name
+            local fl = drop.flight
+            local plane = fl and fl.vehicle
+            -- Skip destroyed or abandoned flights instead of falsely recording planeBombNoDrop or touching fl.press.
+            if not plane or not plane.isValid or not fl.vehicleId or flights[fl.vehicleId] ~= fl then
+                drops[id] = nil
+            else
+                local after = weaponRounds(plane)
+                local changed, bombed, bombedName = {}, false, nil
+                for name, before in pairs(drop.before) do
+                    local now = after[name]
+                    if now and now < before then
+                        table.insert(changed, string.format("%s %d -> %d", name, before, now))
+                        if isBombWeapon(name) then
+                            bombed = true
+                            bombedName = bombedName or name
+                        end
                     end
                 end
-            end
-            local fl = drop.flight
-            local short = drop.typeName:match("[^/]+$") or drop.typeName
-            Log.Limited("plane bomb check", string.format("%s's %s release (%s): %s", drop.bot.name, short, drop.key,
-                #changed > 0 and table.concat(changed, ", ") or "no weapon's rounds dropped"))
-            if not bombed and fl and fl.bombConfirmed == drop.key then
-                -- The known key dropped nothing: this rack is spent (other bomb rounds aboard may not be on it).
-                -- No bomb runs for this flight for a while.
-                fl.bombsEmptyUntil = Clock.now + BOMBS_EMPTY_TIME
-                Stats.Add("planeBombRackEmpty")
-            end
-            if bombed then
-                Stats.Add("planeBombsReleased")
-                if bombedName and not fl.bombWeapon then
-                    fl.bombWeapon = bombedName
+                local short = drop.typeName:match("[^/]+$") or drop.typeName
+                Log.Limited("plane bomb check", string.format("%s's %s release (%s): %s", drop.bot.name, short, drop.key,
+                    #changed > 0 and table.concat(changed, ", ") or "no weapon's rounds dropped"))
+                if not bombed and fl.bombConfirmed == drop.key then
+                    -- The known key dropped nothing: this rack is spent (other bomb rounds aboard may not be on it).
+                    -- No bomb runs for this flight for a while.
+                    fl.bombsEmptyUntil = Clock.now + BOMBS_EMPTY_TIME
+                    Stats.Add("planeBombRackEmpty")
                 end
-                if fl and not fl.bombConfirmed then
-                    fl.bombConfirmed = drop.key
-                    Log.Info(string.format("plane bombs: %s - %s releases the bombs (%s)", short, drop.key, table.concat(changed, ", ")))
-                end
-            elseif fl and not fl.bombConfirmed and BOMB_KEYS[fl.bombKey] == drop.key then
-                Stats.Add("planeBombNoDrop")
-                Log.Info(string.format("plane bombs: %s - %s released nothing", short, drop.key))
-                fl.bombKey = fl.bombKey + 1
-                if fl.bombKey > #BOMB_KEYS then
-                    fl.noBombs = true
-                    Log.Info(string.format("plane bombs: %s - no key released a bomb, bomb runs off", short))
-                elseif plane.isValid then
-                    -- The next key, now.
-                    drop.key, drop.stepAt, drop.before, drop.checked = BOMB_KEYS[fl.bombKey], Clock.now, after, false
-                    fl.press = { key = drop.key, untilT = Clock.now + BOMB_PRESS }
+                if bombed then
+                    Stats.Add("planeBombsReleased")
+                    if bombedName and not fl.bombWeapon then
+                        fl.bombWeapon = bombedName
+                    end
+                    if not fl.bombConfirmed then
+                        fl.bombConfirmed = drop.key
+                        if drop.key == "weapon2" then
+                            fl.secondary = "bomb"
+                        end
+                        Log.Info(string.format("plane bombs: %s - %s releases the bombs (%s)", short, drop.key, table.concat(changed, ", ")))
+                    end
+                elseif not fl.bombConfirmed and BOMB_KEYS[fl.bombKey] == drop.key then
+                    Stats.Add("planeBombNoDrop")
+                    Log.Info(string.format("plane bombs: %s - %s released nothing", short, drop.key))
+                    fl.bombKey = fl.bombKey + 1
+                    if fl.bombKey > #BOMB_KEYS then
+                        fl.noBombs = true
+                        Log.Info(string.format("plane bombs: %s - no key released a bomb, bomb runs off", short))
+                    else
+                        -- The next key, now.
+                        drop.key, drop.stepAt, drop.before, drop.checked = BOMB_KEYS[fl.bombKey], Clock.now, after, false
+                        fl.press = { key = drop.key, untilT = Clock.now + BOMB_PRESS }
+                    end
                 end
             end
         end
@@ -540,14 +592,27 @@ local function mapMiddle()
     return n > 0 and vector.create(sx / n, 0, sz / n) or nil
 end
 
+local function endFlight(bot, f)
+    if f then
+        f.target, f.targetAir, f.targetGround = nil, nil, nil
+        f.press, f.prevAlong = nil, nil
+        if f.vehicleId and flights[f.vehicleId] == f then
+            flights[f.vehicleId] = nil
+        end
+    end
+    bot.flight = nil
+end
+
 function Flying.Adopt(bot, vehicle)
+    Vehicles.Track(vehicle)
     local typeName = tostring(vehicle.controllableType)
+    local vehicleId = vehicle.uniqueId
     learned[typeName] = learned[typeName] or {}
-    bot.flight = { vehicle = vehicle, typeName = typeName, short = typeName:match("[^/]+$") or typeName, start = Clock.now,
+    bot.flight = { vehicle = vehicle, vehicleId = vehicleId, typeName = typeName, short = typeName:match("[^/]+$") or typeName, start = Clock.now,
         phase = "takeoff", phaseStart = Clock.now, step = 1, stepStart = Clock.now, samples = {}, logTimer = 0.0, speed = 0.0,
         team = bot.player.teamId, pilot = bot.name }
     Stats.Add("planesFlown")
-    flights[vehicle.uniqueId] = bot.flight
+    flights[vehicleId] = bot.flight
     local weapons = {}
     for _, w in ipairs(vehicle:GetWeaponAmmo()) do
         table.insert(weapons, string.format("%s %d+%d", w.name ~= "" and w.name or "?", w.ammo, w.spare))
@@ -616,7 +681,7 @@ function Flying.OnVehicleDamage(vehicle, damage, giver, isBullet)
             Stats.Add("planeAAHits")
             if f.target then
                 Stats.Add("planeAARunsDropped")
-                f.target, f.targetAir, f.diving, f.runKind, f.extendUntil = nil, nil, false, nil, Clock.now + EXTEND_TIME
+                f.target, f.targetAir, f.targetGround, f.diving, f.runKind, f.prevAlong, f.extendUntil = nil, nil, nil, false, nil, nil, Clock.now + EXTEND_TIME
             end
             Log.Limited("plane aa", string.format("%s's %s hit by %s's %s (%.0f) at [%.0f, %.0f, %.0f] - runs near it dropped for %.0f s",
                 f.pilot or "?", f.short, giver.name, tostring(shooter.controllableType):match("[^/]+$") or "?", damage, at.x, at.y, at.z, AA_MEMORY))
@@ -675,7 +740,7 @@ function Flying.Forget(bot)
         Log.Limited("plane lost damage", string.format("%s's %s damage in its last 15 s: %s", bot.name, f.short,
             #hits > 0 and table.concat(hits, ", ") or "none"))
     end
-    bot.flight = nil
+    endFlight(bot, f)
 end
 
 -- (Run targets are ATTACK_MIN..ATTACK_RANGE m off and within ATTACK_CONE of the nose, kept for the whole run:
@@ -767,7 +832,7 @@ function attackTarget(bot, f, p, heading)
         if entry then
             return entry
         end
-        f.target, f.targetAir, f.diving, f.runKind = nil, nil, false, nil
+        f.target, f.targetAir, f.targetGround, f.diving, f.runKind, f.prevAlong = nil, nil, nil, false, nil, nil
     end
     if Clock.now < (f.targetPick or 0) + 1.0 then
         return nil
@@ -800,8 +865,7 @@ function attackTarget(bot, f, p, heading)
         end
     end
     -- Crewed enemy vehicles, for a plane with bombs only (guns barely scratch armour).
-    local l = learned[f.typeName]
-    local canBomb = not f.noBombs and f.secondary ~= "gun" and Clock.now >= (f.bombsEmptyUntil or 0) and bombGravity(f.vehicle, f)
+    local canBomb = not f.noBombs and Clock.now >= (f.bombsEmptyUntil or 0) and bombGravity(f.vehicle, f) ~= nil
     if canBomb then
         for _, v in ipairs(Vehicles.List()) do
             local entry = groundEntry(v, bot.player.teamId)
@@ -828,6 +892,7 @@ function attackTarget(bot, f, p, heading)
         end
     end
     if best and best.id ~= f.target then
+        f.prevAlong = nil
         Stats.Add(best.air and "planeAirTargets" or best.ground and "planeArmourTargets" or "planeGroundTargets")
         if claimed(best.id, f) > 0 then
             Stats.Add("planeSharedPicks")
@@ -848,6 +913,9 @@ end
 local GUNNER_RANGE = 450.0
 local GUNNER_FIRE = 350.0
 function Flying.Gunner(bot, vehicle, deltaTime)
+    if not vehicle or not vehicle.isValid then
+        return
+    end
     local g = bot.planeGunner
     if not g or g.vehicleId ~= vehicle.uniqueId then
         g = { vehicleId = vehicle.uniqueId, tVel = vector.create(0, 0, 0), vel = vector.create(0, 0, 0) }
@@ -877,7 +945,7 @@ function Flying.Gunner(bot, vehicle, deltaTime)
         g.pickTimer = 0.5
         local best, bestD = nil, GUNNER_RANGE
         for _, plane in ipairs(Vehicles.List()) do
-            if tostring(plane.type):lower():find("airplane", 1, true) and plane.entity.uniqueId ~= vehicle.uniqueId then
+            if tostring(plane.type):lower():find("airplane", 1, true) and plane.id ~= vehicle.uniqueId then
                 local entry = airEntry(plane.entity, team)
                 local d = entry and vector.magnitude(entry.position - me)
                 if d and d < bestD then
@@ -946,7 +1014,6 @@ end
 
 -- A squadmate bot's plane in the air with a free seat past the pilot's, for a squad spawn into it (BotSpawner,
 -- player:SpawnOnVehicle), or nil. One the game refused is skipped for 60 s.
-local gunnerRefused = {}
 function Flying.GunnerSeatPlane(player)
     for id, f in pairs(flights) do
         local v = f.vehicle
@@ -970,7 +1037,6 @@ end
 
 -- Deploy spawners (TankDeploys' key) whose plane was gone within 3 s of the spawn -> Clock.now they may be tried again.
 -- (Some modes' plane spawners lie outside the area: the plane vanishes at once and the pilot dies as a deserter.)
-local lostOnSpawn = {}
 function Flying.LostOnSpawn(key)
     return Clock.now < (lostOnSpawn[key] or 0)
 end
@@ -1007,7 +1073,7 @@ function Flying.Update(bot, deltaTime)
         end
         Log.Limited("plane end", string.format("%s: the %s flight is over after %.0f s in phase %s (%s)", bot.name, f.short,
             Clock.now - f.start, f.phase, f.vehicle.isValid and "out of it" or "the plane is gone"))
-        bot.flight = nil
+        endFlight(bot, f)
         return false
     end
     local t = f.vehicle.transform
@@ -1046,7 +1112,7 @@ function Flying.Update(bot, deltaTime)
         -- Up past AIR_MIN (or an air spawn): on to the probe. Rolling fast enough: pull with the known sign, else -0.6
         -- (EIAPitch + is usually nose down), checked after 0.5 s and reversed if the nose didn't come up.
         if agl > AIR_MIN then
-            setPhase(f, (l.roll and l.yaw) and "cruise" or "probe")
+            setPhase(f, (l.pitch and l.roll and l.yaw) and "cruise" or "probe")
             f.step, f.stepStart, f.samples = 1, Clock.now, {}
             return true
         end
@@ -1077,8 +1143,15 @@ function Flying.Update(bot, deltaTime)
     end
 
     if f.phase == "probe" then
-        if PROBE[f.step][1] == "pitch" and l.pitch then
+        while f.step <= #PROBE and PROBE[f.step][1] ~= "level" and l[PROBE[f.step][1]] do
             f.step += 1
+        end
+        if f.step > #PROBE then
+            f.step, f.samples = 1, {}
+            if l.pitch and l.roll then
+                setPhase(f, "cruise")
+            end
+            return true
         end
         local step = PROBE[f.step]
         if step[1] ~= "level" then
@@ -1092,7 +1165,8 @@ function Flying.Update(bot, deltaTime)
             f.samples[f.step] = a
             if step[1] ~= "level" then
                 local before = f.samples[f.step - 1]
-                local change = step[1] == "pitch" and a.pitch - before.pitch or step[1] == "roll" and a.roll - before.roll
+                local change = step[1] == "pitch" and (a.pitch - before.pitch)
+                    or step[1] == "roll" and wrapPi(a.roll - before.roll)
                     or -wrapPi(a.heading - before.heading)
                 Stats.Add("planeProbeSteps")
                 if math.abs(change) >= PROBE_MIN then
@@ -1107,7 +1181,7 @@ function Flying.Update(bot, deltaTime)
             if f.step > #PROBE then
                 Log.Info(string.format("plane controls: %s pitch %s, roll %s, yaw %s", f.short, tostring(l.pitch), tostring(l.roll), tostring(l.yaw)))
                 f.step, f.samples = 1, {}
-                if l.roll then
+                if l.pitch and l.roll then
                     setPhase(f, "cruise")
                 end
             end
@@ -1142,15 +1216,20 @@ function Flying.Update(bot, deltaTime)
             bot.name, f.short, f.planeHitName or "?", by and (tostring(f.planeHitBy.controllableType):match("[^/]+$") or "?") or "gone",
             by and vector.magnitude(by.trans - p) or -1, bearing, side > 0 and "right" or "left", EVADE_TIME, agl, f.speed,
             f.diving and ", dive dropped" or ""))
-        f.target, f.targetAir, f.targetGround, f.diving, f.runKind = nil, nil, nil, false, nil
+        f.target, f.targetAir, f.targetGround, f.diving, f.runKind, f.prevAlong = nil, nil, nil, false, nil, nil
+        cancelPress(bot, f)
+        bombDetaching = false
+        attackPitch = nil
     end
     local evading = Clock.now < (f.evadeUntil or 0)
     if evading then
         wantHeading = f.evadeHeading
     end
+    local activeTargetPos = nil
     if not evading and l.pitch and l.roll and Clock.now >= (f.extendUntil or 0) then
         local target = attackTarget(bot, f, p, a.heading)
         if target then
+            activeTargetPos = target.position
             local tx, ty, tz = target.position.x - p.x, target.position.y + 1.0 - p.y, target.position.z - p.z
             local range = math.sqrt(tx * tx + tz * tz)
             wantHeading = math.atan2(tx, tz)
@@ -1160,8 +1239,9 @@ function Flying.Update(bot, deltaTime)
             local truePitch = math.atan2(ty, range)
             local picked = f.runKind == nil
             if picked then
+                f.prevAlong = nil
                 f.bombGravity = Clock.now >= (f.bombsEmptyUntil or 0) and bombGravity(f.vehicle, f) or nil
-                f.runKind = (not target.air and not f.noBombs and f.secondary ~= "gun" and f.bombGravity
+                f.runKind = (not target.air and not f.noBombs and f.bombGravity
                     and (target.ground or math.random() < 0.5 or Clock.now < (f.bombLowUntil or 0))) and "bomb" or "guns"
             end
             local gravity = f.bombGravity or BOMB_GRAVITY
@@ -1175,9 +1255,9 @@ function Flying.Update(bot, deltaTime)
                     Stats.Add("planeBombGoLow")
                     Log.Limited("plane bomb low", string.format("%s's %s: %.0f m over %s, %.0f m off - no room to come down, extending low first",
                         bot.name, f.short, -ty, target.player.name, range))
-                    f.target, f.runKind, f.extendUntil = nil, nil, Clock.now + EXTEND_TIME
+                    f.target, f.targetAir, f.targetGround, f.runKind, f.prevAlong, f.extendUntil = nil, nil, nil, nil, nil, Clock.now + EXTEND_TIME
                     f.bombLowUntil = Clock.now + EXTEND_TIME + BOMB_LOW_TIME
-                    target = nil
+                    target, activeTargetPos = nil, nil
                 end
             end
             if not target then
@@ -1229,26 +1309,30 @@ function Flying.Update(bot, deltaTime)
                     -- Too high to hit: straight on and low, the next pass from BOMB_AGL.
                     Log.Limited("plane bomb high", string.format("%s's %s too high for the bomb release on %s: %.0f m over it (%.0f over the ground), %.0f m off - extending low for another pass",
                         bot.name, f.short, target.player.name, -ty, agl, range))
-                    f.target, f.runKind, f.extendUntil = nil, nil, Clock.now + EXTEND_TIME
+                    f.target, f.targetAir, f.targetGround, f.runKind, f.prevAlong, f.extendUntil = nil, nil, nil, nil, nil, Clock.now + EXTEND_TIME
                     f.bombLowUntil = Clock.now + EXTEND_TIME + BOMB_LOW_TIME
+                    activeTargetPos = nil
                 elseif releasing and not f.pullingUp then
                     local miss = string.format("lands %+.0f m along, %+.0f m across, target moving %.1f m/s", along, across,
                         vector.magnitude(f.targetVel))
                     f.bombReleasePitch = math.clamp(a.pitch, -0.22, 0.08)
                     dropBomb(bot, f, l, target, range, lead, -ty, miss)
+                    activeTargetPos = nil
                 elseif range < lead + 120 and turnError > BOMB_LINEUP * 2.5 then
                     -- Not lined up by now (~1.4 s from release and still >21 deg off): convert to guns or go around.
                     Stats.Add("planeBombToGuns")
-                    f.runKind = "guns"
+                    f.runKind, f.prevAlong = "guns", nil
                     -- (Not on a vehicle: the guns barely scratch armour - round again.)
                     if target.ground then
-                        f.target, f.runKind, f.extendUntil = nil, nil, Clock.now + EXTEND_TIME
+                        f.target, f.targetAir, f.targetGround, f.runKind, f.extendUntil = nil, nil, nil, nil, Clock.now + EXTEND_TIME
+                        activeTargetPos = nil
                     end
                 elseif range < lead - 40 then
                     Stats.Add("planeBombOverruns")
                     Log.Limited("plane bomb overrun", string.format("%s's %s overran the bomb release on %s: %.0f m off, lead %.0f m, heading %.2f rad off, %.0f m over the ground (%.0f over it), %.0f m/s, a press now lands %+.0f m along, %+.0f m across",
                         bot.name, f.short, target.player.name, range, lead, turnError, agl, -ty, f.speed, along, across))
-                    f.target, f.runKind, f.extendUntil = nil, nil, Clock.now + EXTEND_TIME
+                    f.target, f.targetAir, f.targetGround, f.runKind, f.prevAlong, f.extendUntil = nil, nil, nil, nil, nil, Clock.now + EXTEND_TIME
+                    activeTargetPos = nil
                 end
             else
             local diveMin = target.air and AIR_DIVE_MIN or DIVE_MIN
@@ -1267,6 +1351,7 @@ function Flying.Update(bot, deltaTime)
                     a.roll, a.pitch, agl, f.speed))
             end
             local aimError = turnError
+            local gun = nil
             if f.diving then
                 f.divePoint = target.position
                 attackPitch = math.clamp(truePitch, -MAX_DIVE, MAX_CLIMB)
@@ -1277,7 +1362,7 @@ function Flying.Update(bot, deltaTime)
                 -- (not its sink or slip) and falls, so the nose points at the target's future spot, raised by the drop.
                 -- Lead from the target's smoothed velocity (a runner moves ~2 m in the flight).
                 trackTarget(f, target, deltaTime)
-                local gun = gunLine(f.vehicle)
+                gun = gunLine(f.vehicle)
                 if gun and f.velocity then
                     -- (0.2 m over the feet, not the chest: rounds fly ~0.8 m higher than the nose line predicts.)
                     local baseAim = target.position + vector.create(0, target.air and 0 or 0.2, 0) - p
@@ -1313,7 +1398,7 @@ function Flying.Update(bot, deltaTime)
                 f.bestGunOff = f.diving and f.gunPitchOff and string.format("bullet-path aim %+.3f pitch / %+.3f heading off the target", f.gunPitchOff, f.gunHeadingOff) or "no gun data"
             end
             -- The dive on the second slot while it may hold a gun, selected from the dive's start (it takes a moment).
-            if f.diving and f.secondary ~= "bomb" and f.secondary ~= "none" then
+            if f.diving and slot2MayBeGun(f.vehicle, f) then
                 f.holdSecondary = true
                 f.secondaryHeldSince = f.secondaryHeldSince or Clock.now
             else
@@ -1339,8 +1424,7 @@ function Flying.Update(bot, deltaTime)
                 if f.secondary == nil and not f.secondaryProbe and f.secondaryHeldSince and Clock.now - f.secondaryHeldSince > 0.6 then
                     f.secondaryProbe = { at = Clock.now, before = weaponRounds(f.vehicle) }
                 end
-                local gun = f.velocity and gunLine(f.vehicle)
-                if gun then
+                if gun and f.velocity then
                     traceShot(bot, f, p, t.forward, target, gun)
                 end
             end
@@ -1372,7 +1456,9 @@ function Flying.Update(bot, deltaTime)
                 or (not target.air and range < PULL_OUT_RANGE)
             if f.diving and (diveAgl < math.max(PULL_OUT_AGL, sink * 3.0) or passed) then
                 Stats.Add("planeAttackRuns")
-                f.recovering = true
+                if f.speed >= PULL_UP_MIN_SPEED then
+                    f.recovering = true
+                end
                 local spent = {}
                 local now = weaponRounds(f.vehicle)
                 for name, before in pairs(f.runRounds or {}) do
@@ -1386,25 +1472,14 @@ function Flying.Update(bot, deltaTime)
                 Log.Limited("plane dive trace", string.format("%s's %s dive at %s (range: heading/nose to go/bank): %s",
                     bot.name, f.short, target.player.name, table.concat(f.diveTrace or {}, " ")))
                 f.diveTrace = nil
-                f.target, f.fireTime, f.bestAim, f.diving, f.runKind, f.extendUntil = nil, 0, nil, false, nil, Clock.now + EXTEND_TIME
-                attackPitch = nil
+                f.target, f.targetAir, f.targetGround, f.fireTime, f.bestAim, f.diving, f.runKind, f.prevAlong, f.extendUntil = nil, nil, nil, 0, nil, false, nil, nil, Clock.now + EXTEND_TIME
+                attackPitch, activeTargetPos = nil, nil
             elseif bot.action.fire then
                 f.fireTime = (f.fireTime or 0) + deltaTime
             end
             end
         end
     end
-    pressBombKey(bot, f)
-    -- Re-evaluate bombDetaching AFTER dropBomb() may have armed f.press on this very tick!
-    bombDetaching = f.press ~= nil and Clock.now < (f.press.untilT - BOMB_FIRE + 0.15)
-    if bombDetaching and not attackPitch then
-        attackPitch = f.bombReleasePitch or math.clamp(a.pitch, -0.15, 0.05)
-    end
-    -- Defensive smoke / quick-repair on heavy hits during safe flight (never overrides active bomb-slot press or pull-up).
-    local safeCruise = not f.diving and not bot.action.fire and not f.press and not f.pullingUp
-    VehicleRepair.UpdatePlane(bot, f, deltaTime, safeCruise)
-    settleDrops()
-    settleShots()
     -- Ground ahead, or under TERRAIN_FLOOR m: wings level and climb, over everything else. Looked for along where the
     -- plane goes, not its nose (a pulled-up nose clears ground the plane still sinks into).
     local path = (f.velocity and f.speed > 20) and f.velocity / f.speed or t.forward
@@ -1486,12 +1561,15 @@ function Flying.Update(bot, deltaTime)
                 or string.format("ground rising %.0f m/s under it", -(f.aglRate or 0)), agl, f.speed, a.pitch))
         end
         f.pullingUp = true
+        f.bombLining = false
+        f.prevAlong = nil
         move.forward = 1.0
         if f.diving then
             Stats.Add("planeDivesPulledUp")
             Log.Limited("plane dive pulled up", string.format("%s's %s: dive dropped by the pull-up, %s (%.0f m over the ground, pitch %.2f)",
                 bot.name, f.short, aheadHit and string.format("ground %.0f m ahead", vector.magnitude(aheadHit.position - p)) or "too low", agl, a.pitch))
-            f.target, f.fireTime, f.bestAim, f.diving, f.runKind, f.extendUntil = nil, 0, nil, false, nil, Clock.now + EXTEND_TIME
+            f.target, f.targetAir, f.targetGround, f.fireTime, f.bestAim, f.diving, f.runKind, f.extendUntil = nil, nil, nil, 0, nil, false, nil, Clock.now + EXTEND_TIME
+            activeTargetPos = nil
         end
         cancelPress(bot, f)
         bot.action.fire = false
@@ -1528,6 +1606,10 @@ function Flying.Update(bot, deltaTime)
         -- (Low, a bank slices into the ground: under 30 m wings level and climb; 30-50 m only for a wall it can't
         -- out-climb.)
         f.hardTurn = f.hardTurn and agl > 30
+        if f.hardTurn and f.runKind == "bomb" then
+            f.target, f.targetAir, f.targetGround, f.runKind, f.prevAlong, f.extendUntil = nil, nil, nil, nil, nil, Clock.now + EXTEND_TIME
+            activeTargetPos = nil
+        end
         if aheadHit and (agl > 50 or f.hardTurn) and (f.hardTurn or Clock.now - f.pullStartAt > 1.5) then
             -- On the escape heading and still blocked: a new one, further round the same way (reversing the bank
             -- flies into the wall). Within ESCAPE_HOLD m of the ground ahead the heading stays 1.2 rad ahead.
@@ -1581,30 +1663,50 @@ function Flying.Update(bot, deltaTime)
         if not f.overCeiling then
             Stats.Add("planeCeilings")
         end
+        f.bombLining = false
+        f.prevAlong = nil
         attackPitch = CEILING_DIVE
         cancelPress(bot, f)
         bot.action.fire = false
     end
     f.overCeiling = ceiling
-    -- Past PLANE_AREA_RADIUS with no run on (or the target not ahead): back to the middle. By distance, not the soldiers'
-    -- combat area: that can be closer than the 600 m a run needs to line up.
+    -- Past PLANE_AREA_RADIUS with no run on (or the target not ahead / outside the area / while pulling up): back to
+    -- the middle. By distance, not the soldiers' combat area: that can be closer than the 600 m a run needs to line up.
+    local targetInsideArea = activeTargetPos ~= nil
+        and ((activeTargetPos.x - middle.x) ^ 2 + (activeTargetPos.z - middle.z) ^ 2) < PLANE_AREA_RADIUS * PLANE_AREA_RADIUS
     local outside = away > PLANE_AREA_RADIUS
-        and not (f.target and math.abs(wrapPi(wantHeading - a.heading)) < 0.5)
+        and not (not f.pullingUp and f.target and targetInsideArea and math.abs(wrapPi(wantHeading - a.heading)) < 0.5)
     if outside and f.target then
-        f.target, f.fireTime, f.bestAim, f.diving, f.runKind = nil, 0, nil, false, nil
+        f.target, f.targetAir, f.targetGround, f.fireTime, f.bestAim, f.diving, f.runKind, f.prevAlong = nil, nil, nil, 0, nil, false, nil, nil
     end
     if outside then
+        f.bombLining = false
+        f.prevAlong = nil
         if not f.outside then
             Stats.Add("planeLeftArea")
             Log.Limited("plane area", string.format("%s's %s left the combat area at [%.0f, %.0f, %.0f] - back to the middle", bot.name, f.short, p.x, p.y, p.z))
         end
         if not f.pullingUp then
             wantHeading = math.atan2(middle.x - p.x, middle.z - p.z)
+            if not ceiling then
+                attackPitch = nil
+            end
         end
         cancelPress(bot, f)
         bot.action.fire = false
     end
     f.outside = outside
+    -- Drive bomb-slot press and defensive countermeasures/self-repair AFTER current-tick pull-up, ceiling, and OOB checks.
+    pressBombKey(bot, f)
+    bombDetaching = f.press ~= nil and Clock.now < (f.press.untilT - BOMB_FIRE + 0.15)
+    if bombDetaching and not attackPitch then
+        attackPitch = f.bombReleasePitch or math.clamp(a.pitch, -0.15, 0.05)
+    end
+    local safeCruise = not f.diving and not bot.action.fire and not f.press
+        and not f.pullingUp and not ceiling and not outside
+    VehicleRepair.UpdatePlane(bot, f, safeCruise)
+    settleDrops()
+    settleShots()
     local headingError = wrapPi(wantHeading - a.heading)
     -- Turning round, keep the way the turn began until under 1.0 rad: across +-pi the error's sign flips back and forth.
     if math.abs(headingError) > 1.5 then
@@ -1745,7 +1847,7 @@ function Flying.Update(bot, deltaTime)
     -- When f.hardTurn is active (unclimbable terrain ahead) and wings are already upright, keep the escape bank
     -- instead of forcing wings level into the cliff face!
     if f.recovering then
-        if (f.velocity and f.velocity.y > 2) or a.pitch > 0.35 or f.diving then
+        if (f.velocity and f.velocity.y > 2) or a.pitch > 0.35 or f.diving or f.speed < PULL_UP_MIN_SPEED then
             f.recovering = false
         else
             local uprightGate = math.clamp(t.up.y * 2.0, 0, 1)
@@ -1760,8 +1862,9 @@ function Flying.Update(bot, deltaTime)
         end
     end
     -- Smooth anti-stall envelope: below STALL_PROTECT_SPEED, ease positive-G pull and force full throttle so turning or
-    -- climbing planes preserve airspeed instead of stalling out (never weakens an active terrain pull-up / recovery).
-    if f.speed < STALL_PROTECT_SPEED and not f.pullingUp and not f.recovering then
+    -- climbing planes preserve airspeed instead of stalling out (applies during recovery too, and even during terrain
+    -- pull-ups below PULL_UP_MIN_SPEED so slow planes never pull full stick into a stall).
+    if f.speed < STALL_PROTECT_SPEED and (not f.pullingUp or f.speed < PULL_UP_MIN_SPEED) then
         local sf = math.clamp((STALL_PROTECT_SPEED - f.speed) / 12.0, 0, 1)
         if pitchInput > 0 then
             pitchInput *= (1.0 - 0.72 * sf)

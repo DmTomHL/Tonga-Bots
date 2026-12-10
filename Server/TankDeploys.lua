@@ -43,16 +43,24 @@ local pendingAA = {}      -- bot -> true while an AA tank deploy is under way (c
 local deployedAATanks = {} -- vehicle uniqueId -> teamId (counts uncrewed/abandoned AA tanks until destroyed)
 local presentAAIds = {}   -- scratch set for pruning destroyed deployedAATanks entries
 local occupied            -- (below)
+local collect, start      -- (below)
+local lastSpawners = nil
+local isBotFn = nil
 
 local levelStart = 0.0 -- (Clock.now at the level load: the refusal log's "s into the level")
 
 function TankDeploys.Reset()
     spawners, scanTimer, refused, pauseUntil, pending, pendingAA, deployedAATanks, seenSpawners = {}, 0.0, {}, {}, {}, {}, {}, {}
+    lastSpawners = nil
     levelStart = Clock.now
 end
 
 local function isPlane(typeName)
     return (typeName or ""):lower():find("airplane", 1, true) ~= nil
+end
+
+local function isHalftrack(typeName)
+    return (typeName or ""):lower():find("halftrack", 1, true) ~= nil
 end
 
 -- A plane's weapon parts by unlock name, best first (unmatched parts stay random). Fighters take cannons (light MGs
@@ -79,7 +87,7 @@ end
 local function botVehicles(team, isBot, kind)
     local count = 0
     for _, v in ipairs(Vehicles.List()) do
-        local mine = kind == "plane" and isPlane(v.type) or (kind ~= "plane" and v.armour)
+        local mine = kind == "plane" and isPlane(v.type) or (kind ~= "plane" and (v.armour or isHalftrack(v.type)))
         local driver = mine and v.entity.isValid and v.entity:GetPlayerInEntry(0)
         if driver and driver.teamId == team and isBot(driver) then
             count += 1
@@ -134,8 +142,8 @@ local function rescan(deltaTime)
         end
         entity = iterator:Next()
     end
-    if #spawners ~= TankDeploys.lastSpawners then
-        TankDeploys.lastSpawners = #spawners
+    if #spawners ~= lastSpawners then
+        lastSpawners = #spawners
         Log.Limited("vehicle spawners", string.format("tank deploys: %d spawner(s) offer vehicles", #spawners))
     end
 end
@@ -255,7 +263,7 @@ function TankDeploys.Wanted(bot, isBot)
         Stats.Add("tankDeploysFirstSpawnWait")
         return false
     end
-    TankDeploys.isBot = isBot -- (Begin's plane count)
+    isBotFn = isBot -- (Begin's plane count)
     return #spawners > 0 and (pauseUntil[team] or 0) < Clock.now
         and (botTanks(team, isBot) < TANKS_PER_TEAM or botVehicles(team, isBot, "plane") < PLANES_PER_TEAM)
 end
@@ -265,56 +273,86 @@ end
 function TankDeploys.Begin(bot)
     local player = bot.player
     local team = player.teamId
-    local isBot = TankDeploys.isBot
+    local isBot = isBotFn
     local tanksOpen = not isBot or botTanks(team, isBot) < TANKS_PER_TEAM
     local planesOpen = isBot ~= nil and botVehicles(team, isBot, "plane") < PLANES_PER_TEAM
     local kind = planesOpen and (not tanksOpen or math.random() < 0.5) and "plane" or "tank"
-    local options, skipped = TankDeploys.Collect(team, kind)
+    local options, skipped = collect(team, kind, player.id)
     if #options == 0 and kind == "plane" and tanksOpen then
         kind = "tank"
-        options, skipped = TankDeploys.Collect(team, kind)
+        options, skipped = collect(team, kind, player.id)
+    elseif #options == 0 and kind == "tank" and planesOpen then
+        kind = "plane"
+        options, skipped = collect(team, kind, player.id)
     end
-    return TankDeploys.Start(bot, kind, options, skipped)
+    return start(bot, kind, options, skipped)
 end
 
 -- The options open to team for a kind of deploy: (spawner, bundles) pairs, and why the others are out.
-function TankDeploys.Collect(team, kind)
+function collect(team, kind, playerId)
     local fits = kind == "plane" and allowedPlane or allowed
     local wantAA = kind == "tank" and enemyPlaneActive(team) and botAATanks(team) < AA_TANKS_PER_TEAM
+    -- Spawners already claimed by another bot's pending deploy: don't overwrite its reservation.
+    local claimed = {}
+    for bot in pairs(pending) do
+        if not bot.player.isValid then
+            pending[bot] = nil
+            pendingAA[bot] = nil
+        elseif bot.tankDeploy and bot.tankDeploy.spawner and bot.tankDeploy.spawner.isValid then
+            claimed[bot.tankDeploy.spawner.uniqueId] = true
+        end
+    end
     -- The options: (spawner, bundle) open to this team.
     local options = {}
     local skipped = {} -- (why each spawner is out, for the no-option line)
     for _, spawner in ipairs(spawners) do
-        local key = tostring(spawner.uniqueId) .. ":" .. team
-        -- (No team test: another team's spawner refuses the selection and is then skipped for 60 s.)
-        -- A disabled spawner (its flag not held) takes the selection but the deploy comes back 2, so skip it.
-        -- (Nor a spawner on a walled-in deck spot: nothing it gives ever gets off the ship - Driving.Walled.)
-        local at = spawner.transform and spawner.transform.trans
-        local asSpawn = SpawnEntity(spawner)
-        -- (A plane's spawner isn't tested for a parked vehicle: other planes stand by on airfields.)
-        if spawner.isValid and (refused[key] or 0) < Clock.now and not Flying.LostOnSpawn(key) and spawner.canGiveVehicle and (kind == "plane" or not occupied(spawner))
-            and not (asSpawn and not asSpawn.isEnabled) and not (at and Driving.Walled(at)) then
-            local bundles, aaBundles = {}, {}
-            for _, name in ipairs(spawner:GetVehicleBundles(team)) do
-                if wantAA and isAATankBundle(name) then
-                    table.insert(aaBundles, name)
-                elseif fits(name) then
-                    table.insert(bundles, name)
+        if spawner.isValid then
+            local key = tostring(spawner.uniqueId) .. ":" .. team
+            -- (No team test: another team's spawner refuses the selection and is then skipped for 60 s.)
+            -- A disabled spawner (its flag not held) takes the selection but the deploy comes back 2, so skip it.
+            -- (Nor a spawner on a walled-in deck spot: nothing it gives ever gets off the ship - Driving.Walled.)
+            local at = spawner.transform and spawner.transform.trans
+            local asSpawn = SpawnEntity(spawner)
+            local isRefused = (refused[key] or 0) >= Clock.now
+            local planeLost = kind == "plane" and Flying.LostOnSpawn(key)
+            local holder = spawner.reservedBy
+            local reservedOther = holder ~= nil and (not holder.isValid or holder.id ~= playerId)
+            local alreadyClaimed = claimed[spawner.uniqueId] == true
+            local isDisabled = asSpawn ~= nil and not asSpawn.isEnabled
+            local isWalled = at ~= nil and Driving.Walled(at)
+            local isOccupied = false
+            -- (A plane's spawner isn't tested for a parked vehicle: other planes stand by on airfields.)
+            if not isRefused and not planeLost and not reservedOther and not alreadyClaimed
+                and spawner.canGiveVehicle and not isDisabled and not isWalled and kind ~= "plane" then
+                isOccupied = occupied(spawner)
+            end
+            if not isRefused and not planeLost and not reservedOther and not alreadyClaimed
+                and spawner.canGiveVehicle and not isOccupied and not isDisabled and not isWalled then
+                local bundles, aaBundles = {}, {}
+                for _, name in ipairs(spawner:GetVehicleBundles(team)) do
+                    if wantAA and isAATankBundle(name) then
+                        table.insert(aaBundles, name)
+                    elseif fits(name) then
+                        table.insert(bundles, name)
+                    end
                 end
-            end
-            local chosen = #aaBundles > 0 and aaBundles or bundles
-            if #chosen > 0 then
-                -- (Airfields lie outside the soldiers' combat area; planes have their own, larger one.)
-                table.insert(options, { spawner = spawner, bundles = chosen, key = key,
-                    outside = kind ~= "plane" and at ~= nil and Game:IsOutsideCombatArea(at, team), at = at })
+                local chosen = #aaBundles > 0 and aaBundles or bundles
+                if #chosen > 0 then
+                    -- (Airfields lie outside the soldiers' combat area; planes have their own, larger one.)
+                    table.insert(options, { spawner = spawner, bundles = chosen, key = key,
+                        outside = kind ~= "plane" and at ~= nil and Game:IsOutsideCombatArea(at, team), at = at })
+                else
+                    table.insert(skipped, tostring(spawner.uniqueId) .. " no bundle")
+                end
             else
-                table.insert(skipped, tostring(spawner.uniqueId) .. " no bundle")
+                table.insert(skipped, tostring(spawner.uniqueId) .. " " .. (isRefused and "refused"
+                    or planeLost and "plane lost on spawn"
+                    or reservedOther and "reserved"
+                    or alreadyClaimed and "claimed"
+                    or not spawner.canGiveVehicle and "can't give"
+                    or isOccupied and "occupied"
+                    or isDisabled and "disabled" or "walled"))
             end
-        elseif spawner.isValid then
-            table.insert(skipped, tostring(spawner.uniqueId) .. " " .. ((refused[key] or 0) >= Clock.now and "refused"
-                or Flying.LostOnSpawn(key) and "plane lost on spawn"
-                or not spawner.canGiveVehicle and "can't give" or kind ~= "plane" and occupied(spawner) and "occupied"
-                or (asSpawn and not asSpawn.isEnabled) and "disabled" or "walled"))
         end
     end
     -- Only inside the team's combat area: one outside is a later sector's, and its crew dies as Deserters ~10 s later.
@@ -339,7 +377,7 @@ function TankDeploys.Collect(team, kind)
 end
 
 -- The selection itself: the kind's kit, then each option's spawner in random order.
-function TankDeploys.Start(bot, kind, options, skipped)
+function start(bot, kind, options, skipped)
     local player = bot.player
     local team = player.teamId
     -- (No pause for these two: the bot deploys on foot in the same attempt.)
@@ -404,7 +442,9 @@ function TankDeploys.Continue(bot, deltaTime)
     local short = deploy.bundle:match("[^/]+$") or deploy.bundle
     deploy.waited += deltaTime
     if not deploy.spawner.isValid or deploy.waited > READY_TIMEOUT then
-        player:CancelVehicleSpawn(deploy.spawner)
+        if deploy.spawner.isValid then
+            player:CancelVehicleSpawn(deploy.spawner)
+        end
         Stats.Add("tankDeploysTimedOut")
         Log.Limited("tank timeout", string.format("%s: %s blueprint never arrived in %.0f s - deploy dropped", bot.name, short, READY_TIMEOUT))
         pauseUntil[player.teamId] = Clock.now + 20
@@ -417,12 +457,12 @@ function TankDeploys.Continue(bot, deltaTime)
     -- The spawner gives its vehicle only to the player holding its reservation (else result 2). Lost: select again
     -- and wait for the blueprint again.
     local holder = deploy.spawner.reservedBy
-    if not (holder and holder.id == player.id) then
+    if not (holder and holder.isValid and holder.id == player.id) then
         local selected, why = player:SelectVehicleSpawn(deploy.spawner, deploy.bundle)
         deploy.renewals = (deploy.renewals or 0) + 1
         Stats.Add(selected and "tankReservationsRenewed" or "tankReservationsLost")
         Log.Limited("tank reservation", string.format("%s: spawner %s no longer reserved for it (holder %s) - %s", bot.name,
-            tostring(deploy.spawner.uniqueId), holder and holder.name or "none", selected and "selected again" or ("lost: " .. tostring(why))))
+            tostring(deploy.spawner.uniqueId), holder and holder.isValid and holder.name or "none", selected and "selected again" or ("lost: " .. tostring(why))))
         if not selected or deploy.renewals > 3 then
             refused[deploy.key] = Clock.now + 60
             player:CancelVehicleSpawn(deploy.spawner)
@@ -475,7 +515,10 @@ function TankDeploys.Continue(bot, deltaTime)
         pauseUntil[player.teamId] = Clock.now + 20
         return false
     end
+    bot.loadoutNames = nil
+    bot.shipBorneAt = nil
     bot:ResetLife()
+    Vehicles.Track(vehicle)
     if deploy.kind == "plane" then
         finish(bot)
         Stats.Add("planeDeploysSpawned")

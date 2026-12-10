@@ -5,6 +5,7 @@
 
 local Log = require('../Log')
 local Stats = require('../Stats')
+local Water = require('Water')
 local VehicleTrapSpots = require('VehicleTrapSpots')
 
 local VehicleTraps = {}
@@ -17,6 +18,26 @@ local REMARK_EVERY = 500.0
 local learned = {}           -- map name -> { x, y, z, count } list, the known spots plus the ones found since the start
 local traps = nil            -- learned[map] for this level, nil until the navmesh is up
 local remarkTimer = 0.0
+-- Optional predicate installed by Driving.lua (avoids circular require) to skip HQ ship decks / walled deck spots
+-- where NavMesh:MarkBlocked would poison shared infantry navmesh.
+local skipMarkCheck = nil
+
+function VehicleTraps.SetSkipCheck(fn)
+    skipMarkCheck = fn
+end
+
+local function shouldSkipSpot(position)
+    if not position then
+        return true
+    end
+    if skipMarkCheck and skipMarkCheck(position) then
+        return true
+    end
+    if Water.IsDeep(position) then
+        return true
+    end
+    return false
+end
 
 local function mapName()
     local map = Game:GetMapName() or ""
@@ -25,7 +46,10 @@ end
 
 local function markAll()
     for _, t in ipairs(traps or {}) do
-        NavMesh:MarkBlocked(vector.create(t.x, t.y, t.z), BLOCK_RADIUS, BLOCK_TIME)
+        local pos = vector.create(t.x, t.y, t.z)
+        if not shouldSkipSpot(pos) then
+            NavMesh:MarkBlocked(pos, BLOCK_RADIUS, BLOCK_TIME)
+        end
     end
 end
 
@@ -67,6 +91,9 @@ end
 
 -- A vehicle got stuck at `position`: merge with a trap within MERGE_RANGE or add one, block it, log new ones.
 function VehicleTraps.Note(position, typeName)
+    if shouldSkipSpot(position) then
+        return
+    end
     if not traps then
         load()
     end

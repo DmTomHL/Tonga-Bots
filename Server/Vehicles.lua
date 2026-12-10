@@ -58,6 +58,7 @@ Vehicles.IsPlane = isPlane -- (Airborne's plane check too)
 
 local groundHullCache = {}
 local airplaneCache = {}
+local lastCount = nil
 
 function Vehicles.Reset()
     list, byId, trail, mines, known, parked, wrecks, wrecksById, beacons, placedBeacons, planes = {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
@@ -65,6 +66,7 @@ function Vehicles.Reset()
     groundHullCache = {}
     airplaneCache = {}
     timer, trailTimer, discoverTimer = 0.0, 0.0, 0.0
+    lastCount = nil
 end
 
 local function isArmour(controllableType)
@@ -223,15 +225,16 @@ local function refresh(deltaTime)
         end
         if not still then
             local creator = old.creator
+            local creatorValid = creator ~= nil and creator.isValid
             Stats.Add("beaconsRemoved")
             -- (Placer's beacon count, Recon kit slot 5: 1 = picked back up, 0 = destroyed.)
-            local soldier = creator and creator.soldier
-            local weapons = soldier and soldier.weaponsComponent and soldier.weaponsComponent.weapons
+            local soldier = creatorValid and creator.soldier
+            local weapons = soldier and soldier.isValid and soldier.weaponsComponent and soldier.weaponsComponent.weapons
             local beaconWeapon = weapons and weapons[6]
             local carried = beaconWeapon and tostring(beaconWeapon.primaryAmmo) or "?"
             Log.Limited("beacon removed", string.format("spawn beacon of %s at [%.0f, %.0f] removed (%s deploys left at the last read, %.0f s old; its placer %s, carrying %s beacon(s))",
-                tostring(creator and creator.name), old.position.x, old.position.z, tostring(old.spawnsLeft), now - (old.since or now),
-                creator == nil and "unknown" or soldier ~= nil and "alive" or "dead or not spawned", carried))
+                tostring(creatorValid and creator.name or nil), old.position.x, old.position.z, tostring(old.spawnsLeft), now - (old.since or now),
+                not creatorValid and "unknown" or soldier ~= nil and "alive" or "dead or not spawned", carried))
         end
     end
     for _, b in ipairs(freshBeacons) do
@@ -245,8 +248,8 @@ local function refresh(deltaTime)
     end
     list, byId, beacons, planes = fresh, freshById, freshBeacons, freshPlanes
     -- What's on the level, each time the count changes (first few).
-    if #list ~= Vehicles.lastCount then
-        Vehicles.lastCount = #list
+    if #list ~= lastCount then
+        lastCount = #list
         local armour, crewed = 0, 0
         for _, v in ipairs(list) do
             armour += v.armour and 1 or 0
@@ -324,7 +327,7 @@ local function blockParked()
     local seen = {}
     local now = Clock.now
     for _, v in ipairs(list) do
-        if v.crewTeam == 0 then
+        if v.groundHull and v.crewTeam == 0 then
             local state = parked[v.id]
             if not state or (state.x - v.position.x) ^ 2 + (state.z - v.position.z) ^ 2 > 0.25 then
                 state = { x = v.position.x, z = v.position.z, since = now }
@@ -363,9 +366,12 @@ end
 
 -- A vehicle to track now, before the next registry lookup (a bot just spawned in it); read on the next refresh.
 function Vehicles.Track(vehicle)
+    if not vehicle or not vehicle.isValid then
+        return
+    end
     local id = vehicle.uniqueId
     for _, other in ipairs(known) do
-        if other.uniqueId == id then
+        if other.isValid and other.uniqueId == id then
             return
         end
     end
@@ -394,7 +400,7 @@ end
 function Vehicles.BeaconNear(team, position, radius)
     local r2 = radius * radius
     for _, b in ipairs(beacons) do
-        if (team == nil or b.creator ~= nil and b.creator.teamId == team)
+        if (team == nil or (b.creator ~= nil and b.creator.isValid and b.creator.teamId == team))
             and (b.position.x - position.x) ^ 2 + (b.position.z - position.z) ^ 2 < r2 then
             return true
         end
@@ -412,8 +418,11 @@ end
 
 -- `player`'s own placed beacon, or nil.
 function Vehicles.BeaconOf(player)
+    if not player or not player.isValid then
+        return nil
+    end
     for _, b in ipairs(beacons) do
-        if b.creator and b.creator.id == player.id then
+        if b.creator and b.creator.isValid and b.creator.id == player.id then
             return b
         end
     end

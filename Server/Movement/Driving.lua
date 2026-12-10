@@ -185,15 +185,22 @@ local function walledMap()
     return walled[map:match("([^/]+)$") or map] or NONE
 end
 
--- Whether this spot is on a walled-in deck spot of this map.
-function Driving.Walled(position)
+-- Whether this spot is on a walled-in deck spot of this map (optional custom range).
+function Driving.Walled(position, range)
+    local r = range or WALLED_RANGE
+    local r2 = r * r
     for _, spot in ipairs(walledMap()) do
-        if (position.x - spot.x) ^ 2 + (position.z - spot.z) ^ 2 < WALLED_RANGE * WALLED_RANGE then
+        if (position.x - spot.x) ^ 2 + (position.z - spot.z) ^ 2 < r2 then
             return true
         end
     end
     return false
 end
+
+-- Keep VehicleTraps from placing NavMesh:MarkBlocked on/near HQ ship decks (shared infantry navmesh).
+VehicleTraps.SetSkipCheck(function(position)
+    return Driving.Walled(position, 25.0)
+end)
 
 local steerAxes = {}      -- vehicle uniqueId -> calibrated steering axis state
 local steerAxesByType = {} -- vehicle typeName -> confirmed land steering axis shared across same hull type
@@ -217,6 +224,7 @@ function Driving.Reset()
     enemyPlaneCache.at = -1e9
     enemyPlaneCache.byTeam[1] = false
     enemyPlaneCache.byTeam[2] = false
+    Flying.Reset()
 end
 
 local function groundType(controllableType)
@@ -275,15 +283,16 @@ local function inWaterHull(position, minDepth)
     return position.y < surface - 0.15 or (not onLand(position) and afloat(position))
 end
 
--- Scans one bearing (ux, uz) from `from` out to `maxDist` for the first walkable beach past deep water.
+-- Scans one bearing (ux, uz) from `from` out to `maxDist` for the first walkable beach past deep water
+-- (or immediately when alreadyInWater is true, e.g. surf reswim in shallow water where depth < 1.4 m).
 -- For amphibious tanks (inlandPad > 0), advances up to inlandPad metres further inland onto dry NavMesh ground
 -- so LVTs drive cleanly past the breaking surf before switching from sailing to land NavMesh routing.
-local function scanLandingRay(from, ux, uz, maxDist, surface, minDistance, lastShore, avoidFrom, inlandPad)
-    local crossedWater = false
+local function scanLandingRay(from, ux, uz, maxDist, surface, minDistance, lastShore, avoidFrom, inlandPad, alreadyInWater)
+    local crossedWater = alreadyInWater == true
     local shore = nil
     local shoreT = nil
     local avoidR2 = avoidFrom and (SWIM_SHIP_RANGE * SWIM_SHIP_RANGE) or 0
-    for t = 8, maxDist, 6 do
+    for t = crossedWater and 4 or 8, maxDist, 6 do
         local x, z = from.x + ux * t, from.z + uz * t
         local snap = NavMesh:Snap(vector.create(x, surface + 3, z))
         local land = snap and math.abs(snap.x - x) < 1 and math.abs(snap.z - z) < 1 and snap.y > surface - 0.5 and not Water.IsDeep(snap)
@@ -325,7 +334,7 @@ end
 
 -- Where a watercraft at `from` lands for `goal`: the first navmesh ground on the line to it after deep water (not the
 -- ship's own deck), falling back to +-16 deg bearings if a coastal cliff blocks the straight line, else the goal.
-local function landingPoint(from, goal, minDistance, lastShore, avoidFrom, inlandPad)
+local function landingPoint(from, goal, minDistance, lastShore, avoidFrom, inlandPad, alreadyInWater)
     local dx, dz = goal.x - from.x, goal.z - from.z
     local length = math.sqrt(dx * dx + dz * dz)
     if length < 1 then
@@ -334,14 +343,14 @@ local function landingPoint(from, goal, minDistance, lastShore, avoidFrom, inlan
     local surface = Water.Surface(from) or from.y
     local ux, uz = dx / length, dz / length
     local maxDist = math.min(length, 800)
-    local shore = scanLandingRay(from, ux, uz, maxDist, surface, minDistance, lastShore, avoidFrom, inlandPad)
+    local shore = scanLandingRay(from, ux, uz, maxDist, surface, minDistance, lastShore, avoidFrom, inlandPad, alreadyInWater)
     if shore then
         return shore
     end
     -- Straight line hit a cliff or had no beach: try +-16 deg fan bearings to find the nearest walkable beach.
     for _, ang in ipairs({ 0.28, -0.28 }) do
         local c, s = math.cos(ang), math.sin(ang)
-        local alt = scanLandingRay(from, ux * c - uz * s, ux * s + uz * c, maxDist, surface, minDistance, lastShore, avoidFrom, inlandPad)
+        local alt = scanLandingRay(from, ux * c - uz * s, ux * s + uz * c, maxDist, surface, minDistance, lastShore, avoidFrom, inlandPad, alreadyInWater)
         if alt then
             return alt
         end
@@ -360,11 +369,6 @@ local function wrapPi(angle)
         angle += 2 * math.pi
     end
     return angle - math.pi
-end
-
--- The bot's vehicle trip, while it has one.
-function Driving.Active(bot)
-    return bot.drive ~= nil
 end
 
 local function seatKey(vehicleId, seat)
@@ -408,7 +412,7 @@ local function newTrip(vehicleId, entity, controllableType, seat, goal, phase)
         watercraft = watercraftType(controllableType), amphibious = amphibiousType(controllableType),
         inTime = 0.0, request = 0, path = nil, waypoint = 1, repathTimer = 0.0, traceTimer = 0.0,
         progressTimer = 0.0, progressMark = nil, reverseTimer = 0.0, pivotTimer = 0.0, reverseTurn = 1.0, reverseCount = 0,
-        reverseTarget = nil, blockedWait = 0.0, stuckTimer = 0.0, bestGoal = nil, goalMark = nil, markWaypoint = 1, crumbs = {},
+        blockedWait = 0.0, stuckTimer = 0.0, bestGoal = nil, goalMark = nil, markWaypoint = 1,
         crew = false, holdTimer = 0.0, holds = 0 }
 end
 
@@ -434,7 +438,7 @@ end
 
 -- After the drive's own steering (bot.move.turn, + = toward a smaller heading): the calibration, then the turn onto the
 -- learned axis, plus runtime self-healing if a locked axis stops turning the hull.
-applySteering = function(bot, d, v, deltaTime)
+applySteering = function(bot, d, v, deltaTime, stop)
     local move = bot.move
     -- Boats and swimming/deck-launching amphibians are never calibrated on a ship deck or in ocean waves
     -- (bulkheads and swell produce junk/inverted axes that leave LVTs drifting off-course at sea);
@@ -477,13 +481,18 @@ applySteering = function(bot, d, v, deltaTime)
             d.calPhase = 0
         end
     end
-    local allowCalibration = (move.forward or 0) > 0.05
-    if not allowCalibration and (d.calPhase or 0) ~= 0 then
-        d.calPhase = 0
-    end
-    if not axis.known and axis.attempts < 4 and (d.calPhase or 0) == 0 and allowCalibration
+    -- Only start/continue chassis steering calibration during normal forward driving or intentional tracked
+    -- in-place pivots (never while reversing, stopped to fight, parked, K-turn pivoting, or repairing).
+    local fwd = move.forward or 0.0
+    local trackedPivot = d.tracked and fwd == 0.0 and math.abs(move.turn or 0.0) > 0.5 and not stop
+    local canCalibrate = (fwd > 0.05 or trackedPivot)
+        and not stop
+        and not VehicleRepair.IsRepairing(v.id)
         and (d.reverseTimer or 0) <= 0 and (d.pivotTimer or 0) <= 0
-        and (d.reverseCount or 0) == 0 and (d.stuckTimer or 0) < 4.0 then
+        and (d.reverseCount or 0) == 0 and (d.stuckTimer or 0) < 4.0
+    if not canCalibrate then
+        d.calPhase = 0
+    elseif not axis.known and axis.attempts < 4 and (d.calPhase or 0) == 0 then
         d.calPhase, d.calTimer, d.calStartYaw = 1, 0.7, hullYaw(v)
     end
     if (d.calPhase or 0) ~= 0 then
@@ -648,7 +657,7 @@ end
 -- so ship-borne bots respawn directly into BOTH landing craft (packed 8/8) AND amphibious tanks (LVTs) instead of
 -- leaving all LVTs empty on deck.
 function Driving.PickSpawnBoat(teamId)
-    local drivenBoats, drivenAmphibs, hasFreeBoat = 0, 0, false
+    local drivenBoats, hasFreeBoat = 0, false
     local list = Vehicles.List()
     for _, v in ipairs(list) do
         if watercraftType(v.type) and v.entity.isValid and v.entity.acceptsPlayers
@@ -656,9 +665,7 @@ function Driving.PickSpawnBoat(teamId)
             local isAmphib = amphibiousType(v.type)
             local driver = v.entity:GetPlayerInEntry(0)
             if driver and driver.teamId == teamId then
-                if isAmphib then
-                    drivenAmphibs += 1
-                else
+                if not isAmphib then
                     drivenBoats += 1
                 end
             elseif not driver and not isAmphib and not claims[seatKey(v.id, 0)]
@@ -835,7 +842,7 @@ function Driving.Consider(bot, feet, goal)
                 end
             end
             bot.drive = { phase = "swimming", vehicleId = "swim", seat = -1, goal = goal, landing = landing,
-                start = Clock.now, from = feet, wet = false, lastFeet = feet, stillTime = 0.0, jumpTimer = 0.0 }
+                start = Clock.now, from = feet, wet = false, lastFeet = feet, jumpTimer = 0.0 }
             Stats.Add("swimsAshore")
             Log.Limited("swim ashore", string.format("%s: no boat in %.0f s - over the side at [%.1f, %.1f, %.1f], swimming for [%.1f, %.1f, %.1f] %.0f m away",
                 bot.name, SWIM_AFTER, feet.x, feet.y, feet.z, landing.x, landing.y, landing.z, flat(feet, landing)))
@@ -849,6 +856,7 @@ function Driving.Consider(bot, feet, goal)
         local movingFast = isWatercraft and ((v.velocityX or 0) ^ 2 + (v.velocityZ or 0) ^ 2) >= 16.0
         if drivableType(v.type) and id ~= bot.avoidVehicleId and v.entity.isValid and v.entity.acceptsPlayers
             and not movingFast and flat(feet, v.position) <= rideRange and not unloads[id]
+            and not Bounds.IsOutside(v.position, team) -- (after the cheap range test: a native call per vehicle)
             and not (justLanded and isWatercraft)
             and not (amphibiousType(v.type) and Driving.Walled(v.position)) then
             local driver = v.entity:GetPlayerInEntry(0)
@@ -887,7 +895,8 @@ function Driving.Consider(bot, feet, goal)
             if gunPostType(v.type) and (not isAA or aaGunners < AA_MAX_GUNNERS_PER_TEAM)
                 and v.entity.isValid and v.entity.acceptsPlayers and not v.entity:GetPlayerInEntry(0)
                 and not (claims[key] and claims[key] ~= bot) and Clock.now >= (postBarred[id] or 0)
-                and flat(feet, v.position) <= POST_RANGE and flat(flag.position, v.position) <= POST_FLAG_RANGE then
+                and flat(feet, v.position) <= POST_RANGE and flat(flag.position, v.position) <= POST_FLAG_RANGE
+                and not Bounds.IsOutside(v.position, team) then
                 claims[key] = bot
                 bot.drive = newTrip(id, v.entity, v.type, 0, nil, "walking")
                 bot.drive.post = true
@@ -907,7 +916,8 @@ function Driving.Consider(bot, feet, goal)
         local key = seatKey(id, 0)
         if towableType(v.type) and not TankGun.IsAAGun(v.type) and v.entity.isValid and v.entity.acceptsPlayers and not v.entity:GetPlayerInEntry(0)
             and not (claims[key] and claims[key] ~= bot) and Clock.now >= (postBarred[id] or 0)
-            and flat(feet, v.position) <= POST_RANGE and enemyArmourNear(v.position, team, TOWABLE_ARMOUR_RANGE) then
+            and flat(feet, v.position) <= POST_RANGE and not Bounds.IsOutside(v.position, team)
+            and enemyArmourNear(v.position, team, TOWABLE_ARMOUR_RANGE) then
             claims[key] = bot
             bot.drive = newTrip(id, v.entity, v.type, 0, nil, "walking")
             bot.drive.post = true
@@ -925,8 +935,8 @@ function Driving.Consider(bot, feet, goal)
             local key = seatKey(id, 0)
             if aaGunPost(v.type) and v.entity.isValid and v.entity.acceptsPlayers and not v.entity:GetPlayerInEntry(0)
                 and not (claims[key] and claims[key] ~= bot) and Clock.now >= (postBarred[id] or 0)
-                and not Bounds.IsOutside(v.position, team)
-                and flat(feet, v.position) <= AA_POST_RANGE and enemyPlaneNear(v.position, team, AA_CLAIM_RANGE) then
+                and flat(feet, v.position) <= AA_POST_RANGE and not Bounds.IsOutside(v.position, team)
+                and enemyPlaneNear(v.position, team, AA_CLAIM_RANGE) then
                 claims[key] = bot
                 bot.drive = newTrip(id, v.entity, v.type, 0, nil, "walking")
                 bot.drive.post = true
@@ -943,9 +953,10 @@ function Driving.Consider(bot, feet, goal)
     if not bot.wantsVehicle and not justLanded and not Water.InWater(feet.x, feet.y, feet.z) then
         for _, v in ipairs(Vehicles.List()) do
             local movingFast = ((v.velocityX or 0) ^ 2 + (v.velocityZ or 0) ^ 2) >= 4.0
-            if watercraftType(v.type) and v.entity.isValid and not unloads[v.id] and not movingFast
+            if watercraftType(v.type) and v.id ~= bot.avoidVehicleId and v.entity.isValid and v.entity.acceptsPlayers
+                and not wedged(v) and not unloads[v.id] and not movingFast
                 and not v.entity:GetPlayerInEntry(0) and not claims[seatKey(v.id, 0)]
-                and flat(feet, v.position) <= CLAIM_RANGE
+                and flat(feet, v.position) <= CLAIM_RANGE and not Bounds.IsOutside(v.position, team)
                 and not (amphibiousType(v.type) and Driving.Walled(v.position)) then
                 if not onShip and onLand(feet) then
                     break
@@ -974,7 +985,9 @@ function Driving.Consider(bot, feet, goal)
         if boat and ashore == nil and flat(feet, v.position) < bestD then
             ashore = onLand(feet)
         end
+        -- (CLAIM_RANGE + 15: an amphibian counts 15 m nearer below; the range test saves a native area check per vehicle.)
         if drivableType(v.type) and id ~= bot.avoidVehicleId and v.entity.isValid and v.entity.acceptsPlayers and not wedged(v)
+            and flat(feet, v.position) <= CLAIM_RANGE + 15 and not Bounds.IsOutside(v.position, team)
             and not unloads[id] and not (boat and ashore ~= false) and not (justLanded and watercraftType(v.type))
             and not (amphibiousType(v.type) and Driving.Walled(v.position)) then
             -- (An amphibian counts 15 m nearer for a bot off the navmesh: it drives on ashore, and a parked one blocks
@@ -1524,18 +1537,27 @@ local function hitIsVehicle(hitPos, selfId)
     return false
 end
 
+-- Clear stale heading / intent history on early-return stops so resuming driving does not spike smoothYawRate.
+local function clearTurnHistory(d)
+    d.lastHeading, d.lastIntent, d.smoothYawRate = nil, nil, 0.0
+end
+
 -- The driver: a vehicle-layer path to the goal, followed with the learned steering axis and throttle, plus stuck handling.
 local function drive(bot, deltaTime, alive)
     local d = bot.drive
     local v = Vehicles.Find(d.vehicleId)
     d.inTime += deltaTime
     -- An armoured vehicle's main gun (Combat/TankGun): with a target the tank stands and fights (not counted as stuck).
-    if v and v.armour and bot.player.inVehicle then
+    if v and v.armour and d.vehicle and d.vehicle.isValid and bot.player.inVehicle then
+        local onLandArmour = not (d.watercraft and not d.ashore)
+        local outsideBounds = bot.bounds and bot.bounds.outside
+        local holdFire = onLandArmour and not outsideBounds and VehicleRepair.WantsHoldFire(v.id,
+            bot.tankGun and bot.tankGun.lastHullTurnNeeded, bot.tankGun and bot.tankGun.lastCloseThreat)
         local gunStart = Perf.Start()
-        local stop, turn, target = TankGun.Update(bot, v, alive, deltaTime, false, false)
+        local stop, turn, target = TankGun.Update(bot, v, alive, deltaTime, false, false, holdFire)
         Perf.Stop("tankGun", gunStart) -- (TEST PERF: inside "driving")
         -- Outside the combat area the gun fires on the move: stopping there to fight gets the crew killed as deserters.
-        if bot.bounds and bot.bounds.outside then
+        if outsideBounds then
             stop, target = false, nil
         end
         if bot.tankGun.bailOut then
@@ -1553,16 +1575,21 @@ local function drive(bot, deltaTime, alive)
         end
         -- Vehicle self-repair & defensive smoke/quick-repair (land armour only, never while swimming offshore).
         -- Defer or abort self-repair when a fixed gun needs hull rotation or an enemy is close / armoured.
-        local onLandArmour = not (d.watercraft and not d.ashore)
         local hullTurnNeeded = stop == true and math.abs(turn or 0.0) > HULL_TURN_BUSY_THRESHOLD
+        if bot.tankGun then
+            bot.tankGun.lastHullTurnNeeded = hullTurnNeeded
+        end
         local closeThreat = target ~= nil and (target.vehicle or (target.d or math.huge) <= REPAIR_CLOSE_THREAT_RANGE)
-        if onLandArmour and VehicleRepair.UpdateGround(bot, v, d, deltaTime, hullTurnNeeded, bot.bounds and bot.bounds.outside, closeThreat) then
+        if bot.tankGun then
+            bot.tankGun.lastCloseThreat = closeThreat
+        end
+        if onLandArmour and VehicleRepair.UpdateGround(bot, v, d, deltaTime, hullTurnNeeded, outsideBounds, closeThreat) then
             if bot.action.selfRepair then
                 d.calPhase = 0
                 bot.move.forward = 0.0
                 bot.move.turn = 0.0
                 bot.move.strafe = 0.0
-            elseif VehicleRepair.IsRepairing and VehicleRepair.IsRepairing(v.id) then
+            elseif VehicleRepair.IsRepairing(v.id) then
                 -- Pre-repair braking: preserve VehicleRepair's counter-throttle forward input while keeping steering zeroed.
                 d.calPhase = 0
                 bot.move.turn = 0.0
@@ -1570,41 +1597,58 @@ local function drive(bot, deltaTime, alive)
             else
                 applySteering(bot, d, v, deltaTime)
             end
+            clearTurnHistory(d)
             return
         end
         -- Stopped for a near target; the hull turns to it only when the gun can't reach it in elevation.
         -- (Not while reversing out of a wedge.)
         if stop and d.reverseTimer <= 0 then
             bot.move.forward, bot.move.turn = 0, turn
-            applySteering(bot, d, v, deltaTime)
+            applySteering(bot, d, v, deltaTime, true)
+            clearTurnHistory(d)
             return
         end
     else
         d.fighting = false
+        if bot.tankGun then
+            bot.tankGun.lastHullTurnNeeded, bot.tankGun.lastCloseThreat = false, false
+        end
     end
     -- (A deployed vehicle shows in Vehicles' list on its next refresh - Vehicles.Track - so a moment without it is fine.)
-    if (not v and (d.inTime > 2 or not d.vehicle.isValid)) or (not bot.player.inVehicle and d.inTime > 1.5) then
+    if not d.vehicle or not d.vehicle.isValid or (not v and d.inTime > 2) or (not bot.player.inVehicle and d.inTime > 1.5) then
         release(bot, "out of the vehicle")
         return
     end
     if not v then
+        clearTurnHistory(d)
         return
     end
+    local bounds = bot.bounds
+    local outsideBounds = bounds ~= nil and bounds.outside == true
+    local outsideReturn = outsideBounds and bounds.lastInside ~= nil
     -- A crew holding still after getting stuck (20 s as a gun position, then it drives again).
+    -- Never hold motionless outside bounds: fall through to drive back inside before the 5 s OOB eject.
     if d.holdTimer > 0 then
         d.holdTimer -= deltaTime
         if d.holdTimer <= 0 then
             d.repathTimer = 0.0
         end
-        return
+        if not outsideBounds then
+            clearTurnHistory(d)
+            return
+        end
     end
     if not d.goal then
-        return
+        if not outsideReturn then
+            clearTurnHistory(d)
+            return
+        end
+        d.goal = bounds.returnTo or bounds.lastInside
     end
     local position = v.position
     -- Within 8 m of the goal the vehicle stands and everyone stays in: vehicles fight, so nobody gets out on arrival.
-    -- (Never park a watercraft still on its ship or at sea because of a nearby squad-follow goal on the same deck.)
-    if not (d.watercraft and not d.ashore) and flat(position, d.goal) < ARRIVE then
+    -- (Never park a watercraft still on its ship or at sea, or a vehicle outside the combat area.)
+    if not outsideBounds and not (d.watercraft and not d.ashore) and flat(position, d.goal) < ARRIVE then
         if not d.arrived then
             d.arrived = true
             Stats.Add("driveArrived")
@@ -1612,6 +1656,7 @@ local function drive(bot, deltaTime, alive)
                 flat(position, d.goal)))
         end
         d.stuckTimer, d.progressTimer, d.reverseCount = 0.0, 0.0, 0
+        clearTurnHistory(d)
         return
     end
     d.arrived = false
@@ -1626,14 +1671,6 @@ local function drive(bot, deltaTime, alive)
         end
     end
     d.lastPosition = position
-    -- Breadcrumbs (a point every 4 m driven, the last 12): where a reverse backs out to - the road it came on.
-    local crumbs = d.crumbs
-    if #crumbs == 0 or flat(position, crumbs[#crumbs]) > 4 then
-        table.insert(crumbs, position)
-        if #crumbs > 12 then
-            table.remove(crumbs, 1)
-        end
-    end
     -- Afloat, a watercraft has no navmesh route: after BOARD_WAIT s for riders, straight for its landing point. Landed
     -- (near the point, out of the water, or aground): a boat is left with everyone out, an amphibian drives on.
     local sailing = false
@@ -1650,13 +1687,14 @@ local function drive(bot, deltaTime, alive)
             local shipRef = d.sailFrom or position
             local goalSurf = Water.Surface(sailGoal)
             local goalOverDeepWater = goalSurf ~= nil and Water.Depth(sailGoal.x, goalSurf, sailGoal.z) >= 1.4
-            if flat(shipRef, sailGoal) < SWIM_SHIP_RANGE or goalOverDeepWater then
+            if (not d.surfReswim and flat(shipRef, sailGoal) < SWIM_SHIP_RANGE) or goalOverDeepWater then
                 sailGoal = nearestCapturablePoint(position) or sailGoal
             end
             if not d.landing or flat(d.landingGoal, sailGoal) > 30 then
                 local goalSpan = flat(position, sailGoal)
-                local minLanding = goalSpan > SWIM_SHIP_RANGE and SWIM_SHIP_RANGE or (goalSpan * 0.5)
-                d.landing, d.landingGoal = landingPoint(position, sailGoal, minLanding, nil, d.sailFrom, d.amphibious and 18.0 or nil), sailGoal
+                local minLanding = d.surfReswim and 0 or (goalSpan > SWIM_SHIP_RANGE and SWIM_SHIP_RANGE or (goalSpan * 0.5))
+                local avoidFrom = (not d.surfReswim) and d.sailFrom or nil
+                d.landing, d.landingGoal = landingPoint(position, sailGoal, minLanding, nil, avoidFrom, d.amphibious and 18.0 or nil, d.surfReswim), sailGoal
                 Stats.Add("boatCourses")
                 Log.Limited("boat course", string.format("%s's %s at [%.1f, %.1f, %.1f] (water %s): landing at [%.1f, %.1f, %.1f], %.0f m away, for a goal %.0f m away",
                     bot.name, d.typeName, position.x, position.y, position.z, tostring(Water.Surface(position)), d.landing.x,
@@ -1667,6 +1705,7 @@ local function drive(bot, deltaTime, alive)
                     d.edgeWaitTotal = (d.edgeWaitTotal or 0.0) + deltaTime
                     bot.move.forward, bot.move.turn = 0.0, 0.0
                     d.stuckTimer, d.progressTimer, d.progressMark = 0.0, 0.0, position
+                    clearTurnHistory(d)
                     return
                 end
                 d.edgeRetryAt = nil
@@ -1677,9 +1716,10 @@ local function drive(bot, deltaTime, alive)
                 if d.inTime < waitTarget and not boatFull(d.vehicle) then
                     bot.move.forward, bot.move.turn = 0.0, 0.0
                     d.stuckTimer, d.progressTimer, d.progressMark = 0.0, 0.0, position
+                    clearTurnHistory(d)
                     return
                 end
-                d.sailed, d.sailStart, d.sailFrom = true, Clock.now, position
+                d.sailed, d.sailStart, d.sailFrom, d.surfReswim = true, Clock.now, position, false
                 -- Out of the ship first: 35 m straight along the way it lies (turning at once spins it against the hull),
                 -- astern when the way ahead is blocked and astern is free.
                 -- (Start 8.5 m ahead / 6 m astern on a Higgins: its stern-biased 11 m hull extends ~7 m forward of origin.)
@@ -1802,6 +1842,7 @@ local function drive(bot, deltaTime, alive)
                         bot.move.forward, bot.move.turn = 0.0, 0.0
                         Log.Limited("deck edge wait", string.format("%s's %s waiting on deck for vehicle ahead to clear ramp (%s)",
                             bot.name, d.typeName, table.concat(why, ", ")))
+                        clearTurnHistory(d)
                         return
                     end
                     if not edge then
@@ -1815,7 +1856,8 @@ local function drive(bot, deltaTime, alive)
                             -- sent sailing again.
                             Log.Info(string.format("walled deck spot? check it, then add to Driving's walled list: vector.create(%.1f, 0, %.1f) (%s) - driving its route instead",
                                 position.x, position.z, d.typeName))
-                            d.forceSail, d.ashore, d.noEdge, d.deckPath, d.exitPoint = false, true, false, nil, nil
+                            d.forceSail, d.ashore, d.surfReswim, d.noEdge, d.deckPath, d.exitPoint = false, true, false, false, nil, nil
+                            clearTurnHistory(d)
                             return
                         end
                     end
@@ -1878,6 +1920,7 @@ local function drive(bot, deltaTime, alive)
                 bot.move.forward, bot.move.turn = -1.0, 0.0
                 d.stuckTimer, d.progressTimer, d.progressMark, d.reverseCount = 0.0, 0.0, position, 0
                 applySteering(bot, d, v, deltaTime)
+                clearTurnHistory(d)
                 return
             end
             if d.forceSail and d.sailStart and Clock.now - d.sailStart > (d.noEdge and 5 or 35) and not afloat(position)
@@ -1902,51 +1945,52 @@ local function drive(bot, deltaTime, alive)
                     Clock.now - d.sailStart, d.reverseCount, math.deg(math.atan2(v.forward.x, v.forward.z)),
                     math.deg(math.atan2(v.velocityX, v.velocityZ)), math.deg(d.sailError or 0), d.exitPoint and 1 or 0))
             end
-        end
-        local toLanding = d.landing and flat(position, d.landing) or math.huge
-        local awayFromShip = d.sailFrom ~= nil
-            and flat(position, d.sailFrom) > math.min(SWIM_SHIP_RANGE, math.max(25.0, flat(d.sailFrom, d.landing or d.sailFrom) * 0.6))
-        local waterSurf = Water.Surface(position)
-        local waterDepth = waterSurf and Water.Depth(position.x, waterSurf, position.z) or 0.0
-        local shallowOrLand = (not waterSurf) or onLand(position) or waterDepth < 1.2
-        -- (Out of the water only once well clear of the spawn ship AND actually on shallow ground/land, never on a mid-ocean wave crest/trough!)
-        local ashore = d.sailed and not floating and awayFromShip and shallowOrLand and (not waterSurf or position.y >= waterSurf - 0.5)
-        local aground = d.reverseCount >= 1 and (onLand(position) or (toLanding < 45 and (not waterSurf or waterDepth < 2.2)))
-        -- Boats unload within LANDED (15 m) so infantry wade ashore; amphibians MUST stay in sailing mode until
-        -- actually on dry/shallow beach NavMesh (never stopping 10-15 m offshore floating in surf!).
-        local dryOnMesh = onLand(position) and (not waterSurf or (waterDepth < 0.7 and position.y >= waterSurf - 0.35))
-        local landed
-        if d.amphibious then
-            landed = sailing and d.sailed and awayFromShip and (ashore or (dryOnMesh and toLanding < LANDED) or (aground and (onLand(position) or waterDepth < 0.9)))
-        else
-            landed = sailing and d.sailed and awayFromShip and (ashore or toLanding < LANDED or aground)
-        end
-        if landed and not d.amphibious then
-            local aboard = 0
-            for seat = 0, d.vehicle.entryCount - 1 do
-                if d.vehicle:GetPlayerInEntry(seat) then
-                    aboard += 1
-                end
+            local toLanding = d.landing and flat(position, d.landing) or math.huge
+            local awayFromShip = d.surfReswim == true or (d.sailFrom ~= nil
+                and flat(position, d.sailFrom) > math.min(SWIM_SHIP_RANGE, math.max(25.0, flat(d.sailFrom, d.landing or d.sailFrom) * 0.6)))
+            local waterSurf = Water.Surface(position)
+            local waterDepth = waterSurf and Water.Depth(position.x, waterSurf, position.z) or 0.0
+            local shallowOrLand = (not waterSurf) or onLand(position) or waterDepth < 1.2
+            -- Out of the water only once well clear of the spawn ship and actually on shallow ground/land,
+            -- not on a mid-ocean wave crest or trough.
+            local ashore = d.sailed and not floating and awayFromShip and shallowOrLand and (not waterSurf or position.y >= waterSurf - 0.5)
+            local aground = d.reverseCount >= 1 and (onLand(position) or (toLanding < 45 and (not waterSurf or waterDepth < 2.2)))
+            -- Boats unload within LANDED (15 m) so infantry wade ashore; amphibians stay in sailing mode until
+            -- actually on dry/shallow beach NavMesh rather than stopping 10-15 m offshore floating in surf.
+            local dryOnMesh = onLand(position) and (not waterSurf or (waterDepth < 0.7 and position.y >= waterSurf - 0.35))
+            local landed
+            if d.amphibious then
+                landed = d.sailed and awayFromShip and (ashore or (dryOnMesh and toLanding < LANDED) or (aground and (onLand(position) or waterDepth < 0.9)))
+            else
+                landed = d.sailed and awayFromShip and (ashore or toLanding < LANDED or aground)
             end
-            unloads[d.vehicleId] = Clock.now
-            abandoned[d.vehicleId] = { at = Clock.now, position = position }
-            bot.avoidVehicleId, bot.boatLandedAt = d.vehicleId, Clock.now
-            Stats.Add("boatLandings")
-            Stats.Add("boatLandedSoldiers", aboard)
-            Log.Limited("boat landed", string.format("%s's %s landed at [%.1f, %.1f, %.1f] (%s), %.0f m from its landing point, %.0f s after leaving - %d aboard get out",
-                bot.name, d.typeName, position.x, position.y, position.z, ashore and "out of the water" or toLanding < LANDED and "at the point"
-                or "aground", toLanding, Clock.now - (d.sailStart or Clock.now), aboard))
-            release(bot, nil)
-            return
-        end
-        if landed then
-            d.ashore, d.ashoreAt, d.forceSail, d.landing, d.repathTimer, d.reverseCount, d.stuckTimer = true, Clock.now, false, nil, 0.0, 0, 0.0
-            d.shipClearPoint = nil
-            sailing = false
-            Stats.Add("amphibiousAshore")
-            Log.Limited("boat landed", string.format("%s's %s ashore at [%.1f, %.1f, %.1f] after %.0f s afloat (%s) - on along the navmesh",
-                bot.name, d.typeName, position.x, position.y, position.z, Clock.now - (d.sailStart or Clock.now),
-                ashore and "out of the water" or toLanding < LANDED and "at the point" or "aground"))
+            if landed and not d.amphibious then
+                local aboard = 0
+                for seat = 0, d.vehicle.entryCount - 1 do
+                    if d.vehicle:GetPlayerInEntry(seat) then
+                        aboard += 1
+                    end
+                end
+                unloads[d.vehicleId] = Clock.now
+                abandoned[d.vehicleId] = { at = Clock.now, position = position }
+                bot.avoidVehicleId, bot.boatLandedAt = d.vehicleId, Clock.now
+                Stats.Add("boatLandings")
+                Stats.Add("boatLandedSoldiers", aboard)
+                Log.Limited("boat landed", string.format("%s's %s landed at [%.1f, %.1f, %.1f] (%s), %.0f m from its landing point, %.0f s after leaving - %d aboard get out",
+                    bot.name, d.typeName, position.x, position.y, position.z, ashore and "out of the water" or toLanding < LANDED and "at the point"
+                    or "aground", toLanding, Clock.now - (d.sailStart or Clock.now), aboard))
+                release(bot, nil)
+                return
+            end
+            if landed then
+                d.ashore, d.ashoreAt, d.forceSail, d.surfReswim, d.landing, d.repathTimer, d.reverseCount, d.stuckTimer = true, Clock.now, false, false, nil, 0.0, 0, 0.0
+                d.shipClearPoint = nil
+                sailing = false
+                Stats.Add("amphibiousAshore")
+                Log.Limited("boat landed", string.format("%s's %s ashore at [%.1f, %.1f, %.1f] after %.0f s afloat (%s) - on along the navmesh",
+                    bot.name, d.typeName, position.x, position.y, position.z, Clock.now - (d.sailStart or Clock.now),
+                    ashore and "out of the water" or toLanding < LANDED and "at the point" or "aground"))
+            end
         end
     end
     -- Macro multi-vehicle lane spreading: when another lower-ID friendly vehicle is already advancing or fighting
@@ -2033,26 +2077,30 @@ local function drive(bot, deltaTime, alive)
             local noOrShortRoute = state == "failed"
                 or (state == "partial" and points and (#points < 2 or (#points > 0 and flat(points[#points], d.goal) > 50)))
             local canReswim = inSurf or (not d.sailed) or (d.ashoreAt ~= nil and Clock.now - d.ashoreAt > 15.0 and flat(position, d.goal) > 80.0)
+            local switchedToSail = false
             if d.amphibious and d.ashore and canReswim and not d.forceSail and noOrShortRoute then
                 if inSurf then
-                    d.ashore, d.sailed, d.forceSail, d.landing = false, true, false, nil
+                    d.ashore, d.sailed, d.forceSail, d.surfReswim, d.landing = false, true, false, true, nil
                     d.sailFrom, d.sailStart = position, Clock.now
                     d.pathFailures, d.routeStuck, d.stuckTimer, d.reverseCount, d.path, d.lastTry = 0, false, 0.0, 0, nil, false
+                    switchedToSail = true
                     Stats.Add("amphibiansSurfReswim")
                     Log.Limited("boat course", string.format("%s's %s in surf at [%.1f, %.1f, %.1f] has no route (%s) - driving ashore",
                         bot.name, d.typeName, position.x, position.y, position.z, state))
                 elseif surfHere and position.y - surfHere < 8 then
-                    d.forceSail, d.ashore, d.sailed, d.inTime = true, false, false, BOARD_WAIT
+                    d.forceSail, d.ashore, d.sailed, d.surfReswim, d.inTime = true, false, false, false, BOARD_WAIT
                     d.pathFailures, d.routeStuck, d.stuckTimer, d.reverseCount, d.path = 0, false, 0.0, 0, nil
                     -- The partial route ends at the deck's ramp / edge, the way off: driven to its end first.
                     if state == "partial" and points and #points > 0 then
                         d.deckPath, d.deckWaypoint = points, 1
                     end
+                    switchedToSail = true
                     Stats.Add("amphibiansOffDeck")
                     Log.Limited("boat course", string.format("%s's %s on a deck at [%.1f, %.1f, %.1f] (%.1f m over the water) has no route (%s) - sailing",
                         bot.name, d.typeName, position.x, position.y, position.z, position.y - surfHere, state))
                 end
             end
+            if not switchedToSail then
             if state == "failed" then
                 Stats.Add("drivePathsFailed")
                 d.pathFailures = (d.pathFailures or 0) + 1
@@ -2065,9 +2113,10 @@ local function drive(bot, deltaTime, alive)
                 d.narrowNext, d.repathTimer = true, 0.0
             end
             if (state == "ready" or state == "partial") and points then
-                d.pathFailures, d.routeStuck = 0, false
-                -- Planned from where the vehicle WAS: start at the waypoint nearest it now, then skip any behind it on
-                -- the way to the goal; planned from too far back (12 m+), a fresh one at once.
+                d.pathFailures, d.routeStuck, d.areaCut = 0, false, false
+                -- Planned from where the vehicle WAS: start at the waypoint nearest it now, then skip any local
+                -- behind-us waypoints (capped to 12 m so legitimate turnaround/detour legs are preserved); planned from
+                -- too far back (12 m+), a fresh one at once.
                 local start, best = 1, math.huge
                 for i, point in ipairs(points) do
                     local dist = flat(position, point)
@@ -2076,7 +2125,8 @@ local function drive(bot, deltaTime, alive)
                     end
                 end
                 local gx, gz = d.goal.x - position.x, d.goal.z - position.z
-                while start < #points and (points[start].x - position.x) * gx + (points[start].z - position.z) * gz < 0 do
+                while start < #points and flat(position, points[start]) <= 12.0
+                    and (points[start].x - position.x) * gx + (points[start].z - position.z) * gz < 0 do
                     start += 1
                 end
                 d.path, d.waypoint, d.markWaypoint = points, start, start
@@ -2118,6 +2168,7 @@ local function drive(bot, deltaTime, alive)
                         while #points >= start and flat(points[#points], outside) < AREA_MARGIN do
                             table.remove(points, #points)
                         end
+                        d.areaCut = true
                         Stats.Add("drivePathsCutAtArea")
                         Log.Limited("drive area cut", string.format("%s in the %s: its route leaves the combat area at [%.0f, %.0f] - cut at the line",
                             bot.name, d.typeName, outside.x, outside.z))
@@ -2181,6 +2232,7 @@ local function drive(bot, deltaTime, alive)
                     end
                 end
             end
+            end
         end
     end
     local target = d.goal
@@ -2209,9 +2261,8 @@ local function drive(bot, deltaTime, alive)
         target, parked = d.deckPath and d.deckPath[d.deckWaypoint] or d.exitPoint or d.shipClearPoint or d.landing, false
     end
     -- The driver outside the combat area: straight back in, to Bounds' walk-back spot (Bounds only walks soldiers on foot).
-    local bounds = bot.bounds
     -- (A boat too, once out of its ship: they drift over the line on their way to the landing.)
-    if bounds and bounds.outside and bounds.lastInside and not (sailing and (d.exitPoint or d.deckPath)) then
+    if outsideReturn and not (sailing and (d.exitPoint or d.deckPath)) then
         target, parked = bounds.returnTo or bounds.lastInside, false
         Stats.Add(sailing and "boatBoundsReturnTicks" or "driveBoundsReturnTicks")
     end
@@ -2231,7 +2282,7 @@ local function drive(bot, deltaTime, alive)
     local fwdPitchY = forward.y / math.max(fwdLength, 1e-3)
     local stallPitchLimit = d.tracked and 0.34 or 0.30
     if not sailing and not parked and d.reverseTimer <= 0 and d.pivotTimer <= 0 and (d.calPhase or 0) == 0
-        and fwdPitchY > stallPitchLimit and (d.speed or 0) < 1.4 and goalDistance > 8 then
+        and fwdPitchY > stallPitchLimit and (d.speed or 0) < 1.4 and (outsideReturn or goalDistance > 8) then
         d.slopeStallTimer = (d.slopeStallTimer or 0.0) + deltaTime
         if d.slopeStallTimer >= 0.55 then
             d.slopeStallTimer = 0.0
@@ -2252,7 +2303,7 @@ local function drive(bot, deltaTime, alive)
             end
             d.blockedWait += d.progressTimer
         elseif (moved < 1.5 or creepStuck)
-            and d.reverseTimer <= 0 and d.pivotTimer <= 0 and (sailing or goalDistance > 8) then
+            and d.reverseTimer <= 0 and d.pivotTimer <= 0 and (sailing or outsideReturn or goalDistance > 8) then
             if moved >= 1.5 then
                 d.creepReverses = (d.creepReverses or 0) + 1
             end
@@ -2284,8 +2335,8 @@ local function drive(bot, deltaTime, alive)
             end
             -- Probe open room left vs right so every hull executes an informed K-turn arc into the open lane.
             -- Watercraft start probes past the 11 m bow and 1.5 m up (clearing waves and own ramp).
-            d.reverseTarget = nil
-            d.reverseTurn = math.random() < 0.5 and -1.0 or 1.0
+            local prevReverseTurn = d.reverseTurn
+            local chosenTurn = math.random() < 0.5 and -1.0 or 1.0
             if fwdLength > 1e-3 then
                 local c, s = math.cos(0.58), math.sin(0.58)
                 -- +turn swings nose LEFT (-angle in atan2(x,z)); in XZ, left of (fwdX,fwdZ) is (-fwdZ, fwdX).
@@ -2300,7 +2351,7 @@ local function drive(bot, deltaTime, alive)
                 local scoreL = leftRoom + (wpErr > 0 and 2.5 or 0.0)
                 local scoreR = rightRoom + (wpErr < 0 and 2.5 or 0.0)
                 if math.abs(scoreL - scoreR) > 0.8 then
-                    d.reverseTurn = scoreL >= scoreR and 1.0 or -1.0
+                    chosenTurn = scoreL >= scoreR and 1.0 or -1.0
                     Stats.Add("drivePivotsProbed")
                 end
                 -- On a steep hillside stall, bias the escape turn toward the LOWER/gentler lateral side so we align
@@ -2313,13 +2364,17 @@ local function drive(bot, deltaTime, alive)
                         vector.create(position.x + fwdZ * 6.0, position.y + 4.0, position.z - fwdX * 6.0),
                         vector.create(position.x + fwdZ * 6.0, position.y - 6.0, position.z - fwdX * 6.0), PROBE_FLAGS)
                     if gL and gR and math.abs(gL.position.y - gR.position.y) > 0.55 then
-                        d.reverseTurn = (gL.position.y < gR.position.y) and 1.0 or -1.0
+                        chosenTurn = (gL.position.y < gR.position.y) and 1.0 or -1.0
                     end
                 end
-                if d.reverseCount >= 1 and not steepStall and math.abs(scoreL - scoreR) < 4.5 then
-                    d.reverseTurn = -d.reverseTurn -- alternate side only when the opposite side isn't tightly blocked
+                if d.reverseCount >= 1 and not steepStall and math.abs(scoreL - scoreR) < 4.5
+                    and prevReverseTurn and prevReverseTurn ~= 0 then
+                    chosenTurn = -prevReverseTurn -- alternate against the previous attempt when the opposite side isn't tightly blocked
                 end
+            elseif d.reverseCount >= 1 and prevReverseTurn and prevReverseTurn ~= 0 then
+                chosenTurn = -prevReverseTurn
             end
+            d.reverseTurn = chosenTurn
             if sailing then
                 d.reverseTimer = 2.5 + math.min(d.reverseCount, 2)
                 -- Set a lateral bypass waypoint toward the probed open side so after backing off a warship/reef
@@ -2386,9 +2441,8 @@ local function drive(bot, deltaTime, alive)
             move.forward = (d.pivotTimer > 0) and 0.0 or 0.55
             move.turn = d.reverseTurn
         else
-            -- K-turn reverse arc using per-hull learned reverse steering polarity (constant sign across reverse speed).
-            local revSign = d.revSign or -1.0
-            move.forward, move.turn = -0.88, d.reverseTurn * revSign * 0.95
+            -- K-turn reverse arc (constant reverse steering polarity).
+            move.forward, move.turn = -0.88, -d.reverseTurn * 0.95
         end
     elseif d.pivotTimer > 0 then
         d.pivotTimer -= deltaTime
@@ -2405,7 +2459,7 @@ local function drive(bot, deltaTime, alive)
 
     -- Pure-Pursuit lookahead + cached 3-bumper obstacle avoidance + PD yaw-rate steering (ground driving).
     local aim = target
-    if not sailing and not parked and d.path and d.waypoint <= #d.path then
+    if not sailing and not parked and not outsideReturn and d.path and d.waypoint <= #d.path then
         local lookDist = math.clamp(LOOK_BASE + math.max(d.speed or 0, 0) * LOOK_SPEED_GAIN, LOOK_BASE, LOOK_MAX)
         aim = purePursuitTarget(d.path, d.waypoint, position, lookDist) or target
     end
@@ -2427,7 +2481,7 @@ local function drive(bot, deltaTime, alive)
         if move.forward ~= 0 then
             Stats.Add("driveParkBrakeTicks")
         end
-    elseif (sailing or goalDistance > 8) and fwdLength > 1e-3 and aimDistance > 0.5 then
+    elseif (sailing or outsideReturn or goalDistance > 8) and fwdLength > 1e-3 and aimDistance > 0.5 then
         local dirX, dirZ = gx / aimDistance, gz / aimDistance
         -- A boat under way steers by its velocity only when moving FORWARD (not while drifting astern after leaving a ship!).
         local hx, hz = fwdX, fwdZ
@@ -2593,9 +2647,8 @@ local function drive(bot, deltaTime, alive)
         -- armour so we NEVER pin its rear bumper, and back up gently if < 3.0 m behind a jammed/reversing friendly!
         if not sailing and vehBlocker and vehBlocker.friendly then
             if vehBlocker.yieldBack and sampleRearClearance(d, position, fwdX, fwdZ, backSlopeY) >= 1.5 then
-                local revSign = d.revSign or -1.0
                 throttle = -0.65
-                move.turn = vehBlocker.turnAway * revSign * 0.75
+                move.turn = -vehBlocker.turnAway * 0.75
                 d.convoyWaitTimer = (d.convoyWaitTimer or 0.0) + deltaTime
                 if d.convoyWaitTimer < 8.0 then
                     d.progressTimer, d.progressMark = 0.0, position
@@ -2655,7 +2708,7 @@ local function drive(bot, deltaTime, alive)
             d.stuckTimer = 0.0
         end
     end
-    local routeDone = d.path ~= nil and #d.path > 0 and d.waypoint > #d.path
+    local routeDone = d.path ~= nil and d.waypoint > #d.path and (#d.path > 0 or d.areaCut == true)
     -- Require actual hull displacement (> 2.5 m) before crediting `closer` (prevents an approaching enemy tank from
     -- endlessly resetting `d.holds = 0` on a physically wedged tank in a trench!).
     local closer = movedFromMark > 2.5 and (goalDistance < d.bestGoal - 3 or goalDistance < 15)
@@ -2668,6 +2721,7 @@ local function drive(bot, deltaTime, alive)
         d.markWaypoint, d.creepReverses = d.waypoint, 0
         if d.stuckMark and not routeDone then
             d.holds = 0 -- drove on: free again
+            d.lastTry = false
         end
         d.stuckMark, d.stuckTimer = position, 0.0
     end
@@ -2686,7 +2740,7 @@ local function drive(bot, deltaTime, alive)
     end
 
     -- Out when a 4th reverse in a row is due (3 failed) or after 25 s without progress; the vehicle is left alone for 5 minutes.
-    if d.reverseCount >= 3 or d.stuckTimer > 25 then
+    if d.reverseCount >= 4 or d.stuckTimer > 25 then
         -- A crew holds still for 20 s instead (a stuck tank as a gun position), twice; a third time it gets out.
         -- Never hold motionless on water while sailing (watercraft have no stationary tank turret mission offshore).
         if d.crew and not sailing and d.holds < 2 then
@@ -2700,7 +2754,10 @@ local function drive(bot, deltaTime, alive)
         end
         -- The spot is a trap (VehicleTraps: kept per map, blocked for later routes). The first time: one more go round it
         -- - backed out, the trap blocked, a new route - before the crew gets out.
-        if not sailing then -- (a spot out on the water is no route's trap)
+        local deckSurf = d.amphibious and not d.sailed and not d.forceSail and d.startPosition
+            and flat(position, d.startPosition) < 60 and Water.Surface(position) or nil
+        local onShipDeck = deckSurf ~= nil and position.y - deckSurf < 8
+        if not sailing and not onShipDeck then -- (spots on water or HQ ship decks are not land route traps)
             VehicleTraps.Note(position, d.typeName)
         end
         if not d.lastTry then
@@ -2714,7 +2771,7 @@ local function drive(bot, deltaTime, alive)
         end
         -- Never abandon an amphibious tank in the water: switch back to direct water sailing onto dry beach!
         if d.amphibious and not sailing and inWaterHull(position, 0.6) then
-            d.ashore, d.sailed, d.forceSail, d.landing = false, true, false, nil
+            d.ashore, d.sailed, d.forceSail, d.surfReswim, d.landing = false, true, false, true, nil
             d.sailFrom, d.sailStart = position, Clock.now
             d.pathFailures, d.routeStuck, d.stuckTimer, d.reverseCount, d.path, d.lastTry, d.holds = 0, false, 0.0, 0, nil, false, 0
             Stats.Add("amphibiansWaterBailSaved")
@@ -2724,14 +2781,12 @@ local function drive(bot, deltaTime, alive)
         end
         -- An amphibian still on its ship's deck (within 8 m over the water): off the deck's edge instead of bailing (a
         -- "ready" route there can run into the rail).
-        local surface = d.amphibious and not d.sailed and not d.forceSail and d.startPosition
-            and flat(position, d.startPosition) < 60 and Water.Surface(position)
-        if surface and position.y - surface < 8 then
-            d.forceSail, d.ashore, d.inTime = true, false, BOARD_WAIT
+        if onShipDeck then
+            d.forceSail, d.ashore, d.surfReswim, d.inTime = true, false, false, BOARD_WAIT
             d.pathFailures, d.routeStuck, d.stuckTimer, d.reverseCount, d.path, d.lastTry = 0, false, 0.0, 0, nil, false
             Stats.Add("amphibiansOffDeckWhenStuck")
             Log.Limited("boat course", string.format("%s's %s stuck on a deck at [%.1f, %.1f, %.1f] (%.1f m over the water) - sailing off its edge",
-                bot.name, d.typeName, position.x, position.y, position.z, position.y - surface))
+                bot.name, d.typeName, position.x, position.y, position.z, position.y - deckSurf))
             return
         end
         Stats.Add("driveBailed")
@@ -2752,7 +2807,7 @@ function man(bot, deltaTime, alive)
     local v = Vehicles.Find(d.vehicleId)
     d.inTime += deltaTime
     local flag = Points.Get(d.postFlag)
-    local why = not v and "the gun post is gone"
+    local why = (not v or not d.vehicle or not d.vehicle.isValid) and "the gun post is gone"
         or (not bot.player.inVehicle and d.inTime > 1.5) and "not on the gun post any more"
         or (flag and not Points.Secured(flag, bot.player.teamId)) and "its flag is lost"
         or nil
@@ -2767,11 +2822,9 @@ function man(bot, deltaTime, alive)
         if at and flat(at, v.position) > 50 then
             -- Off the gun before the out-of-area timer kills it, and the post left alone a while (an engine fault on
             -- built emplacements, not ours to fix).
-            if not why then
-                why = string.format("its soldier reads %.0f m from the %s", flat(at, v.position), d.typeName)
-                postBarred[d.vehicleId] = Clock.now + 120
-                Stats.Add("gunPostFarReleases")
-            end
+            why = string.format("its soldier reads %.0f m from the %s", flat(at, v.position), d.typeName)
+            postBarred[d.vehicleId] = Clock.now + 120
+            Stats.Add("gunPostFarReleases")
             if not d.postJumpLogged then
                 d.postJumpLogged = true
                 local seat = bot.player.seatTransform
@@ -2807,12 +2860,13 @@ end
 local function ride(bot, deltaTime, alive)
     local d = bot.drive
     local v = Vehicles.Find(d.vehicleId)
-    local driver = v and d.vehicle.isValid and d.vehicle:GetPlayerInEntry(0)
+    local valid = d.vehicle ~= nil and d.vehicle.isValid
+    local driver = v and valid and d.vehicle:GetPlayerInEntry(0)
     d.inTime += deltaTime
     -- A rider works its seat's gun if it has one (a halftrack's MG, a tank's top gun).
     -- (A plane's gunner seat: Flying's air gunner - enemy planes, not soldiers on foot.)
     local plane = d.typeName:find("VEH_Airplane_", 1, true) ~= nil
-    if v and bot.player.inVehicle then
+    if v and valid and bot.player.inVehicle then
         local gunStart = Perf.Start()
         if plane then
             Flying.Gunner(bot, d.vehicle, deltaTime)
@@ -2822,13 +2876,13 @@ local function ride(bot, deltaTime, alive)
         Perf.Stop("tankGun", gunStart) -- (TEST PERF: inside "driving")
     end
     -- (inVehicle can read false for a moment after EnterVehicle, and always for a Higgins' passengers: the seat counts.)
-    local aboard = bot.player.inVehicle or (v ~= nil and d.vehicle.isValid and d.vehicle:GetPlayerInEntry(d.seat) == bot.player)
+    local aboard = bot.player.inVehicle or (v ~= nil and valid and d.vehicle:GetPlayerInEntry(d.seat) == bot.player)
     if not aboard and d.watercraft and d.inTime > 1.5 and not d.loggedOut then
         d.loggedOut = true
         Log.Limited("boat rider out", string.format("%s: out of seat %d of the %s after %.1f s (inVehicle %s, the seat holds %s)", bot.name,
-            d.seat, d.typeName, d.inTime, tostring(bot.player.inVehicle), tostring(v ~= nil and d.vehicle.isValid and d.vehicle:GetPlayerInEntry(d.seat) ~= nil)))
+            d.seat, d.typeName, d.inTime, tostring(bot.player.inVehicle), tostring(v ~= nil and valid and d.vehicle:GetPlayerInEntry(d.seat) ~= nil)))
     end
-    local why = not v and "the vehicle is gone"
+    local why = (not v or not valid) and "the vehicle is gone"
         or not aboard and d.inTime > 1.5 and "not in the vehicle any more"
         or unloads[d.vehicleId] and "the boat landed"
     if unloads[d.vehicleId] then
@@ -2847,7 +2901,7 @@ local function ride(bot, deltaTime, alive)
             d.driverless = 0.0
             local left = abandoned[d.vehicleId]
             local stuck = left ~= nil and Clock.now - left.at < 60
-            if not stuck and bot.player:EnterVehicle(d.vehicle, 0) then
+            if not stuck and valid and bot.player:EnterVehicle(d.vehicle, 0) then
                 Log.Limited("drive in", string.format("%s moved from seat %d to the driver seat of the %s", bot.name, d.seat, d.typeName))
                 d.seat, d.phase, d.repathTimer = 0, "driving", 0.0
                 d.progressMark, d.startPosition = v.position, v.position
@@ -2948,11 +3002,14 @@ local function nearestEnemyArmour(bot, d)
         return nil
     end
     local team = bot.player.teamId
+    local landOnly = not d.amphibious
     local best, bestD = nil, HUNT_RANGE
     for _, v in ipairs(Vehicles.List()) do
         if v.id ~= own.id and v.armour and v.crewTeam ~= 0 and v.crewTeam ~= team then
+            -- (Distance first: this runs every tick for each armour crew without a target.)
             local dist = flat(own.position, v.position)
-            if dist < bestD then
+            if dist < bestD and not Bounds.IsOutside(v.position, team)
+                and not (landOnly and (Water.IsDeep(v.position) or inWaterHull(v.position, 0.8))) then
                 best, bestD = v, dist
             end
         end
@@ -2988,10 +3045,11 @@ function Driving.Update(bot, transform, goal, deltaTime, alive)
         d.goal = goal
     end
     -- An armour driver with nothing in its sights drives at enemy armour within HUNT_RANGE, not to the objective.
-    -- (Not in Rush with an objective: the MCOM comes first. AA tanks never hunt heavy armour; without planes they hold
-    -- near a friendly flag or their deploy area.)
+    -- (Not in Rush with an objective: the MCOM comes first; never overwrite a sailing amphibian's crossing goal.
+    -- AA tanks never hunt heavy armour; without planes they hold near a friendly flag or their deploy area.)
     local own = d.phase == "driving" and Vehicles.Find(d.vehicleId) or nil
     local rushGoal = GameMode.IsRush() and goal ~= nil
+    local sailingAmphib = d.watercraft and not d.ashore
     if own and own.armour and TankGun.IsAAGun(own.type) then
         d.huntId = nil
         if not hasEnemyPlane(bot.player.teamId) then
@@ -3001,7 +3059,7 @@ function Driving.Update(bot, transform, goal, deltaTime, alive)
                 d.goal = hold
             end
         end
-    elseif own and own.armour and not rushGoal and not (bot.tankGun and bot.tankGun.target) then
+    elseif own and own.armour and not sailingAmphib and not rushGoal and not (bot.tankGun and bot.tankGun.target) then
         local hunt = nearestEnemyArmour(bot, d)
         if hunt then
             d.goal = hunt.position
