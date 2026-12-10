@@ -5,7 +5,6 @@
 local Clock = require('Clock')
 local Log = require('Log')
 local Stats = require('Stats')
-local Steering = require('Movement/Steering')
 local Navigator = require('Movement/Navigator')
 local Water = require('Movement/Water')
 local Perception = require('Combat/Perception')
@@ -29,20 +28,29 @@ local ROUTE_REVIVE_RANGE = 8.0 -- a bot on a recorded route revives only this cl
 
 -- Downed player ids with a reviver assigned (a downed bot holds on for it).
 local incoming = {}
+local assignTime = 0.0
+local lastMapKey = nil
 
 -- Whether a body lies where a reviver can walk (navmesh within 1.5 m at its level), else revivers get stuck on it.
 -- Cached per body: player id -> { position, ok }.
 local reachable = {}
-local function flat2(a, b) -- (flatDistance is declared further down)
+
+local function isHoldingInteract(bot)
+    local rush = bot.objective and bot.objective.rush
+    return rush ~= nil and (rush.hold or 0) > 0 and Clock.now - (rush.holdAt or -1e9) <= 0.5
+end
+
+local function flatDistance(a, b)
     return math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2)
 end
+
 local function bodyReachable(id, position)
     local known = reachable[id]
-    if known and flat2(known.position, position) < 1.0 then
+    if known and flatDistance(known.position, position) < 1.0 and math.abs(known.position.y - position.y) < 1.5 then
         return known.ok
     end
     local onMesh = Navigator.NearestMeshAtLevel(position)
-    local ok = onMesh ~= nil and flat2(onMesh, position) <= 1.5
+    local ok = onMesh ~= nil and flatDistance(onMesh, position) <= 1.5
     reachable[id] = { position = position, ok = ok }
     if not ok then
         Stats.Add("reviveBodiesOffMesh")
@@ -67,10 +75,6 @@ end
 -- True while a bot is on its way to revive `player`.
 function Revive.IsIncoming(player)
     return incoming[player.id] ~= nil
-end
-
-local function flatDistance(a, b)
-    return math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2)
 end
 
 local function drop(bot, why, ignore)
@@ -111,7 +115,7 @@ local function stallReason(bot, r, feet, distance)
         reason = "pathPending"
     elseif moved < 2 then
         reason = "notMoving"
-    elseif #nav.path > 0 and pathLeft > distance * 1.5 + 5 then
+    elseif nav and #nav.path > 0 and pathLeft > distance * 1.5 + 5 then
         reason = "detour"
     else
         reason = "noProgress"
@@ -123,8 +127,6 @@ end
 
 -- Every other tick (with the objectives): re-checks the assignments and gives every downed soldier without a reviver
 -- the best free bot. alive: the soldier snapshot (Perception.Snapshot; the downed come from Perception.Downed).
-local assignTime = 0.0
-
 function Revive.Assign(bots, alive, deltaTime)
     -- Every 0.25 s (every tick costs too much), with the time since the last pass.
     assignTime += deltaTime
@@ -132,6 +134,11 @@ function Revive.Assign(bots, alive, deltaTime)
         return
     end
     deltaTime, assignTime = assignTime, 0.0
+    local mapKey = tostring(Game:GetMapName() or "") .. ":" .. tostring(Game:GetGameMode() or "")
+    if mapKey ~= lastMapKey then
+        lastMapKey = mapKey
+        table.clear(reachable)
+    end
     local downed = {}
     for _, entry in ipairs(Perception.Downed()) do
         local p = entry.position
@@ -141,25 +148,29 @@ function Revive.Assign(bots, alive, deltaTime)
         end
     end
 
-    incoming = {}
+    table.clear(incoming)
     for _, bot in ipairs(bots) do
         local r = bot.revive
         if r then
             local target = downed[r.id]
-            local me = bot:Soldier() and Perception.Find(alive, bot.player.id)
-            if not me then
-                -- The reviver died or went down: end a started direct revive as failed. The game cancels its own
-                -- interaction (native revive), and a player's health state is never ours to drive.
+            local soldier = bot:Soldier()
+            local me = soldier and Perception.Find(alive, bot.player.id)
+            if soldier and bot.player.vehicle then
+                -- Got into a vehicle: someone else revives (Revive.Update doesn't run in a seat).
+                Stats.Add("reviveDroppedInVehicle")
+                drop(bot, "got into a vehicle")
+            elseif not me then
+                -- The reviver died, went down, or entered an enclosed vehicle mid-revive: end a started direct revive as failed.
+                -- The game cancels its own interaction (native revive), and a player's health state is never ours to drive.
                 if r.direct and r.started and r.soldier.isValid then
                     r.soldier:EndRevive(false)
                 end
                 bot.revive = nil
-            elseif bot.player.vehicle and not r.started then
-                -- Got into a vehicle: someone else revives (Revive.Update doesn't run in a seat).
-                Stats.Add("reviveDroppedInVehicle")
-                drop(bot, "got into a vehicle")
             elseif not target and not r.started then
                 bot.revive = nil -- revived by someone else, gave up or died
+            elseif not r.started and (isHoldingInteract(bot)
+                or (GameMode.IsAirborne() and Airborne.IsCarrier(bot.player.id))) then
+                drop(bot, "busy with objective")
             else
                 if target then
                     r.position = target.position
@@ -180,8 +191,6 @@ function Revive.Assign(bots, alive, deltaTime)
                         r.stallFighting, r.stallSupplying = 0.0, 0.0
                     end
                     r.stall += deltaTime
-                    r.walkedTime = 0
-                    r.walking = false
                     if r.stall > STALL_SECONDS then
                         Stats.Add("reviveStalls")
                         incoming[r.id] = nil
@@ -209,7 +218,10 @@ function Revive.Assign(bots, alive, deltaTime)
             for _, bot in ipairs(bots) do
                 local ignored = bot.reviveIgnoreId == id and Clock.now < (bot.reviveIgnoreUntil or 0)
                 if not bot.revive and not bot.passive and bot.player.teamId == target.team and bot.player.id ~= id
-                    and not ignored and bot:Soldier() then
+                    and not ignored and bot:Soldier()
+                    and not (bot.drive and (bot.drive.phase == "walking" or bot.drive.phase == "swimming"))
+                    and not isHoldingInteract(bot)
+                    and not (GameMode.IsAirborne() and Airborne.IsCarrier(bot.player.id)) then
                     local inVehicle = bot.player.vehicle ~= nil
                     local me = Perception.Find(alive, bot.player.id)
                     local seat = inVehicle and bot.player.seatTransform
@@ -245,8 +257,8 @@ function Revive.Assign(bots, alive, deltaTime)
             end
             if best then
                 best.revive = {
-                    id = id, name = target.player.name, soldier = target.soldier, position = target.position,
-                    started = false, elapsed = 0.0, tryTimer = 0.0, refusals = 0, retries = 0, best = nil, stall = 0.0,
+                    id = id, name = target.player.name, player = target.player, soldier = target.soldier, position = target.position,
+                    started = false, elapsed = 0.0, best = nil, stall = 0.0,
                     medic = bestMedic, direct = false, human = item.human,
                 }
                 incoming[id] = best.name
@@ -258,15 +270,21 @@ function Revive.Assign(bots, alive, deltaTime)
     end
 end
 
--- The direct revive: the teammate goes to BeingRevived now, and Update ends it after the medic / squadmate time
--- whatever BeginRevive returns.
+-- The direct revive: the teammate goes to BeingRevived now, and Update ends it after the medic / squadmate time.
+-- Drops immediately if BeginRevive refuses (e.g. target already revived or dead).
 local function beginDirect(bot, r, why, distance)
     local seconds = r.medic and DIRECT_MEDIC_SECONDS or DIRECT_SQUAD_SECONDS
     local began = r.soldier:BeginRevive(bot.player, seconds)
+    if not began then
+        Stats.Add("reviveDirectRefused")
+        drop(bot, string.format("%s - BeginRevive refused", why), true)
+        return false
+    end
     r.started, r.direct, r.type, r.timer = true, true, r.medic and 1 or 2, seconds
     Stats.Add("revivesStartedDirect")
-    Log.Limited("revive direct", string.format("%s reviving %s directly (%s, %.0f s, %.1f m away) - %s%s", bot.name, r.name,
-        r.medic and "medic" or "squadmate", seconds, distance, why, began and "" or " - BeginRevive refused"))
+    Log.Limited("revive direct", string.format("%s reviving %s directly (%s, %.0f s, %.1f m away) - %s", bot.name, r.name,
+        r.medic and "medic" or "squadmate", seconds, distance, why))
+    return true
 end
 
 local function done(bot, r)
@@ -287,7 +305,7 @@ function Revive.Update(bot, soldier, transform, deltaTime)
         return false
     end
     local target = r.soldier
-    if not target.isValid then
+    if not target.isValid or (r.player and (not r.player.isValid or not r.player.soldier)) then
         drop(bot, "the teammate's soldier is gone")
         return false
     end
@@ -296,11 +314,13 @@ function Revive.Update(bot, soldier, transform, deltaTime)
 
     local distance = math.sqrt(dx * dx + dz * dz)
     if not r.started then
+        if target.isAlive then
+            drop(bot, "the teammate is already alive")
+            return false
+        end
         -- Sprint to within START_DISTANCE of the teammate, at its level.
         if distance > START_DISTANCE or math.abs(r.position.y - feet.y) > 2.0 then
             Navigator.NavigateTo(bot, transform, r.position, deltaTime, true)
-            r.walking = true
-            r.walkedTime = (r.walkedTime or 0) + deltaTime
             Stats.Add("reviveMovingTicks")
             return true
         end
@@ -318,20 +338,23 @@ function Revive.Update(bot, soldier, transform, deltaTime)
             -- game's own revive from someone else.
             Stats.Add("reviveRefusals")
             drop(bot, "the game refused to revive a player", true)
+            return false
         else
             Stats.Add("reviveRefusals")
-            beginDirect(bot, r, "the game refused", distance)
+            if not beginDirect(bot, r, "the game refused", distance) then
+                return false
+            end
         end
     else
+        if target.isAlive then
+            done(bot, r)
+            bot.revive = nil
+            return false
+        end
         r.elapsed += deltaTime
         r.timer -= deltaTime
         if not r.direct then
-            -- Done once the teammate is alive; still man-down a second in: it didn't take, go direct.
-            if target.isAlive then
-                done(bot, r)
-                bot.revive = nil
-                return false
-            end
+            -- Still man-down a second in: the game's revive didn't take, go direct.
             if r.human then
                 -- A player: only the game's own revive, never the direct health-state path (it leaves them stuck
                 -- down). Give the interaction its full window; if it never takes, let the player be.
@@ -342,7 +365,9 @@ function Revive.Update(bot, soldier, transform, deltaTime)
                 end
             elseif r.elapsed > 1.0 and target.isInteractiveManDown then
                 Stats.Add("reviveDirectAfterNative")
-                beginDirect(bot, r, "the game's revive didn't take", distance)
+                if not beginDirect(bot, r, "the game's revive didn't take", distance) then
+                    return false
+                end
             elseif r.timer <= 0 then
                 Stats.Add("reviveTimeouts")
                 target:EndRevive(true)

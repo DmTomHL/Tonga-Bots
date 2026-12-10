@@ -25,6 +25,11 @@ local SIGHT_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontChe
 
 local getBot = nil -- player -> Bot (Supplies.Install)
 
+local function isHoldingInteract(bot)
+    local rush = bot.objective and bot.objective.rush
+    return rush ~= nil and (rush.hold or 0) > 0 and Clock.now - (rush.holdAt or -1e9) <= 0.5
+end
+
 function Supplies.Install(findBot)
     getBot = findBot
 end
@@ -38,6 +43,9 @@ function Supplies.Reset(bot)
         targetId = nil,         -- a pouch's receiver (followed until the throw)
         fired = false,
         firedAt = 0.0,
+        pressedGadget = false,
+        firedCrate = false,
+        switchedBack = false,
         supplyCooldown = 0.0,   -- pouches
         crateCooldown = 0.0,
         ownPouchCooldown = 0.0,
@@ -71,17 +79,22 @@ end
 
 -- Is `entry` (a snapshot soldier) low on primary ammo: a bot by its own low-ammo state, a human under 60 rounds.
 local function isLowOnAmmo(entry)
-    local other = getBot and getBot(entry.player)
+    local other = getBot and entry and entry.player and entry.player.isValid and getBot(entry.player)
     if other and other.combat then
         return other.combat.lowAmmo, other.combat.primaryRounds
     end
-    local rounds = Weapon.SlotRounds(entry.soldier, 0)
+    local soldier = entry and entry.soldier
+    if not (soldier and soldier.isValid) then
+        return false, -1
+    end
+    local rounds = Weapon.SlotRounds(soldier, 0)
     return rounds >= 0 and rounds < HUMAN_LOW_ROUNDS, rounds
 end
 
 local function start(bot, action, point, what)
     local s = bot.supplies
     s.action, s.timer, s.point, s.fired = action, DURATIONS[action], point, false
+    s.pressedGadget, s.firedCrate, s.switchedBack = false, false, false
     Stats.Add("gear_" .. action)
     Log.Limited("gear", string.format("%s %s", bot.name, what))
 end
@@ -89,7 +102,7 @@ end
 -- Primary plus sidearm rounds (the pouch fills the gun in hand first, maybe the pistol). -1 when unreadable.
 local function pouchRounds(entry)
     local soldier = entry and entry.soldier
-    if not soldier then
+    if not (soldier and soldier.isValid) then
         return -1
     end
     local primary = Weapon.SlotRounds(soldier, 0)
@@ -100,7 +113,7 @@ local function pouchRounds(entry)
 end
 
 -- The verification of a pouch: the receiver's health (med) or rounds (ammo) rising within 3.5 / 4 s.
-local function updateVerify(bot, alive, deltaTime)
+local function updateVerify(bot, alive)
     local v = bot.supplies.verify
     if not v then
         return
@@ -121,7 +134,7 @@ local function updateVerify(bot, alive, deltaTime)
     elseif not entry then
         result = "receiver gone"
         Stats.Add(v.kind .. "PouchUnavailable")
-    elseif v.best > v.before + (v.kind == "med" and 0.01 or 0) then
+    elseif v.before >= 0 and v.best > v.before + (v.kind == "med" and 0.01 or 0) then
         result = v.kind == "med" and string.format("healed %.0f%% -> %.0f%%", v.before * 100, v.best * 100)
             or string.format("refilled %d -> %d rounds", v.before, v.best)
         Stats.Add(v.kind .. "PouchDelivered")
@@ -167,7 +180,8 @@ local function beginVerify(bot, kind, entry, self)
     else
         before = pouchRounds(entry)
     end
-    bot.supplies.verify = { kind = kind, targetId = entry.id, name = self and "itself" or entry.player.name, before = before,
+    local receiverName = self and "itself" or (entry.player and entry.player.isValid and entry.player.name or "?")
+    bot.supplies.verify = { kind = kind, targetId = entry.id, name = receiverName, before = before,
         best = before, untilTime = Clock.now + (kind == "med" and 3.5 or 4.0), fired = false, selfBefore = -1, nearby = {} }
 end
 
@@ -184,6 +198,7 @@ local function watchNearby(bot, alive, feet)
             break
         end
         if entry.team == team and entry.id ~= myId and entry.id ~= v.targetId and not entry.inVehicle
+            and entry.player and entry.player.isValid and entry.soldier and entry.soldier.isValid
             and (entry.position.x - feet.x) ^ 2 + (entry.position.z - feet.z) ^ 2 < 400 then
             table.insert(v.nearby, { id = entry.id, name = entry.player.name, before = pouchRounds(entry) })
         end
@@ -205,9 +220,13 @@ local function act(bot, me, alive, deltaTime)
     end
     local feet = me.feet
     local tx, tz = s.point.x - feet.x, s.point.z - feet.z
-    local th = math.max(math.sqrt(tx * tx + tz * tz), 0.5)
-    local facing = (me.fwdX * tx + me.fwdZ * tz) / th
-    local cross = (me.fwdX * tz - me.fwdZ * tx) / th
+    local dist = math.sqrt(tx * tx + tz * tz)
+    local th = math.max(dist, 0.5)
+    local facing, cross = 1, 0
+    if dist > 1e-4 then
+        facing = (me.fwdX * tx + me.fwdZ * tz) / dist
+        cross = (me.fwdX * tz - me.fwdZ * tx) / dist
+    end
     local steer = bot.steer
     local step = Aiming.TURN_RATE * 1.5 * deltaTime
     if s.action ~= "ownPouch" then
@@ -217,15 +236,24 @@ local function act(bot, me, alive, deltaTime)
     end
     bot.move.forward, bot.move.sprint = 0, false
     if s.action == "ownPouch" then
-        action.medPouch = elapsed < 0.15
+        if not s.pressedGadget or elapsed < 0.15 then
+            action.medPouch = true
+            s.pressedGadget = true
+        end
     else
-        action.gadget1 = elapsed < 0.15
+        if not s.pressedGadget or elapsed < 0.15 then
+            action.gadget1 = true
+            s.pressedGadget = true
+        end
         if s.action == "crate" then
-            action.fire = elapsed > 0.7 and elapsed < 0.85
-            if action.fire and not s.fired then
-                s.fired = true
-                s.countBefore = Weapon.SlotRounds(bot.player.soldier, SUPPLY_SLOT)
-                s.crateCheckAt = Clock.now + 1.5
+            if elapsed > 0.7 and (not s.firedCrate or elapsed < 0.85) then
+                action.fire = true
+                if not s.fired then
+                    s.fired = true
+                    s.firedCrate = true
+                    s.countBefore = Weapon.SlotRounds(bot.player.soldier, SUPPLY_SLOT)
+                    s.crateCheckAt = Clock.now + 1.5
+                end
             end
         else
             -- Once, as soon as it faces the receiver within ~8 degrees, 0.6-1.4 s in (the gadget is in hand by then).
@@ -237,7 +265,10 @@ local function act(bot, me, alive, deltaTime)
             end
             action.fire = s.fired and elapsed - s.firedAt < 0.12
         end
-        action.selectWeapon = (elapsed > 1.5 and elapsed < 1.65) and 1 or action.selectWeapon
+        if elapsed > 1.5 and (not s.switchedBack or elapsed < 1.65) then
+            action.selectWeapon = bot.combat.onSidearm and 2 or 1
+            s.switchedBack = true
+        end
     end
     if s.timer <= 0 then
         s.action, s.targetId = nil, nil
@@ -283,7 +314,7 @@ end
 
 -- Low on ammo and nothing to shoot: to the nearest friendly ammo supplier within 80 m, sprinting, while it is more than
 -- 4 m away and its paths reach it; else on with the objective. True while it walks there.
-function Supplies.SeekAmmo(bot, soldier, transform, deltaTime)
+function Supplies.SeekAmmo(bot, _, transform, deltaTime)
     local combat = bot.combat
     if not combat.lowAmmo then
         bot.supplies.loggedSeek = false
@@ -294,7 +325,6 @@ function Supplies.SeekAmmo(bot, soldier, transform, deltaTime)
     if not position then
         return false
     end
-    local best = { position = position }
     if not bot.supplies.loggedSeek then
         bot.supplies.loggedSeek = true
         Stats.Add("ammoSeeks")
@@ -302,8 +332,8 @@ function Supplies.SeekAmmo(bot, soldier, transform, deltaTime)
             combat.primaryRounds, combat.primaryRoundsMax, tostring(bestId), bestDistance))
     end
     -- (Not to a supplier standing where this bot's paths just failed - in the canal, on a roof.)
-    if bestDistance > 4 and not BadGoals.TargetUnreachable(bot, best.position) then
-        Navigator.NavigateTo(bot, transform, best.position, deltaTime, true, true)
+    if bestDistance > 4 and not BadGoals.TargetUnreachable(bot, position) then
+        Navigator.NavigateTo(bot, transform, position, deltaTime, true, true)
         return true
     end
     return false
@@ -316,7 +346,7 @@ function Supplies.Update(bot, soldier, transform, alive, fighting, deltaTime)
     s.supplyCooldown -= deltaTime
     s.crateCooldown -= deltaTime
     s.ownPouchCooldown -= deltaTime
-    updateVerify(bot, alive, deltaTime)
+    updateVerify(bot, alive)
     if s.crateCheckAt and Clock.now >= s.crateCheckAt then
         probeCrate(bot, soldier)
     end
@@ -333,13 +363,13 @@ function Supplies.Update(bot, soldier, transform, alive, fighting, deltaTime)
         if s.action ~= "ownPouch" and combat.suppression > 0.4 and not combat.lowAmmo then
             Stats.Add("gearAborts")
             s.action, s.targetId = nil, nil
-            bot.action.selectWeapon = 1
+            bot.action.selectWeapon = combat.onSidearm and 2 or 1
             return false
         end
         return act(bot, me, alive, deltaTime)
     end
-    -- (No new action once a revive has started.)
-    if bot.revive and bot.revive.started then
+    -- (No new action once a revive has started or while holding an objective interact.)
+    if (bot.revive and bot.revive.started) or isHoldingInteract(bot) then
         return false
     end
 
@@ -388,7 +418,7 @@ function Supplies.Update(bot, soldier, transform, alive, fighting, deltaTime)
             combat.primaryRounds, combat.primaryRoundsMax, charges))
         return act(bot, me, alive, deltaTime)
     end
-    if fighting or not available then
+    if fighting or not available or (combat.suppression > 0.4 and not combat.lowAmmo) then
         return false
     end
 
@@ -407,10 +437,11 @@ function Supplies.Update(bot, soldier, transform, alive, fighting, deltaTime)
     -- Teammates around: who needs a pouch (in sight), and how many are close for a crate.
     local medic = kind == "medPouch" or kind == "medCrate"
     local eye = feet + vector.create(0, me.eyeHeight, 0)
-    local nearest, nearestDistance, close, someoneHurt, lowTeammate = nil, math.huge, 0, false, nil
+    local nearest, nearestDistance, nearestSquadHuman, close, someoneHurt, lowTeammate = nil, math.huge, false, 0, false, nil
     local range = kind == "medPouch" and MED_POUCH_RANGE or AMMO_POUCH_RANGE
     for _, entry in ipairs(alive) do
-        if entry.team == bot.player.teamId and entry.id ~= bot.player.id then
+        if entry.team == bot.player.teamId and entry.id ~= bot.player.id
+            and entry.player and entry.player.isValid and entry.soldier and entry.soldier.isValid then
             local p = entry.position
             local d = math.sqrt((p.x - feet.x) ^ 2 + (p.z - feet.z) ^ 2)
             if d < 12 then
@@ -432,16 +463,13 @@ function Supplies.Update(bot, soldier, transform, alive, fighting, deltaTime)
                 end
                 -- The game must accept them too (its check alone is too permissive, so both). -1: can't ask, our rule only.
                 local target = needy and entry.player.soldier
-                if target and soldier:CanSupply(target, medic) == 0 then
+                if target and target.isValid and soldier:CanSupply(target, medic) == 0 then
                     needy = false
                     Stats.Add("pouchNativeRefused")
                 end
                 local chest = p + vector.create(0, 1.0, 0)
                 if needy and RaycastManager:Raycast(eye, chest, SIGHT_FLAGS, 0.97) == nil then
-                    nearest, nearestDistance = entry, rank
-                    if squadHuman then
-                        Stats.Add("pouchToSquadHuman")
-                    end
+                    nearest, nearestDistance, nearestSquadHuman = entry, rank, squadHuman
                 end
             end
         end
@@ -450,6 +478,9 @@ function Supplies.Update(bot, soldier, transform, alive, fighting, deltaTime)
         local ammo = kind == "ammoPouch"
         s.supplyCooldown = ammo and s.ammoPouchCooldown or 6
         s.targetId = nearest.id
+        if nearestSquadHuman then
+            Stats.Add("pouchToSquadHuman")
+        end
         beginVerify(bot, ammo and "ammo" or "med", nearest, false)
         watchNearby(bot, alive, feet)
         start(bot, "pouch", nearest.position + vector.create(0, 0.8, 0), string.format("throwing %s pouch to %s, %.0f m away",
