@@ -25,13 +25,14 @@ function Governor.Update(workSeconds, deltaTime)
     end
     local msPerSecond = pendingWork * 1000 / pendingTime
     local budget = Config.BotWorkBudgetMs
-    local botPressure = math.clamp((msPerSecond - budget) / budget, 0, 1)
-    local tickPressure = math.clamp((pendingTime / pendingTicks * Clock.TickRate() - 1.05) / 0.3, 0, 1)
+    local botPressure = (budget and budget > 0) and math.clamp((msPerSecond - budget) / budget, 0, 1) or 0
+    local tickRate = math.max(Clock.TickRate(), 1)
+    local tickPressure = math.clamp((pendingTime / pendingTicks * tickRate - 1.05) / 0.3, 0, 1)
     pendingWork, pendingTime, pendingTicks = 0.0, 0.0, 0
     local target = math.max(botPressure, tickPressure)
     load += (target - load) * (target > load and 0.3 or 0.02)
-    -- Path search time per tick: 1.5 -> 0.5 ms per 30 Hz tick, the same per second at any tick rate.
-    NavMesh:SetSearchBudget((1.5 - 1.0 * load) * deltaTime * 30)
+    -- Path search time per tick: 1.5 -> 0.5 ms per 30 Hz tick, the same per second at any tick rate (nominal dt, not hitch dt).
+    NavMesh:SetSearchBudget((1.5 - 1.0 * load) * (30 / tickRate))
 end
 
 function Governor.Load()
@@ -52,6 +53,7 @@ end
 
 function Governor.Reset()
     load = 0.0
+    pendingWork, pendingTime, pendingTicks = 0.0, 0.0, 0
 end
 
 return Governor

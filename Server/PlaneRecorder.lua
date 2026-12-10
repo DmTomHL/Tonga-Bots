@@ -2,6 +2,7 @@
 -- "PLANE REC" with position, height, speed, pitch, bank, heading (as Movement/Flying) and every input level; a change
 -- in the plane's weapon rounds gets its own "PLANE REC ammo" line, next to the input that fired.
 
+local Config = require('../Shared/Config')
 local Log = require('Log')
 
 local PlaneRecorder = {}
@@ -17,6 +18,12 @@ local actionName = nil -- EntryInputActionEnum value -> its name without "EIA"
 local timer = 0.0
 local flights = {}     -- player id -> { last rounds by weapon name, start clock }
 local clock = 0.0
+
+function PlaneRecorder.Reset()
+    flights = {}
+    timer = 0.0
+    clock = 0.0
+end
 
 local function names()
     if not actionName then
@@ -58,7 +65,7 @@ local function inputs(player)
     return #parts > 0 and table.concat(parts, ", ") or "none"
 end
 
-local function record(player, vehicle, deltaTime)
+local function record(player, vehicle)
     local t = vehicle.transform
     local p, f, r = t.trans, t.forward, t.right
     local hit = RaycastManager:Raycast(p - vector.create(0, 8, 0), p - vector.create(0, 1000, 0), GROUND_FLAGS)
@@ -84,19 +91,32 @@ local function record(player, vehicle, deltaTime)
 end
 
 function PlaneRecorder.Update(deltaTime)
+    if not Config.PlaneRecorder then
+        if next(flights) ~= nil then
+            table.clear(flights)
+        end
+        return
+    end
     clock += deltaTime
     timer -= deltaTime
     if timer > 0 then
         return
     end
     timer = RECORD_STEP
+    local present = {}
     for _, player in ipairs(PlayerManager:GetPlayers()) do
+        present[player.id] = true
         local vehicle = player.onlineId ~= 0 and player.vehicle
         if vehicle and vehicle.isValid and isPlane(vehicle) then
-            record(player, vehicle, deltaTime)
+            record(player, vehicle)
         elseif flights[player.id] then
             Log.Info(string.format("PLANE REC end: %s after %.1f s", player.name, clock - flights[player.id].start))
             flights[player.id] = nil
+        end
+    end
+    for id in pairs(flights) do
+        if not present[id] then
+            flights[id] = nil
         end
     end
 end

@@ -37,9 +37,6 @@ local function mcomDistance(position)
 end
 
 local function bucket(d)
-    if not d then
-        return "noMcom"
-    end
     return d < 10 and "mcomUnder10" or d < 30 and "mcom10to30" or d < 60 and "mcom30to60" or "mcomOver60"
 end
 
@@ -122,7 +119,8 @@ function DeathLog.OnKilled(victim, killer, weapon, roadKill, headshot, wasDown)
     -- every objective's fight gets logged.
     local doing = ""
     if victimBot and victimBot.objective then
-        doing = string.format(" [doing: %s%s]", tostring(victimBot.objective.activity or victimBot.objective.why or "?"),
+        local activity = victimBot.objective.activity
+        doing = string.format(" [doing: %s%s]", tostring((activity and activity ~= "") and activity or victimBot.objective.why or "?"),
             victimBot.cover and victimBot.cover.active and ", in cover" or "")
     end
     Log.Limited("death " .. side .. " " .. (nearestMcom and nearestMcom.key or "none"), string.format("DEATH %s %s (team %d, %s%s) at [%.0f, %.0f, %.0f]%s - %s, %s%s%s%s%s",

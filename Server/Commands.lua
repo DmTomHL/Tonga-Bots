@@ -38,20 +38,59 @@ local function findSetting(name)
     return nil
 end
 
--- `text` as a value of the setting's type, or nil when it isn't one. Text in double quotes is taken as it is.
+local MIN_NUMBER = {
+    BotWorkBudgetMs = 1,
+    SummaryPeriod = 1,
+    SquadSize = 1,
+    MaxSquads = 1,
+}
+
+local function unquote(text)
+    local inner = text:match('^"(.*)"$')
+    if not inner then
+        return text
+    end
+    return (inner:gsub("\\(.)", function(c)
+        if c == "n" then
+            return "\n"
+        elseif c == "r" then
+            return "\r"
+        elseif c == "t" then
+            return "\t"
+        elseif c == "\\" or c == '"' or c == "'" then
+            return c
+        end
+        return "\\" .. c
+    end))
+end
+
+-- `text` as a value of the setting's type, or nil when it isn't one. Text in double quotes is unescaped to match %q.
 local function parse(key, text)
+    if key == "NavMapExport" then
+        local lower = unquote(text):lower()
+        if lower == "auto" then
+            return "auto"
+        end
+        local off = ({ ["false"] = false, off = false, no = false, ["0"] = false })[lower]
+        if off == false then
+            return false
+        end
+        return nil
+    end
     local current = defaults[key]
     if key == "AutoBotCount" then -- "auto" or a count
-        local number = tonumber(text)
-        return text:lower() == "auto" and "auto" or (number and number >= 0 and math.floor(number)) or nil
+        local clean = unquote(text)
+        local number = tonumber(clean)
+        return clean:lower() == "auto" and "auto" or (number and number >= 0 and math.floor(number)) or nil
     end
     if type(current) == "string" then
-        return text:match('^"(.*)"$') or text
+        return unquote(text)
     elseif type(current) == "boolean" then
         return ({ ["true"] = true, on = true, yes = true, ["1"] = true, ["false"] = false, off = false, no = false, ["0"] = false })[text:lower()]
     end
     local number = tonumber(text)
-    return (number and number >= 0) and number or nil
+    local minValue = MIN_NUMBER[key] or 0
+    return (number and number >= minValue) and number or nil
 end
 
 local function save()
@@ -137,9 +176,21 @@ function commands.set(player, args)
     end
     local value = parse(key, raw)
     if value == nil then
-        reply(player, string.format("%s takes %s", key, key == "AutoBotCount" and "auto or a number, 0 or more"
-            or type(defaults[key]) == "boolean" and "true or false"
-            or type(defaults[key]) == "number" and "a number, 0 or more" or "text"))
+        local hint
+        if key == "AutoBotCount" then
+            hint = "auto or a number, 0 or more"
+        elseif key == "NavMapExport" then
+            hint = 'false or "auto"'
+        elseif MIN_NUMBER[key] then
+            hint = string.format("a number, %g or more", MIN_NUMBER[key])
+        elseif type(defaults[key]) == "boolean" then
+            hint = "true or false"
+        elseif type(defaults[key]) == "number" then
+            hint = "a number, 0 or more"
+        else
+            hint = "text"
+        end
+        reply(player, string.format("%s takes %s", key, hint))
         return
     end
     Config[key] = value
@@ -183,11 +234,16 @@ function commands.add(player, args)
         reply(player, "usage: " .. PREFIX .. " add <count> [team 1 or 2]")
         return
     end
-    count = math.max(0, math.min(count, Config.MaxBots - #BotManager.GetBots()))
+    local current = #BotManager.GetBots() + BotManager.QueuedAddCount()
+    count = math.max(0, math.min(count, Config.MaxBots - current))
+    if count == 0 then
+        reply(player, string.format("already at MaxBots (%d)", Config.MaxBots))
+        return
+    end
     -- (They join one at a time: many at once crashes joining players' games.)
     BotManager.QueueAdd(count, team)
-    -- Keep them: raise the maintained count so room-for-humans doesn't trim the ones being added.
-    local target = BotManager.RaiseTarget(#BotManager.GetBots() + count)
+    -- Keep them: raise the maintained count (and team share when a team is named) so room-for-humans doesn't trim them.
+    local target = BotManager.RaiseTarget(current + count, team)
     reply(player, string.format("%d bot(s) joining one at a time - keeping up to %d", count, target))
 end
 

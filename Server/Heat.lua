@@ -56,7 +56,7 @@ local function defenseLabel(bot)
     return label
 end
 
-local function defenseReport(alive, bots, byId)
+local function defenseReport(alive, byId)
     -- (Mcoms.Teams reads the sides off the MCOMs: the attackers are the team that can arm them.)
     local attackerTeam, defenderTeam = Mcoms.Teams()
     local armed = {}
@@ -66,7 +66,7 @@ local function defenseReport(alive, bots, byId)
             armedSeen[m.key] = armedSeen[m.key] or Clock.now
         end
     end
-    for key, at in pairs(armedSeen) do
+    for key in pairs(armedSeen) do
         local still = false
         for _, m in ipairs(armed) do
             still = still or m.key == key
@@ -107,8 +107,8 @@ local function defenseReport(alive, bots, byId)
                 local bot = byId[soldier.id]
                 local label = bot and defenseLabel(bot) or "human"
                 if bot and label:find("to defuse", 1, true) then
-                    local last = bot.defenseLast
-                    if last and last.key == m.key and Clock.now - last.at < DEFENSE_PERIOD + 1 then
+                    local last = bot.defenseLast and bot.defenseLast[m.key]
+                    if last and Clock.now - last.at < DEFENSE_PERIOD + 1 then
                         if d < last.d - 2 then
                             closer += 1
                             closingSpeed += (last.d - d) / math.max(Clock.now - last.at, 0.1)
@@ -130,7 +130,8 @@ local function defenseReport(alive, bots, byId)
                     end
                 end
                 if bot then
-                    bot.defenseLast = { key = m.key, d = d, at = Clock.now, position = soldier.position }
+                    bot.defenseLast = bot.defenseLast or {}
+                    bot.defenseLast[m.key] = { d = d, at = Clock.now, position = soldier.position }
                 end
                 local g = groups[label]
                 if not g then
@@ -249,7 +250,7 @@ function Heat.Update(alive, deltaTime, bots)
     defenseTimer -= PERIOD
     if defenseTimer <= 0 and GameMode.IsRush() then
         defenseTimer = DEFENSE_PERIOD
-        defenseReport(alive, bots, byId)
+        defenseReport(alive, byId)
     end
 end
 

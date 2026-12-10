@@ -19,11 +19,24 @@ local function reply(player, message)
 end
 
 local function position(player)
+    if not (player and player.isValid) then
+        return nil
+    end
+    if player.inVehicle then
+        local vehicle = player.vehicle
+        local transform = vehicle and vehicle.isValid and vehicle.transform
+        if transform and transform.trans then
+            return transform.trans
+        end
+    end
     local soldier = player.soldier
-    return soldier and soldier.worldTransform.trans or nil
+    return soldier and soldier.isValid and soldier.worldTransform.trans or nil
 end
 
 local function describe(bot, from)
+    if not bot:IsValid() then
+        return string.format("%s (invalid)", tostring(bot.name))
+    end
     local p = position(bot.player)
     local parts = { string.format("%s team %d", bot.name, bot.player.teamId) }
     if not p then
@@ -47,7 +60,7 @@ local function describe(bot, from)
     elseif bot.player.inVehicle then
         table.insert(parts, "in a vehicle")
     end
-    if bot.combat and bot.combat.targetId then
+    if bot.combat and bot.combat.targetVisible then
         table.insert(parts, "has a target")
     end
     if bot.nav and bot.nav.stuck then
@@ -79,11 +92,13 @@ local function write(player, text)
     table.insert(lines, "== round ==")
     table.insert(lines, BotManager.SummaryText())
 
-    -- The nearest bots first (all of them, when the reporter has no soldier).
+    -- Up to NEAR_BOTS (8) nearest bots (the first 8 in list order when the reporter has no soldier).
     local list = {}
     for _, bot in ipairs(BotManager.GetBots()) do
-        local p = position(bot.player)
-        table.insert(list, { bot = bot, distance = (from and p) and vector.magnitude(p - from) or math.huge })
+        if bot:IsValid() then
+            local p = position(bot.player)
+            table.insert(list, { bot = bot, distance = (from and p) and vector.magnitude(p - from) or math.huge })
+        end
     end
     table.sort(list, function(a, b)
         return a.distance < b.distance
@@ -119,12 +134,18 @@ end
 
 -- !bots report <what happened>
 function Report.Save(player, text)
+    local now = Clock.now
+    for id, at in pairs(lastReportAt) do
+        if now - at >= COOLDOWN then
+            lastReportAt[id] = nil
+        end
+    end
     local last = lastReportAt[player.id]
-    if last and Clock.now - last < COOLDOWN then
+    if last and now - last < COOLDOWN then
         reply(player, "a report was just saved - wait a few seconds")
         return
     end
-    lastReportAt[player.id] = Clock.now
+    lastReportAt[player.id] = now
     -- (Player text: one line, so it can't fake lines in the log or the file.)
     local name = write(player, text:gsub("%c", " "):sub(1, 300))
     reply(player, "saved plugins\\Tonga-Bots\\data\\" .. name .. " - send that file. Thanks!")
