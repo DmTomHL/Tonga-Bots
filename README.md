@@ -67,8 +67,9 @@ Type these in chat. Nobody else sees them.
 | `!bots report what happened` | Saves a problem report (see above) |
 | `!bots perf` | How much work the bots are giving the server |
 | `!bots settings` | Lists every setting and its value |
-| `!bots set AutoBotCount 32` | Changes a setting. It stays changed after a restart |
-| `!bots reset AutoBotCount` | Puts a setting back. `!bots reset all` puts them all back |
+| `!bots set RespawnDelay 3` | Changes a setting. It stays changed after a restart |
+| `!bots set amount 20` | Sets how many bots play, right away: missing bots join one by one, extra ones leave one at a time (dead ones first). It stays set for the next maps too. `!bots set amount auto` goes back to the mode's normal size |
+| `!bots reset RespawnDelay` | Puts a setting back. `!bots reset all` puts them all back |
 | `!bots add 5` | Adds 5 bots now. `!bots add 5 2` adds them to team 2 |
 | `!bots kickall` | Removes every bot until the next map |
 | `!bots help` | Lists the commands |
@@ -83,7 +84,7 @@ The settings you might want to change, with `!bots set` or in `Shared\Config.lua
 
 | Setting | What it does |
 |---|---|
-| `AutoBotCount` | How many bots join. The default fills the server to the mode's normal size. Changes apply from the next map |
+| `AutoBotCount` | How many bots join. `auto` (the default) fills the server to the mode's normal size (Rush 32, Conquest 64). A number, like `32`, puts that many bots on every map. `!bots set` applies it right away |
 | `AutoBotsWaitForHuman` | `true`: bots wait for a real player. `false`: bots start on an empty server |
 | `BotsMakeRoomForHumans` | `true`: a bot leaves when a real player joins its team |
 | `RespawnDelay` | Seconds before a dead bot spawns again |
@@ -108,7 +109,7 @@ Delete that file, or use `!bots reset all`, to go back to `Config.lua`'s values.
 
 **The map loads but nobody spawns.** The map doesn't have that mode. See [Maps and modes](#maps-and-modes).
 
-**The server feels slow.** Type `!bots perf`, then lower `AutoBotCount`.
+**The server feels slow.** Type `!bots perf`, then lower the bot amount, e.g. `!bots set amount 32`.
 
 **I want to see everything the bots do.** Set `DebugLog = true`. The TONGA log, in `%APPDATA%\TONGA\logs\`, then
 lists every bot decision. This is meant for developers, and the log gets very long.

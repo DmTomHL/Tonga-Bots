@@ -412,9 +412,10 @@ function BotManager.RemoveAll()
     return removed
 end
 
--- The automatic bot count: the mode's own player count from Gameplay/MP/GameModeConfig (e.g. Rush 32, Conquest 64),
--- else Config.AutoBotCount; never above Config.MaxBots. The game doesn't cap it itself.
-local autoBotCount = Config.AutoBotCount
+-- The automatic bot count: Config.AutoBotCount when it is a number, else ("auto") the mode's own player count from
+-- Gameplay/MP/GameModeConfig (e.g. Rush 32, Conquest 64), else Config.MaxBots; never above Config.MaxBots. The game
+-- doesn't cap it itself.
+local autoBotCount = 0
 
 local function modePlayerCount()
     local mode = tostring(Game:GetGameMode()) -- "Rush0", "BreakthroughLarge0", ...
@@ -440,17 +441,38 @@ local autoBotTimer = nil
 local autoBotsAdded = false -- (room for humans starts once they are in)
 local autoBotsWaitLogged = false
 
+-- Sets autoBotCount from Config.AutoBotCount (a number, or "auto" for the mode's count). Returns why, for the log.
+local function resolveAutoBotCount()
+    local wanted = tonumber(Config.AutoBotCount) -- (nil: "auto")
+    if wanted then
+        wanted = math.max(0, math.floor(wanted))
+        autoBotCount = math.min(wanted, Config.MaxBots)
+        return "Config.AutoBotCount " .. wanted
+    end
+    local count, why = modePlayerCount()
+    autoBotCount = math.min((count and count > 0) and count or Config.MaxBots, Config.MaxBots)
+    return count and ("the mode's " .. why .. " player count " .. count) or (why .. " - Config.MaxBots")
+end
+
+-- "!bots set AutoBotCount": the new count on this map. Missing bots are added; extra ones leave one at a time through
+-- room for humans (BotsMakeRoomForHumans), dead and downed bots first. Returns the count.
+function BotManager.ApplyAutoBotCount()
+    local why = resolveAutoBotCount()
+    Log.Notice(string.format("automatic bots: now %d for %s (%s)", autoBotCount, tostring(Game:GetGameMode()), why))
+    if autoBotsAdded then
+        autoBotTimer = (#bots < autoBotCount) and 0 or nil
+    elseif not autoBotTimer and autoBotCount > 0 then
+        autoBotTimer = Config.AutoBotDelay
+    end
+    return autoBotCount
+end
+
 -- Level:Loaded: arm the automatic bots (a dedicated test server has nobody to type !bots add).
 function BotManager.OnLevelLoaded()
     BotManager.SetRoundOver(false)
-    autoBotCount = Config.AutoBotCount
-    if Config.AutoBotCount > 0 then
-        local count, why = modePlayerCount()
-        if count and count > 0 then
-            autoBotCount = math.min(count, Config.MaxBots)
-        end
-        Log.Notice(string.format("automatic bots: %d for %s (%s)", autoBotCount, tostring(Game:GetGameMode()),
-            count and ("the mode's " .. why .. " player count " .. count) or (why .. " - Config.AutoBotCount")))
+    local why = resolveAutoBotCount()
+    if autoBotCount > 0 then
+        Log.Notice(string.format("automatic bots: %d for %s (%s)", autoBotCount, tostring(Game:GetGameMode()), why))
     end
     autoBotTimer = autoBotCount > 0 and Config.AutoBotDelay or nil
     autoBotsAdded, autoBotsWaitLogged = false, false

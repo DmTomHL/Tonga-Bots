@@ -20,9 +20,9 @@ local Config = {
     -- Most bots the server may have.
     MaxBots = 64,
 
-    -- Bots added when a map loads. The mode's normal player count is used when the game has one (Rush 32,
-    -- Conquest 64, ...); this number is the fallback. 0 = no bots.
-    AutoBotCount = 64,
+    -- Bots added when a map loads. "auto": the mode's normal player count (Rush 32, Conquest 64, ...). A number: that
+    -- many bots on every map, e.g. 32. 0 = no bots. Never more than MaxBots.
+    AutoBotCount = "auto",
     -- Seconds after the map loads before they join.
     AutoBotDelay = 10.0,
     -- true: bots wait until a real player has loaded in. false: bots start on an empty server.

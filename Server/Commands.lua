@@ -24,8 +24,12 @@ local function show(value)
     return type(value) == "string" and string.format("%q", value) or tostring(value)
 end
 
--- The setting called `name` (any case), or nil.
+-- Short names players can type instead of the setting's own ("!bots set amount 20").
+local aliases = { amount = "AutoBotCount" }
+
+-- The setting called `name` (any case, or an alias), or nil.
 local function findSetting(name)
+    name = aliases[name:lower()] or name
     for _, key in ipairs(names) do
         if key:lower() == name:lower() then
             return key
@@ -37,6 +41,10 @@ end
 -- `text` as a value of the setting's type, or nil when it isn't one. Text in double quotes is taken as it is.
 local function parse(key, text)
     local current = defaults[key]
+    if key == "AutoBotCount" then -- "auto" or a count
+        local number = tonumber(text)
+        return text:lower() == "auto" and "auto" or (number and number >= 0 and math.floor(number)) or nil
+    end
     if type(current) == "string" then
         return text:match('^"(.*)"$') or text
     elseif type(current) == "boolean" then
@@ -129,14 +137,23 @@ function commands.set(player, args)
     end
     local value = parse(key, raw)
     if value == nil then
-        reply(player, string.format("%s takes %s", key, type(defaults[key]) == "boolean" and "true or false"
+        reply(player, string.format("%s takes %s", key, key == "AutoBotCount" and "auto or a number, 0 or more"
+            or type(defaults[key]) == "boolean" and "true or false"
             or type(defaults[key]) == "number" and "a number, 0 or more" or "text"))
         return
     end
     Config[key] = value
     save()
     Log.Notice(string.format("%s set %s = %s", tostring(player.name), key, show(value)))
-    reply(player, key .. " = " .. show(value) .. (key == "AutoBotCount" and " (from the next map; " .. PREFIX .. " add for now)" or ""))
+    if key == "AutoBotCount" then
+        local count = BotManager.ApplyAutoBotCount()
+        local now = #BotManager.GetBots()
+        reply(player, string.format("AutoBotCount = %s: %d bots wanted, %d now%s", show(value), count, now,
+            count > now and " - adding the rest" or count < now and (Config.BotsMakeRoomForHumans
+                and " - the extra ones leave one at a time" or " - BotsMakeRoomForHumans is off, so " .. PREFIX .. " kickall to clear them") or ""))
+    else
+        reply(player, key .. " = " .. show(value))
+    end
 end
 
 function commands.reset(player, args)
@@ -152,6 +169,9 @@ function commands.reset(player, args)
         return
     end
     save()
+    if key == "AutoBotCount" or args:lower() == "all" then
+        BotManager.ApplyAutoBotCount()
+    end
     Log.Notice(string.format("%s reset %s", tostring(player.name), key or "all settings"))
     reply(player, key and (key .. " = " .. show(Config[key])) or "all settings back to Config.lua's")
 end
@@ -181,7 +201,7 @@ end
 function commands.help(player)
     reply(player, PREFIX .. " report <what happened> | perf | settings")
     if isAdmin(player) then
-        reply(player, PREFIX .. " set <setting> <value> | reset <setting|all> | add <count> [team] | kickall | callin [supply|smoke|arty|vehicle|v1]")
+        reply(player, PREFIX .. " set amount <count|auto> | set <setting> <value> | reset <setting|all> | add <count> [team] | kickall | callin [supply|smoke|arty|vehicle|v1]")
     end
 end
 
