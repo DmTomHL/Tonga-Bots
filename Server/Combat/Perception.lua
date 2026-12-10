@@ -99,9 +99,10 @@ function Perception.RangeBucket(metres)
     return metres < 15 and "Under15" or metres < 40 and "15to40" or metres < 80 and "40to80" or "Over80"
 end
 
--- Gunfire, by the game's own ammo count, per player id: { loaded, slot, lastShot }.
+-- Gunfire, by the game's own ammo count, per player id: { loaded, slot, lastShot, seenAt }.
 local shotStates = {}
 local hurtAt = {} -- player id -> Clock.now of its last damage taken (Perception.NoteHurt, from Combat's damage hook)
+local lastPruneAt = 0.0
 
 -- How long after firing or being hit a soldier counts as in combat (no squad spawn on a squadmate in combat).
 local IN_COMBAT_TIME = 5.0
@@ -125,6 +126,14 @@ local downedList = {}
 -- Each soldier's last snapshot entry by player id: where it was when Player:Killed comes. Cleared on a new level.
 local lastEntry = {}
 
+-- Live smoke clouds this snapshot (the game's own concealment cylinders); sight asks about smoke only while any are up.
+-- (Must be declared before ResetLast / Snapshot, or they write a global.)
+local smokeUp = false
+local smokeVolumes = {} -- (SmokeManager:GetVolumes of the last snapshot: position, radius, top)
+
+-- The soldiers on foot of the last snapshot (what Snapshot returned; BotSpawner's flag pick reads it between ticks).
+local aliveList = {}
+
 function Perception.Last(id)
     return lastEntry[id]
 end
@@ -132,15 +141,16 @@ end
 function Perception.ResetLast()
     lastEntry = {}
     exposedPostCache = {}
+    spotted = {}
+    shotStates = {}
+    hurtAt = {}
+    lastPruneAt = 0.0
+    aliveList = {}
+    downedList = {}
+    smokeUp = false
+    smokeVolumes = {}
 end
 
--- Live smoke clouds this snapshot (the game's own concealment cylinders); sight asks about smoke only while any are up.
--- (Must be declared before Snapshot, or Snapshot writes a global.)
-local smokeUp = false
-local smokeVolumes = {} -- (SmokeManager:GetVolumes of the last snapshot: position, radius, top)
-
--- The soldiers on foot of the last snapshot (what Snapshot returned; BotSpawner's flag pick reads it between ticks).
-local aliveList = {}
 function Perception.Alive()
     return aliveList
 end
@@ -199,26 +209,42 @@ function Perception.Snapshot()
     end
     downedList = downed
     aliveList = alive
+    local now = Clock.now
     for _, entry in ipairs(alive) do
         local loaded = entry.loaded
         local state = shotStates[entry.id]
         if loaded then
             if not state then
-                state = { loaded = -1, firing = nil, lastShot = -1e9 }
+                state = { loaded = -1, firing = nil, lastShot = -1e9, seenAt = now }
                 shotStates[entry.id] = state
             end
             -- The same gun (its WeaponFiring) - a switch or a respawn isn't a shot.
             local firing = entry.firingId
             if state.loaded >= 0 and loaded < state.loaded then
                 if firing ~= nil and firing == state.firing then
-                    state.lastShot = Clock.now
+                    state.lastShot = now
                 else
                     Stats.Add("heardSwitchesIgnored")
                 end
             end
-            state.loaded, state.firing = loaded, firing
+            state.loaded, state.firing, state.seenAt = loaded, firing, now
+        elseif state then
+            state.seenAt = now
         end
-        entry.firing = state ~= nil and Clock.now - state.lastShot < 0.5
+        entry.firing = state ~= nil and now - state.lastShot < 0.5
+    end
+    if now - lastPruneAt > 60.0 then
+        lastPruneAt = now
+        for id, state in pairs(shotStates) do
+            if now - (state.seenAt or 0) > 60.0 then
+                shotStates[id] = nil
+            end
+        end
+        for id, at in pairs(hurtAt) do
+            if now - at > 60.0 then
+                hurtAt[id] = nil
+            end
+        end
     end
     return alive
 end

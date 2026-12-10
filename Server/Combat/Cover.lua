@@ -45,7 +45,7 @@ local DEDUP_DIST_SQ = 1.10 * 1.10
 -- Candidates: 0.7 m behind what waist-high rays in 12 enemy-aligned directions hit within 8 m, interleaved nearest-first
 -- with a balanced 4-radius enemy-relative ring, spatially deduplicated and capped at MAX_RAY_EVALS on-mesh checks.
 -- Returns spot, sideX, sideZ (unit side-step round a corner; 0, 0 for waist-high cover), or nil.
-function Cover.Find(feet, enemyChest)
+local function find(feet, enemyChest)
     local x, y, z = feet.x, feet.y, feet.z
     local ex, ez = enemyChest.x - x, enemyChest.z - z
     local el = math.max(math.sqrt(ex * ex + ez * ez), 1e-3)
@@ -173,7 +173,7 @@ end
 
 function Cover.NewState()
     return { active = false, cooldown = 0.0, spot = nil, sideX = 0.0, sideZ = 0.0, timer = 0.0, stay = 0.0, duck = 0.0, peek = 0.0,
-        forFight = false, engagedId = nil }
+        forFight = false }
 end
 
 -- Each fighting tick, after firing: overrides move and stance while it has cover. health 0..1; armed: an own Rush
@@ -195,7 +195,7 @@ function Cover.Update(bot, combat, transform, target, aim, health, reloading, ar
             Stats.Add("coverEngageSearches")
         end
         local chest = target.position + vector.create(0, Perception.ChestHeight(target.pose), 0)
-        local spot, sideX, sideZ = Cover.Find(feet, chest)
+        local spot, sideX, sideZ = find(feet, chest)
         if spot then
             Stats.Add("coverFound")
             if sideX ~= 0 or sideZ ~= 0 then
@@ -219,12 +219,12 @@ function Cover.Update(bot, combat, transform, target, aim, health, reloading, ar
     if c.stay <= 0 and toSpot > 0.8 then
         -- Getting there, still aimed at the enemy and firing (the move is short) - on the push's own path.
         c.timer -= deltaTime
-        if c.timer <= 0 or not Rush.PushTo(bot, transform, c.spot, deltaTime) then
-            if c.timer <= 0 then
-                c.active = false
-                Rush.StopPushing(bot)
-                Stats.Add("coverTimeouts")
-            end
+        if c.timer <= 0 then
+            c.active = false
+            Rush.StopPushing(bot)
+            Stats.Add("coverTimeouts")
+        else
+            Rush.PushTo(bot, transform, c.spot, deltaTime)
         end
         bot.wantCrouch = false
         combat.proneHold = 0
@@ -281,20 +281,21 @@ function Cover.HoldHidden(bot, combat, transform, me, deltaTime)
         return false
     end
     c.stay += deltaTime
+    local corner = c.sideX ~= 0 or c.sideZ ~= 0
     if c.duck > 0 then
         c.duck -= deltaTime
-        bot.wantCrouch = true
         if c.duck <= 0 then
             c.peek = 2 + math.random() * 2
             Stats.Add("coverPeeks")
         end
     else
         c.peek -= deltaTime
-        bot.wantCrouch = false -- peeking: up over the cover (or out round the corner, below)
         if c.peek <= -3 then
             return false -- up a while and still nothing in view: the fight moved on
         end
     end
+    -- Waist-high: crouch while ducked (never on the peek tick); corner cover steps behind the wall instead of crouching.
+    bot.wantCrouch = c.duck > 0 and not corner
     if c.stay > 15 then
         return false
     end
@@ -302,7 +303,7 @@ function Cover.HoldHidden(bot, combat, transform, me, deltaTime)
         Aiming.Watch(bot, me, combat.lastSeen, deltaTime)
     end
     bot.move.forward, bot.move.strafe, bot.move.prone = 0, 0, false
-    if c.sideX ~= 0 or c.sideZ ~= 0 then
+    if corner then
         -- A corner: peek by side-stepping out of it, duck by stepping back in.
         if c.duck > 0 then
             stepToward(bot, transform, c.spot)

@@ -67,7 +67,7 @@ local function learnTrim(bot, combat, gun, distance)
 end
 
 -- Rounds left the gun this tick: burst bookkeeping, a new aim error, near misses and the counters.
-local function noteShots(bot, combat, action, live, info, target, distance, shots, getBot)
+local function noteShots(bot, combat, action, live, info, target, distance, shots, gun, getBot)
     local automatic = combat.gunAutomatic
     combat.burstShotsLeft -= shots
     combat.burstShotIndex += shots
@@ -77,7 +77,7 @@ local function noteShots(bot, combat, action, live, info, target, distance, shot
         combat.burstPause = automatic and 0.25 + math.random() * 0.25 + distance * 0.008 or math.random() * 0.15
     end
     -- (The aim error in effect for these rounds is the one drawn after the last shot - traced before the new draw.)
-    ShotTracer.Record(bot, target, distance, shots, combat.burstShotIndex == shots, combat.gunReading, combat.bulletSpeed,
+    ShotTracer.Record(bot, target, distance, shots, combat.burstShotIndex == shots, gun, combat.bulletSpeed,
         combat.bulletGravity, math.sqrt(combat.aimErrorYaw ^ 2 + combat.aimErrorPitch ^ 2) * distance, combat.movedLastTick)
     local addedError = Aiming.DrawShotError(combat, automatic, distance)
     nearMiss(target, shots, getBot)
@@ -116,6 +116,7 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
         combat.reactionTimer = (0.20 + u * 0.15) * (1 - near) + (0.25 + u * 0.35 + distance * 0.004) * near
         combat.settleTime = 0
         combat.burstShotsLeft = 0
+        combat.burstShotIndex = 0
         combat.burstPause = 0
         combat.targetSpeed = 0
         combat.targetVelX, combat.targetVelZ = 0, 0
@@ -139,9 +140,11 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
     combat.reactionTimer -= deltaTime
     combat.settleTime = onTarget and combat.settleTime + deltaTime or 0
 
+    local wasZoomed = combat.zoomHeld > 0
     local reloading = live ~= nil and live.reloading
-    -- Sights up past point-blank range (hip fire spreads wide), not while reloading or reacting.
-    if distance > Aiming.ADS_RANGE and not reloading and combat.reactionTimer <= 0.2 then
+    local needReload = live ~= nil and live.loaded <= 0 and live.spare > 0
+    -- Sights up past point-blank range (hip fire spreads wide), not while reloading, empty with spare, or reacting.
+    if distance > Aiming.ADS_RANGE and not reloading and not needReload and combat.reactionTimer <= 0.2 then
         action.zoom = true
     end
     -- Raising the sights takes a moment: shots fired before it lands go out at hip-fire spread.
@@ -166,7 +169,12 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
         combat.bulletGravity = stats and stats.gravity > 0 and stats.gravity or 9.81
         combat.falloffEnd = stats and stats.falloffEnd or 0
         combat.loggedOutOfRange = false
-        combat.onSidearm = false
+        local currentSlot = weapons and weapons.currentWeaponSlot
+        if currentSlot == 0 then
+            combat.onSidearm = false
+        elseif currentSlot == 1 and Weapon.SlotRounds(soldier, 0) <= 0 then
+            combat.onSidearm = true
+        end
     end
 
     -- The gun's own aim (shoot space), every tick. Last tick's reading is the gun before this tick's round kicked it.
@@ -207,7 +215,7 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
     end
     local automatic = combat.gunAutomatic
     -- Effective range (Weapon.HoldFireRange); once holding, fire resumes only inside 90% of it (no flicker at the line).
-    local effectiveRange = Weapon.HoldFireRange(combat, info)
+    local effectiveRange = Weapon.HoldFireRange(combat)
     local holdLine = combat.closingIn and effectiveRange * 0.9 or effectiveRange
     -- Ammo saving: an automatic low on ammo closes in rather than trade shots past 40 m (mostly misses), unless that enemy
     -- is shooting it.
@@ -237,7 +245,10 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
             action.melee = true -- nothing to shoot with and the enemy is close: the game's own melee attack
         end
         if live.spare > 0 then
-            action.reload = true -- the game's own reload
+            action.zoom = false
+            if not (info and info.reloadNeedsZoomRelease and wasZoomed) then
+                action.reload = true -- the game's own reload
+            end
             if not combat.loggedReload then
                 Stats.Add("reloads")
                 Log.Limited("reload", string.format("%s magazine empty (%d spare) - reloading", bot.name, live.spare))
@@ -288,7 +299,7 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
         if combat.burstShotIndex == 0 and prevGun and distance > TRIM_RANGE then
             learnTrim(bot, combat, prevGun, distance)
         end
-        noteShots(bot, combat, action, live, info, target, distance, shots, getBot)
+        noteShots(bot, combat, action, live, info, target, distance, shots, prevGun or combat.gunReading, getBot)
         -- Recoil cut: the gun has climbed 30 mrad+ above the aim - end the burst and let it settle, as a player does.
         local gun, aimPoint = combat.gunReading, combat.aimPoint
         if automatic and combat.burstShotsLeft > 0 and gun and aimPoint then

@@ -6,7 +6,6 @@ local Clock = require('../Clock')
 local Log = require('../Log')
 local Stats = require('../Stats')
 local Vehicles = require('../Vehicles')
-local Config = require('../../Shared/Config')
 local GameMode = require('../Objectives/GameMode')
 local Mcoms = require('../Objectives/Mcoms')
 local Points = require('../Objectives/Points')
@@ -120,14 +119,14 @@ end
 
 -- The launch pitch that puts the missile `height` above the muzzle at `distance` (secant steps), and the flight time.
 local function missilePitch(m, distance, height)
-    local pitch = math.atan2(height, distance)
+    local pitch = math.clamp(math.atan2(height, distance), -0.6, 0.9)
     local t = 0.0
     for _ = 1, 6 do
         local y
         y, t = fly(m, pitch, distance)
-        pitch += math.atan2(height - y, distance)
+        pitch = math.clamp(pitch + math.atan2(height - y, distance), -0.6, 0.9)
     end
-    return math.clamp(pitch, -0.6, 0.9), t
+    return pitch, t
 end
 
 AntiTank.ReadMissile, AntiTank.MissilePitch = readMissile, missilePitch
@@ -202,17 +201,18 @@ local function updateRocket(bot, soldier, me, deltaTime)
     local action = bot.action
     r.elapsed += deltaTime
     local elapsed = r.elapsed
-    -- The target's hull and its smoothed ground velocity (a jump of 30 m/s+ ignored).
+    -- The target's hull and its vehicle-tracked ground velocity (4 Hz Vehicles.Update, avoiding 30 Hz finite-diff spikes).
     local target = Vehicles.Find(r.vehicleId)
-    if target then
-        if deltaTime > 1e-4 and r.tracked then
-            local vx, vz = (target.position.x - r.point.x) / deltaTime, (target.position.z - r.point.z) / deltaTime
-            if math.sqrt(vx * vx + vz * vz) < 30 then
-                r.velocityX += (vx - r.velocityX) * 0.2
-                r.velocityZ += (vz - r.velocityZ) * 0.2
-            end
-        end
-        r.tracked = true
+    local validTarget = target ~= nil and enemyTarget(target, bot.player.teamId)
+    if not validTarget and not r.firedAt then
+        action.selectWeapon = bot.combat.onSidearm and 2 or 1
+        s.rocket = nil
+        Log.Limited("rocket abort", string.format("%s aborted rocket at %s - target gone or empty", bot.name, r.typeName))
+        return true
+    end
+    if validTarget then
+        r.velocityX = target.velocityX or 0.0
+        r.velocityZ = target.velocityZ or 0.0
         r.point = target.position + vector.create(0, 1.2, 0)
     end
     -- Lead: where the vehicle will be when the missile gets there.
@@ -253,13 +253,13 @@ local function updateRocket(bot, soldier, me, deltaTime)
     end
     if not r.firedAt and elapsed > 1.45 and elapsed < FIRE_UNTIL and facing > 0.995 and loaded then
         r.firedAt = elapsed
-        ArmourHits.NoteShot(bot, "rocket", r.typeName) -- (at the press: at close range it hits within the second)
+        ArmourHits.NoteShot(bot, "rocket") -- (at the press: at close range it hits within the second)
     end
     action.fire = r.firedAt ~= nil and elapsed < r.firedAt + 0.15
     r.bestFacing = math.max(r.bestFacing, facing)
     local endAt = r.firedAt and r.firedAt + 1.0 or FIRE_UNTIL
     if elapsed >= endAt then
-        action.selectWeapon = 1
+        action.selectWeapon = bot.combat.onSidearm and 2 or 1
     end
     if elapsed >= endAt + 0.15 or elapsed >= ROCKET_WINDOW then
         local after = Weapon.SlotRounds(soldier, slot)
@@ -283,6 +283,9 @@ local function updateLunge(bot, soldier, me, deltaTime)
     l.elapsed += deltaTime
     local elapsed = l.elapsed
     local target = Vehicles.Find(l.vehicleId)
+    if target and not enemyTarget(target, bot.player.teamId) then
+        target = nil
+    end
     -- (Not after it out of the combat area: the game kills the bot as a deserter.)
     if target and Game:IsOutsideCombatArea(target.position, bot.player.teamId) then
         target = nil
@@ -290,6 +293,9 @@ local function updateLunge(bot, soldier, me, deltaTime)
     end
     local countNow = Weapon.SlotRounds(soldier, l.slot)
     local struck = countNow >= 0 and l.countBefore >= 0 and countNow < l.countBefore
+    if struck and not l.struckAt then
+        l.struckAt = elapsed
+    end
     local d = target and math.sqrt((target.position.x - me.feet.x) ^ 2 + (target.position.z - me.feet.z) ^ 2) or 1e9
     local inHand = currentSlot(soldier) == l.slot
     if inHand and not l.inHandAt then
@@ -310,17 +316,17 @@ local function updateLunge(bot, soldier, me, deltaTime)
         end
         if not l.firedAt and not struck and inHand and elapsed > l.inHandAt + 0.5 and facing > 0.97 then
             l.firedAt, l.fireDistance = elapsed, d
-            ArmourHits.NoteShot(bot, "lunge mine", l.typeName)
+            ArmourHits.NoteShot(bot, "lunge mine")
         end
     end
     action.fire = l.firedAt ~= nil and elapsed < l.firedAt + 0.2
-    if (struck and l.firedAt and elapsed > l.firedAt + 1.0) or not target or elapsed > 15 then
+    if (struck and elapsed > (l.firedAt or l.struckAt) + 1.0) or not target or elapsed > 15 then
         s.lungeCooldown = struck and 5 or 20
         Stats.Add(struck and "lungeStrikes" or "lungeMissed")
         Log.Limited("lunge result", string.format("%s lunge mine at %s: %s - count %d -> %d, %s", bot.name, l.typeName,
             struck and "struck" or not target and "target gone" or "never struck", l.countBefore, countNow,
             l.fireDistance and string.format("struck at %.1f m", l.fireDistance) or string.format("last %.1f m", d)))
-        action.selectWeapon = 1
+        action.selectWeapon = bot.combat.onSidearm and 2 or 1
         s.lunge = nil
         return "hold"
     end
@@ -336,8 +342,12 @@ local function nearestBeacon(feet)
             best, bestD = b, d
         end
     end
-    return best and string.format("%.1f m (%s, team %s)", bestD, tostring(best.creator and best.creator.name),
-        tostring(best.creator and best.creator.teamId)) or "none"
+    if not best then
+        return "none"
+    end
+    local creator = best.creator and best.creator.isValid and best.creator or nil
+    return string.format("%.1f m (%s, team %s)", bestD, tostring(creator and creator.name),
+        tostring(creator and creator.teamId))
 end
 
 local function updateMine(bot, soldier, me, deltaTime)
@@ -351,7 +361,7 @@ local function updateMine(bot, soldier, me, deltaTime)
         m.redraw = true
     end
     if m.redraw then
-        action.selectWeapon = 1
+        action.selectWeapon = bot.combat.onSidearm and 2 or 1
         if not inHand or elapsed > 1.5 then
             m.redraw, m.redrawn, m.redrawAt = false, true, elapsed
         end
@@ -374,7 +384,10 @@ local function updateMine(bot, soldier, me, deltaTime)
     local lookPitch = m.beacon and (m.presses or 0) % 2 == 1 and -0.95 or -0.6
     steer.viewPitch += math.clamp(Aiming.PITCH_SIGN * lookPitch - steer.viewPitch, -Aiming.TURN_RATE * deltaTime, Aiming.TURN_RATE * deltaTime)
     local countNow = Weapon.SlotRounds(soldier, m.slot)
-    local dropped = countNow >= 0 and m.countBefore >= 0 and countNow < m.countBefore
+    if not m.droppedAt and countNow >= 0 and m.countBefore >= 0 and countNow < m.countBefore then
+        m.droppedAt = elapsed
+    end
+    local dropped = m.droppedAt ~= nil
     if m.firedAt and not dropped and elapsed > m.firedAt + 0.8 then
         m.firedAt = nil
         if m.beacon then
@@ -395,11 +408,13 @@ local function updateMine(bot, soldier, me, deltaTime)
     m.drawnSeen = m.drawnSeen or drawn and true or false
     m.lastState = mineWeapon and mineWeapon.weaponState or m.lastState
     action.fire = m.firedAt ~= nil and elapsed < m.firedAt + 0.2
-    local endAt = dropped and (m.firedAt or elapsed) + 0.8 or pressUntil + 0.5
-    if elapsed >= endAt then
-        action.selectWeapon = 1
+    local hardTimeout = m.beacon and 10.0 or 6.0
+    local endAt = dropped and ((m.droppedAt or m.firedAt or elapsed) + 0.8) or (pressUntil + 0.5)
+    if elapsed >= endAt or elapsed >= hardTimeout then
+        action.selectWeapon = bot.combat.onSidearm and 2 or 1
     end
-    if elapsed >= endAt + 0.15 and m.beacon then
+    local done = elapsed >= endAt + 0.15 or elapsed >= hardTimeout
+    if done and m.beacon then
         s.beaconCooldown = dropped and 60 or 30
         bot.wantCrouch = false
         Stats.Add(dropped and "beaconsPlaced" or "beaconsNotPlaced")
@@ -416,7 +431,7 @@ local function updateMine(bot, soldier, me, deltaTime)
                 m.drawnSeen and "drawn" or "never drawn", m.presses or 0, tostring(m.lastState), nearestBeacon(me.feet),
                 tostring(soldier.pose))))
         s.mine = nil
-    elseif elapsed >= endAt + 0.15 then
+    elseif done then
         s.mineCooldown = dropped and 20 or 30
         Stats.Add(dropped and "minesPlaced" or "minesNotPlaced")
         if dropped then
@@ -449,13 +464,13 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
         s.armourScan = Governor.ScanInterval()
     end
 
-    -- An AT grenade at armour 6-25 m away.
-    if not reviving and Grenades.CanAntiTank(bot, soldier) then
+    -- An AT grenade at armour 6-25 m away (never interrupting an active lunge charge or mine placement).
+    if not s.lunge and not s.mine and not reviving and Grenades.CanAntiTank(bot, soldier) then
         local target = scan and enemyArmour(bot, me, 6, 25)
         if target and Grenades.TryAntiTank(bot, soldier, target.position + vector.create(0, 1.0, 0),
             "an AT grenade at " .. (target.type:match("[^/]+$") or target.type)) then
             Stats.Add("atGrenadesAtArmour")
-            ArmourHits.NoteShot(bot, "AT grenade", target.type:match("[^/]+$") or target.type)
+            ArmourHits.NoteShot(bot, "AT grenade")
             Grenades.Update(bot, soldier, me, deltaTime)
             return "hold"
         end
@@ -519,12 +534,12 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
     if not s.mine and not reviving and beaconSlot and s.beaconCooldown <= 0 and not combat.targetVisible
         and Weapon.SlotRounds(soldier, beaconSlot) > 0 then
         s.beaconCooldown = 5
-        -- The nearest live objective: an MCOM in Rush, else a capturable flag (not an HQ base).
+        -- The nearest live objective: an MCOM in plant modes, else a capturable flag (not an HQ base).
         local nearest = 1e9
         local function consider(p)
             nearest = math.min(nearest, math.sqrt((p.x - me.feet.x) ^ 2 + (p.z - me.feet.z) ^ 2))
         end
-        if GameMode.IsRush() then
+        if GameMode.HasPlantObjectives() then
             for _, m in ipairs(Mcoms.List()) do
                 if m.enabled and not m.destroyed then
                     consider(m.position)
@@ -553,6 +568,14 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
 
     -- A rocket at armour ROCKET_MIN-60 m away, on the missile's own flight data (unread: the M1A1 Bazooka's).
     local launcherSlot = slotOf(bot, isLauncher)
+    local rocketTarget, rocketDist, rocketChecked = nil, nil, false
+    local function findRocketTarget()
+        if not rocketChecked then
+            rocketChecked = true
+            rocketTarget, rocketDist = enemyArmour(bot, me, ROCKET_MIN, 60)
+        end
+        return rocketTarget, rocketDist
+    end
     -- (Stat: which condition stops a bot with crewed enemy armour within 60 m from firing, by team.)
     if scan then
         local nearD = 60
@@ -564,12 +587,12 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
         if nearD < 60 then
             local why = not launcherSlot and "noLauncher" or Weapon.SlotRounds(soldier, launcherSlot) <= 0 and "empty"
                 or reviving and "reviving" or s.cooldown > 0 and "cooldown" or nearD < ROCKET_MIN and "tooClose"
-                or not enemyArmour(bot, me, ROCKET_MIN, 60) and "notInSight" or "fires"
+                or not findRocketTarget() and "notInSight" or "fires"
             Stats.Add("rocketGate_team" .. bot.player.teamId .. "_" .. why)
         end
     end
     if scan and not reviving and launcherSlot and s.cooldown <= 0 and Weapon.SlotRounds(soldier, launcherSlot) > 0 then
-        local target, d = enemyArmour(bot, me, ROCKET_MIN, 60)
+        local target, d = findRocketTarget()
         if target then
             local read = readMissile(soldier, launcherSlot)
             s.missile = read or { launch = 30.0, accel = 62.5, maxSpeed = 150.0, engineTime = 4.0, gravity = 2.45 }
@@ -578,7 +601,8 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
                 bot.name, launcherSlot, read and "" or " (data not read - defaults)", m.launch, m.accel, m.maxSpeed, m.engineTime, m.gravity))
             s.cooldown = 6
             s.rocket = { slot = launcherSlot, vehicleId = target.id, typeName = target.type:match("[^/]+$") or target.type,
-                point = target.position + vector.create(0, 1.2, 0), velocityX = 0, velocityZ = 0, elapsed = 0.0,
+                point = target.position + vector.create(0, 1.2, 0), velocityX = target.velocityX or 0.0,
+                velocityZ = target.velocityZ or 0.0, elapsed = 0.0,
                 countBefore = Weapon.SlotRounds(soldier, launcherSlot), bestFacing = -1 }
             Stats.Add("rocketsStarted")
             Stats.Add("rocketsStarted_team" .. bot.player.teamId)
@@ -590,14 +614,17 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
     end
     -- A loaded launcher and no soldier in sight: close in on crewed enemy armour within 120 m until 35 m, where the
     -- rocket above takes it once in sight (otherwise bots walk past tanks and die to them).
-    if scan then
+    if combat.targetVisible then
         s.hunt = nil
-        if launcherSlot and not reviving and not combat.targetVisible and Weapon.SlotRounds(soldier, launcherSlot) > 0 then
+        s.hunting = false
+    elseif scan then
+        s.hunt = nil
+        if launcherSlot and not reviving and Weapon.SlotRounds(soldier, launcherSlot) > 0 then
             local bestD = HUNT_RANGE
             for _, v in ipairs(Vehicles.List()) do
                 if enemyTarget(v, bot.player.teamId) then
                     local d = math.sqrt((v.position.x - me.feet.x) ^ 2 + (v.position.z - me.feet.z) ^ 2)
-                    if d < bestD and (d > HUNT_STOP or not enemyArmour(bot, me, ROCKET_MIN, 60)) then
+                    if d < bestD and (d > HUNT_STOP or not findRocketTarget()) then
                         s.hunt, bestD = v.position, d
                         -- Too near to see it round a house or fire: back off along the line from it.
                         if d < HUNT_BACK then

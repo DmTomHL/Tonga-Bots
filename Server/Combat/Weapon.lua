@@ -34,7 +34,7 @@ local function readData(weapon)
         return nil, string.format("bullet StartDamage %s out of range", tostring(bullet.StartDamage))
     end
     local info = { speed = 0, gravity = 0, falloffEnd = 0, fireLogic = -1, automatic = false, bolt = false, boltCycle = 0,
-        magazine = 0, reloadNeedsZoomRelease = false, reloadNeedsFireRelease = false }
+        magazine = 0, reloadNeedsZoomRelease = false }
     -- (350 m/s is the lunge mine's 0-damage tip "bullet", not a gun.)
     local initial = shot.InitialSpeed and shot.InitialSpeed.z or 0
     info.speed = (initial >= 50 and initial <= 3000 and initial ~= 350) and initial or 0
@@ -52,7 +52,6 @@ local function readData(weapon)
             info.boltCycle = (bolt.BoltActionDelay or 0) + (bolt.BoltActionTime or 0)
         end
         info.reloadNeedsZoomRelease = logic.HoldOffReloadUntilZoomRelease == true
-        info.reloadNeedsFireRelease = logic.HoldOffReloadUntilFireRelease == true
     end
     local ammo = primary.Ammo
     info.magazine = ammo and ammo.MagazineCapacity or 0
@@ -67,6 +66,9 @@ Weapon.STATE_AUTOMATIC_FIRE = 10        -- in automatic fire: the gun is an auto
 -- The gun in hand, live: { slot, weapon, loaded, spare, reloading, state (weaponState, -1 unknown), bolt (cycling the
 -- bolt or in its delay) }, or nil.
 function Weapon.Live(soldier)
+    if not soldier or not soldier.isValid then
+        return nil
+    end
     local weapons = soldier.weaponsComponent
     local weapon = weapons and weapons.currentWeapon
     local loaded = weapon and weapon.primaryAmmo
@@ -79,6 +81,9 @@ end
 
 -- Rounds (loaded + spare) of the gun in kit slot `slot` (0 primary, 1 sidearm), -1 when there is none.
 function Weapon.SlotRounds(soldier, slot)
+    if not soldier or not soldier.isValid then
+        return -1
+    end
     local weapons = soldier.weaponsComponent
     local list = weapons and weapons.weapons
     local weapon = list and list[slot + 1]
@@ -162,10 +167,15 @@ function Weapon.EnsurePrimary(bot, combat, soldier, action, deltaTime, busy)
         return
     end
     combat.primaryCheckTimer = 0.5
+    if not soldier or not soldier.isValid then
+        return
+    end
     local weapons = soldier.weaponsComponent
     local current = weapons and weapons.currentWeaponSlot
     local primary, sidearm = Weapon.SlotRounds(soldier, 0), Weapon.SlotRounds(soldier, 1)
-    if not combat.onSidearm and primary <= 0 and sidearm > 0 then
+    if combat.onSidearm and primary > 0 then
+        combat.onSidearm = false
+    elseif not combat.onSidearm and primary <= 0 and sidearm > 0 then
         combat.onSidearm = true
         Stats.Add("sidearmHolds")
         Log.Limited("sidearm hold", string.format("%s primary slot empty (%d rounds) - holding the sidearm (%d rounds)", bot.name, primary, sidearm))

@@ -94,7 +94,7 @@ function Aiming.Aim(bot, combat, me, target, deltaTime)
     steer.viewPitch += math.clamp(math.abs(pitchDelta) > step and pitchDelta or pitchDelta * math.max(gain, 0.5), -step, step)
 
     return {
-        distance = math.sqrt(horizontal * horizontal + dy * dy),
+        distance = distance,
         horizontal = horizontal,
         dx = dx,
         dy = dy,

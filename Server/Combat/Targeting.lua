@@ -40,18 +40,19 @@ function Targeting.TakeHits(bot, combat, alive, me)
     end
     for _, hit in ipairs(combat.pendingHits) do
         if hit.attackerId and hit.attackerId ~= me.id then
+            local attacker = Perception.Find(alive, hit.attackerId)
+            if attacker and attacker.team == me.team then
+                continue
+            end
             combat.attackerId = hit.attackerId
             combat.attackerTimer = 5.0
-            if not (combat.targetVisible and combat.targetId == hit.attackerId) then
-                local attacker = Perception.Find(alive, hit.attackerId)
-                if attacker then
-                    combat.lastSeen = attacker.position
-                    combat.lastSeenTimer = math.max(combat.lastSeenTimer, 3.0)
-                    Stats.Add("unseenHitReactions")
-                    local p = attacker.position
-                    Log.Limited("unseen hit", string.format("%s hit by an enemy it can't see %.1f m away (%.0f damage) - turning toward the fire",
-                        bot.name, math.sqrt((p.x - me.feet.x) ^ 2 + (p.z - me.feet.z) ^ 2), hit.damage))
-                end
+            if not (combat.targetVisible and combat.targetId == hit.attackerId) and attacker then
+                combat.lastSeen = attacker.position
+                combat.lastSeenTimer = math.max(combat.lastSeenTimer, 3.0)
+                Stats.Add("unseenHitReactions")
+                local p = attacker.position
+                Log.Limited("unseen hit", string.format("%s hit by an enemy it can't see %.1f m away (%.0f damage) - turning toward the fire",
+                    bot.name, math.sqrt((p.x - me.feet.x) ^ 2 + (p.z - me.feet.z) ^ 2), hit.damage))
             end
         end
     end
@@ -63,6 +64,10 @@ end
 function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
     -- Re-validate the current target against this tick's snapshot.
     local target = Perception.Find(alive, combat.targetId)
+    if not target then
+        combat.targetVisible = false
+        combat.aimHead = false
+    end
 
     -- Spread every bot's scan over different ticks. The interval follows the load (0.25 -> 0.6 s).
     local scanInterval = Governor.ScanInterval()
@@ -81,7 +86,7 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
     local feet, fwdX, fwdZ = me.feet, me.fwdX, me.fwdZ
     local bestAny, bestAnyDistance = nil, math.huge
     local heard, heardDistance = nil, math.huge
-    local rush = GameMode.IsRush()
+    local plantMode = GameMode.HasPlantObjectives()
     local airborne = GameMode.IsAirborne()
     local candidates = {}
     for _, soldier in ipairs(alive) do
@@ -106,7 +111,7 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
         -- Gunfire heard: within 30 m any way, 50 m toward the bot's goal. No 50 m in Rush: bots heading to the MCOM
         -- turned to gunfire constantly and stopped to watch.
         local towardObjective = false
-        if objective and horizontalTo > 1e-3 and not rush then
+        if objective and horizontalTo > 1e-3 and not plantMode then
             local ox, oz = objective.x - feet.x, objective.z - feet.z
             towardObjective = hx * ox + hz * oz > 0.5 * horizontalTo * math.max(math.sqrt(ox * ox + oz * oz), 1e-3)
         end
@@ -154,7 +159,7 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
             local headRange = soldier.onGunPost and GUN_POST_HEAD_PEEK_RANGE or HEAD_PEEK_RANGE
             if candidate.distance < headRange then
                 local head = soldier.position + vector.create(0, Perception.EyeHeight(soldier.pose), 0)
-                if not Perception.IsSightBlocked(me.eye, head) and not Perception.IsSmokeBetween(me.eye, head)
+                if not Perception.IsSightBlocked(me.eye, head)
                     and Perception.TraceLineOfFire(me.eye, head, alive, me.id, me.team, soldier.id) == "none" then
                     Stats.Add("headOnlySights")
                     Stats.Add("headOnlySights_team" .. tostring(me.team))
@@ -210,8 +215,8 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
             if combat.attackerTimer > 0 and soldier.id == combat.attackerId then
                 need *= 0.3
             end
-            -- Rush: a defender near its armed objective expects guards there; one within 15 m of it is noticed twice as fast.
-            if rush then
+            -- Plant / defuse modes: a defender near its armed objective expects guards there; one within 15 m of it is noticed twice as fast.
+            if plantMode then
                 local armed = Mcoms.NearestArmedOwn(me.team, me.feet, 40)
                 if armed and (soldier.position.x - armed.position.x) ^ 2 + (soldier.position.z - armed.position.z) ^ 2 < 15 * 15 then
                     need *= 0.5
@@ -264,9 +269,10 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
         combat.targetId = target and target.id or nil
         combat.targetVisible = false
         combat.aimHead = false
-        -- Gunfire heard, nothing in sight: watch that way, unless watching a fresher spot. Not while holding an MCOM
-        -- button (the watch would break the arm / defuse hold).
-        local holding = bot.objective and bot.objective.rush and bot.objective.rush.hold > 0
+        -- Gunfire heard, nothing in sight: watch that way, unless watching a fresher spot. Not while holding an interact
+        -- button (the watch would break the arm / defuse / tower / gun hold).
+        local rushState = bot.objective and bot.objective.rush
+        local holding = rushState ~= nil and (rushState.hold or 0) > 0 and Clock.now - (rushState.holdAt or -1e9) <= 0.5
         if heard and combat.lastSeenTimer <= 0.5 and holding then
             Stats.Add("heardDuringHold")
         end
