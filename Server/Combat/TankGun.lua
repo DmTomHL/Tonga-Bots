@@ -183,6 +183,8 @@ local AA_PAUSE_MIN = 1.30             -- s minimum cooling pause between AA burs
 local AA_PAUSE_VAR = 0.90             -- s random extra cooling pause (1.3-2.2 s)
 local AA_PITCH_MARGIN = 0.03          -- rad elevation arc tolerance
 local AA_GUN_REREAD = 5.0             -- s interval to retry reading AA ballistics if low tier
+local AA_GROUND_DEFEND_RANGE = 150.0  -- m max range to prioritize a recent ground attacker over aircraft
+local AA_HULL_STOP_RANGE = 250.0      -- m max aircraft range at which an AA tank halts its hull to fire
 
 local TWO_PI = 2 * math.pi
 
@@ -249,6 +251,8 @@ local function isAAGun(typeName)
     aaGunCache[typeName] = res
     return res
 end
+
+TankGun.IsAAGun = isAAGun
 
 -- True when `targetPos` lies within `maxYaw` and `[minPitch, maxPitch]` of the emplacement's fixed base `v.forward`.
 local function withinMountArc(v, me, targetPos, maxYaw, minPitch, maxPitch)
@@ -682,7 +686,7 @@ local function updateAntiAir(bot, v, g, deltaTime, me, seat, fixedMount, mMaxYaw
         local forward = (fixedMount and v.forward) or (seat and seat.forward) or v.forward
         local fLen = forward and math.sqrt(forward.x * forward.x + forward.z * forward.z) or 0.0
         if fLen < 1e-3 then
-            return true, not fixedMount, target
+            return true, not fixedMount and target.d <= AA_HULL_STOP_RANGE, target
         end
         local ex, ez = aimAt.x - gunPos.x, aimAt.z - gunPos.z
         local eh = math.max(math.sqrt(ex * ex + ez * ez), 0.5)
@@ -742,7 +746,38 @@ local function updateAntiAir(bot, v, g, deltaTime, me, seat, fixedMount, mMaxYaw
         g.airBurstActive = false
         Stats.Add(not inArc and "aaAirArcBlocked" or (g.airBlocked and "aaAirLineBlocked" or "aaAirSlewWaits"))
     end
-    return true, not fixedMount, target
+    return true, not fixedMount and target.d <= AA_HULL_STOP_RANGE, target
+end
+
+-- True when a living ground attacker that this gun can engage recently damaged our vehicle within AA_GROUND_DEFEND_RANGE.
+local function hasGroundAttacker(v, g, alive, me, mainGun, fixedMount, mMaxYaw, mMinPitch, mMaxPitch)
+    if (g.attackerTimer or 0) <= 0 or not g.attackerId then
+        return false
+    end
+    local entry = Perception.Find(alive, g.attackerId)
+    if not entry then
+        return false
+    end
+    local pos = entry.position
+    if entry.inVehicle then
+        if not mainGun then
+            return false
+        end
+        local veh = entry.player and entry.player.isValid and entry.player.vehicle
+        local other = veh and veh.isValid and Vehicles.Find(veh.uniqueId)
+        if not other or not other.armour or other.airplane then
+            return false
+        end
+        pos = other.position
+    end
+    -- (A gun post's ground pick only reaches soldiers within STATIONARY_MG_RANGE: past it, dropping the plane would leave
+    -- the gun with no target at all.)
+    local range = (fixedMount and not entry.inVehicle) and math.min(AA_GROUND_DEFEND_RANGE, STATIONARY_MG_RANGE)
+        or AA_GROUND_DEFEND_RANGE
+    if flat(me, pos) > range then
+        return false
+    end
+    return not fixedMount or withinMountArc(v, me, pos, mMaxYaw, mMinPitch, mMaxPitch)
 end
 
 -- Each think of a crew: the driver of an armoured vehicle (its main gun), or a rider (gunner = true: the seat's MG).
@@ -780,15 +815,24 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
         mMaxYaw, mMinPitch, mMaxPitch = mountLimits(v.type)
     end
     if (mainGun or fixedMount) and isAAGun(v.type) then
-        local aaMaxYaw, aaMinPitch, aaMaxPitch = mountLimits(v.type)
-        local airHandled, airStop, airTarget = updateAntiAir(bot, v, g, deltaTime, me, seat, fixedMount, aaMaxYaw, aaMinPitch, aaMaxPitch)
-        if airHandled then
-            g.target = airTarget
-            return airStop, 0, airTarget
-        end
-        if g.target and g.target.air then
-            g.target = nil
-            g.pickTimer = 0.0
+        if hasGroundAttacker(v, g, alive, me, mainGun, fixedMount, mMaxYaw, mMinPitch, mMaxPitch) then
+            if g.airTarget or (g.target and g.target.air) then
+                clearAirLock(g)
+                g.target = nil
+                g.pickTimer = 0.0
+                Stats.Add("aaGroundDefends")
+            end
+        else
+            local aaMaxYaw, aaMinPitch, aaMaxPitch = mountLimits(v.type)
+            local airHandled, airStop, airTarget = updateAntiAir(bot, v, g, deltaTime, me, seat, fixedMount, aaMaxYaw, aaMinPitch, aaMaxPitch)
+            if airHandled then
+                g.target = airTarget
+                return airStop, 0, airTarget
+            end
+            if g.target and g.target.air then
+                g.target = nil
+                g.pickTimer = 0.0
+            end
         end
     end
     if mainGun then
