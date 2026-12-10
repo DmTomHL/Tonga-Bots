@@ -614,13 +614,14 @@ end
 -- This bot's own lane: the waypoint shifted sideways by its lane offset (up to +-3 m) where that is navmesh and open, so
 -- bots on the same path don't walk it in single file.
 local function updateLane(nav, waypoint)
+    if nav.onStairs then
+        nav.laneTarget = nil
+        return
+    end
     if nav.laneIndex == nav.index and nav.lanePath == nav.path then
         return
     end
     nav.laneIndex, nav.lanePath, nav.laneTarget = nav.index, nav.path, nil
-    if nav.onStairs then
-        return
-    end
     local from = nav.index > 1 and nav.path[nav.index - 1] or nav.requestFrom
     if math.abs(waypoint.y - from.y) >= 0.45 then
         return

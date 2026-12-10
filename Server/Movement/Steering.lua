@@ -21,6 +21,11 @@ local STUCK_DISTANCE = 1.0
 local TURN_RATE = 6.5 -- radians per second the view may turn (crisper human-like cornering)
 local TWO_PI = 2 * math.pi
 local CRUMBS = 12 -- breadcrumbs kept for backing out
+local STAIR_FLOOR_DY = 1.05 -- stair elevation mismatch threshold matching LocalNav.AdvanceFloorLockedCursor (m)
+local FLOOR_MISMATCH_DY = 1.85 -- multi-story floor mismatch threshold (m)
+local ELEV_STALL_TIME = 0.6 -- seconds inside <0.5 m gate before resolving elevation mismatch
+local MID_PATH_STALL_TIME = 0.85 -- seconds inside <0.5 m gate before resolving mid-path stall
+local CURSOR_ADVANCE_MAX_DY = 1.50 -- max |dy| to advance directly to the next waypoint on stall (m)
 
 -- Obstacle probes: no water, ragdolls, soldiers or phantoms, with detail collision (railings and props only have
 -- detail collision - without it the probes walked through them).
@@ -633,30 +638,47 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
     local dx, dz = goalX - feet.x, goalZ - feet.z
     local distance = math.sqrt(dx * dx + dz * dz)
     if distance < 0.5 then
-        -- Only trigger floor-lock stall recovery when the active path goal is genuinely on another floor (|dy| > 1.85 m),
-        -- never on same-floor lane, corner-lead, or doorway-centreline goals. Once capped, still run checkStuck so
-        -- stuck detection is never silently disabled.
-        local floorMismatch = trustPath and bot.nav ~= nil and state.steerGoalY ~= nil
-            and math.abs(state.steerGoalY - feet.y) > 1.85
-        if floorMismatch then
+        -- Only run floor-lock path reset when there is a real vertical mismatch (|dy| > 1.05 m on stairs, > 1.85 m
+        -- flat), matching LocalNav.AdvanceFloorLockedCursor and avoiding false repaths on same-floor lane, corner-lead,
+        -- or doorway-centreline targets. Same-floor mid-path stalls may advance the cursor when straight-walkable, and
+        -- otherwise keep normal checkStuck running so stuck detection is never silently disabled.
+        local dy = state.steerGoalY and math.abs(state.steerGoalY - feet.y) or 0.0
+        local dyLimit = state.onStairs and STAIR_FLOOR_DY or FLOOR_MISMATCH_DY
+        local elevMismatch = trustPath and bot.nav ~= nil and state.steerGoalY ~= nil and dy > dyLimit
+        local midPath = trustPath and bot.nav ~= nil and bot.nav.path ~= nil and (bot.nav.index or 1) < #bot.nav.path
+        if elevMismatch or midPath then
+            local stallLimit = elevMismatch and ELEV_STALL_TIME or MID_PATH_STALL_TIME
             state.floorLockStall = (state.floorLockStall or 0) + deltaTime
-            if state.floorLockStall >= 0.6 then
+            if state.floorLockStall >= stallLimit then
                 state.floorLockStall = 0
-                local sameSpot = state.floorLockStallAnchor and Clock.now - (state.floorLockStallAt or -1e9) < 15.0
-                    and flatDistance(state.floorLockStallAnchor, feet) < 2.5
-                state.floorLockStallCount = sameSpot and ((state.floorLockStallCount or 0) + 1) or 1
-                state.floorLockStallAnchor = feet
-                state.floorLockStallAt = Clock.now
-                if state.floorLockStallCount <= 2 then
-                    bot.nav.path = {}
-                    bot.nav.index = 1
-                    bot.nav.failed = (bot.nav.failed or 0) + 1
-                    bot.nav.stuck = true
-                    bot.nav.requestCooldown = state.floorLockStallCount >= 2 and 2.5 or 0
-                    Stats.Add("navFloorLockRepaths")
+                local nextWp = midPath and bot.nav.path[bot.nav.index + 1] or nil
+                if nextWp and dy <= CURSOR_ADVANCE_MAX_DY and math.abs(nextWp.y - feet.y) <= FLOOR_MISMATCH_DY
+                    and flatDistance(nextWp, feet) >= 0.5
+                    and (not NavMesh or not NavMesh.CanGoStraight or NavMesh:CanGoStraight(feet, nextWp)) then
+                    bot.nav.index = bot.nav.index + 1
+                    Stats.Add("navStallCursorAdvances")
+                elseif elevMismatch then
+                    local sameSpot = state.floorLockStallAnchor and Clock.now - (state.floorLockStallAt or -1e9) < 15.0
+                        and flatDistance(state.floorLockStallAnchor, feet) < 2.5
+                    state.floorLockStallCount = sameSpot and ((state.floorLockStallCount or 0) + 1) or 1
+                    state.floorLockStallAnchor = feet
+                    state.floorLockStallAt = Clock.now
+                    if state.floorLockStallCount <= 2 then
+                        if bot.nav.request and bot.nav.request ~= 0 and NavMesh and NavMesh.CancelPath then
+                            NavMesh:CancelPath(bot.nav.request)
+                            bot.nav.request = 0
+                        end
+                        bot.nav.path = {}
+                        bot.nav.index = 1
+                        bot.nav.onStairs = false
+                        bot.nav.failed = (bot.nav.failed or 0) + 1
+                        bot.nav.stuck = true
+                        bot.nav.requestCooldown = state.floorLockStallCount >= 2 and 2.5 or 0
+                        Stats.Add("navFloorLockRepaths")
+                    end
                 end
             end
-            if (state.floorLockStallCount or 0) > 2 then
+            if (not elevMismatch) or (state.floorLockStallCount or 0) > 2 then
                 state.progressTimer -= deltaTime
                 if state.progressTimer <= 0 then
                     local fdx, fdz = transform.forward.x, transform.forward.z
