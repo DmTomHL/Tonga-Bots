@@ -395,13 +395,15 @@ function Rush.Update(bot, transform, deltaTime, alive)
         Stats.Add(d < 10 and "rushArmTicksUnder10" or d < 30 and "rushArmTicks10to30" or d < 60 and "rushArmTicks30to60"
             or d < 120 and "rushArmTicks60to120" or "rushArmTicksOver120")
     end
-    -- One soldier at the button: the bot doing it claims it (renewed every tick within 4 m); others guard while the
-    -- claimant is actively holding interact or unless a full metre closer than a fresh non-holding claimant.
+    -- One soldier at the button: the bot doing it claims it (renewed every tick within 4 m); others guard unless a full
+    -- metre closer than a fresh claimant, so two bots side by side don't keep swapping and restarting the hold.
+    -- (Not "yield to any claimant flagged holding": a claimant that stopped holding inside 4 m - fighting - kept
+    -- refreshing the claim with holding = true, and every attacker at the MCOM yielded to it; 15,590 yields and 1 arm try
+    -- in 7 min of Arctic Fjord Rush, against 314-1,150 yields and 1-2 arms a round on main.)
     if toArmOrDefuse then
         local claim = claims[target.key]
         local claimantAlive = claim ~= nil and Perception.Find(alive, claim.playerId) ~= nil
-        if claim and claim.playerId ~= bot.player.id and claimantAlive and Clock.now - claim.at < 0.5
-            and ((claim.holding and state.hold <= 0) or claim.distance <= d + 1) then
+        if claim and claim.playerId ~= bot.player.id and claimantAlive and Clock.now - claim.at < 0.5 and claim.distance <= d + 1 then
             toArmOrDefuse = false
             Stats.Add("mcomYields")
         elseif d < math.min(target.useRadius, 4) and onItsFloor then -- (a claim from 6.5 m made the rest wait on a bot still out of range)
