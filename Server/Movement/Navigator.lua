@@ -150,13 +150,104 @@ local function checkPath(bot, nav, feet)
 end
 
 -- A new path checked against the combat area (the navmesh runs past it): where it leaves, the spot is blocked for paths
--- for 5 min and the bot asks again; after AREA_REPLANS tries, or for a goal outside, the path is cut short of the line.
+-- for 5 min and the bot asks again; after AREA_REPLANS tries, for an in-bounds goal we search for an in-bounds lateral
+-- bypass waypoint around the concave boundary indentation before falling back to cutting the path short of the line.
 -- (Bounds alone only looks 8 m ahead, too late to stop a path that crosses.)
 local AREA_STEP = 5.0
 local AREA_RANGE = 400.0
 local AREA_BLOCK = 10.0
 local AREA_REPLANS = 3
 local AREA_MARGIN = 8.0 -- m: a path cut at the combat area ends this far short of the line
+local AREA_BYPASS_OFFSETS = { 25.0, 50.0, 85.0, 125.0 }
+local AREA_BYPASS_FRACS = { 0.35, 0.55, 0.15 }
+local AREA_BYPASS_TTL = 18.0 -- s max duration for a single lateral bypass leg
+local AREA_BYPASS_ARRIVE = 10.0 -- m arrival radius for a bypass waypoint
+local AREA_BYPASS_ARRIVE_MARGIN = 6.0 -- m extra clearance beyond AREA_BYPASS_ARRIVE so snap drift cannot complete on tick 1
+local AREA_BYPASS_MAX_SNAPS = 6 -- hard NavMesh:Snap cap per bypass search
+local AREA_BYPASS_MIN_DIST = 16.0 -- m min feet-to-goal distance, cut clearance, and snap drift
+local AREA_BYPASS_MIN_GOAL_DIST = 20.0 -- m min real-goal distance before triggering a lateral bypass
+local AREA_BYPASS_GOAL_CHANGE = 12.0 -- m goal shift that resets bypass state and retry counter
+local AREA_BYPASS_MIN_PROGRESS = 8.0 -- m min progress toward bypass before pastBypass can complete it
+local AREA_BYPASS_MIN_PROGRESS_FRAC = 0.4 -- fraction of initial bypass distance required for pastBypass
+local AREA_BYPASS_MAX_RETRIES = 2 -- max bypass retries per objective before falling back to line cut
+local AREA_BYPASS_COOLDOWN = 4.0 -- s cooldown between Bounds-escalated bypass searches
+local AREA_CUT_HOLD_TIME = 4.0 -- s window after an area cut where no-path steering will not sprint across OOB
+local AREA_CUT_STEP_AHEAD = 4.5 -- m look-ahead probe to block sprinting across a cut OOB border
+local AREA_CUT_BACK_STEP = 5.0 -- m step away from the cut border before escalating to bypass
+
+local function segmentInsideArea(a, b, team)
+    for k = 1, 3 do
+        local t = k * 0.25
+        local p = vector.create(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t)
+        if Game:IsOutsideCombatArea(p, team) then
+            return false
+        end
+    end
+    return true
+end
+
+-- Finds an in-bounds NavMesh bypass waypoint to route around a concave combat-area indentation between `feet` and `goal`.
+-- Cheap polygon checks filter OOB spots first; NavMesh:Snap is capped at AREA_BYPASS_MAX_SNAPS calls.
+local function findAreaBypass(nav, feet, goal, cutAt, team)
+    if not feet or not goal or not team or not NavMesh or not NavMesh.Snap then
+        return nil, nil
+    end
+    local dx, dz = goal.x - feet.x, goal.z - feet.z
+    local dist = math.sqrt(dx * dx + dz * dz)
+    if dist < AREA_BYPASS_MIN_DIST then
+        return nil, nil
+    end
+    local ux, uz = dx / dist, dz / dist
+    local lx, lz = -uz, ux
+    local prefSide = nav.areaBypassSide or ((math.random() < 0.5) and 1 or -1)
+    local midY = (feet.y + goal.y) * 0.5 + 1.0
+    local snaps = 0
+    -- (A point whose first leg leaves the area is no bypass: only such a candidate is returned, or the bot walks
+    -- toward it for up to 18 s and burns a retry.)
+    local bestPos, bestSide, bestScore, bestLeg1In = nil, prefSide, -1e9, false
+
+    for sideTry = 1, 2 do
+        local side = (sideTry == 1) and prefSide or -prefSide
+        for oi = 1, #AREA_BYPASS_OFFSETS do
+            local lat = AREA_BYPASS_OFFSETS[oi] * side
+            for fi = 1, #AREA_BYPASS_FRACS do
+                if snaps >= AREA_BYPASS_MAX_SNAPS then
+                    return bestLeg1In and bestPos or nil, bestSide
+                end
+                local frac = AREA_BYPASS_FRACS[fi]
+                local qx = feet.x + ux * (dist * frac) + lx * lat
+                local qz = feet.z + uz * (dist * frac) + lz * lat
+                local probe = vector.create(qx, midY, qz)
+                if not Game:IsOutsideCombatArea(probe, team) then
+                    -- Skip candidates right on top of the known cut point.
+                    if not cutAt or flatDistance(probe, cutAt) > AREA_BYPASS_MIN_DIST then
+                        snaps += 1
+                        local onMesh = NavMesh:Snap(probe)
+                        if onMesh and flatDistance(onMesh, probe) < AREA_BYPASS_MIN_DIST
+                            and flatDistance(feet, onMesh) >= AREA_BYPASS_ARRIVE + AREA_BYPASS_ARRIVE_MARGIN
+                            and not Game:IsOutsideCombatArea(onMesh, team)
+                            and not Water.IsDeep(onMesh) then
+                            local leg1In = segmentInsideArea(feet, onMesh, team)
+                            local leg2In = segmentInsideArea(onMesh, goal, team)
+                            local cutClear = cutAt and flatDistance(onMesh, cutAt) or 40.0
+                            local score = (leg1In and 60.0 or 0.0) + (leg2In and 80.0 or 0.0)
+                                + math.min(cutClear, 60.0) * 0.5 - math.abs(lat) * 0.25
+                                - flatDistance(onMesh, probe) * 1.2
+                            if score > bestScore then
+                                bestScore, bestPos, bestSide, bestLeg1In = score, onMesh, side, leg1In
+                            end
+                            if leg1In and leg2In then
+                                return bestPos, bestSide
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return bestLeg1In and bestPos or nil, bestSide
+end
+
 local function checkArea(bot, nav, feet)
     local team = bot.player.teamId
     local path = nav.path
@@ -183,13 +274,57 @@ local function checkArea(bot, nav, feet)
             local t = s / steps
             local at = vector.create(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t, from.z + (to.z - from.z) * t)
             if Game:IsOutsideCombatArea(at, team) then
-                local goalOutside = nav.goal ~= nil and Game:IsOutsideCombatArea(nav.goal, team)
+                local realGoal = nav.areaBypassFor or nav.goal
+                local goalOutside = realGoal ~= nil and Game:IsOutsideCombatArea(realGoal, team)
                 -- (The count is per goal: a goal that moved over GOAL_MOVED_REPATH m is a new one.)
                 local sameGoal = nav.areaGoal and nav.goal and flatDistance(nav.areaGoal, nav.goal) < 6.0
                 nav.areaReplans = sameGoal and (nav.areaReplans or 0) or 0
                 nav.areaGoal = nav.goal
+                if realGoal and nav.areaBypassGoal and flatDistance(nav.areaBypassGoal, realGoal) > AREA_BYPASS_GOAL_CHANGE then
+                    nav.areaBypassRetries = 0
+                    nav.areaBypassGoal = nil
+                end
                 if goalOutside or nav.areaReplans >= AREA_REPLANS then
-                    -- Cut at the last waypoint inside (none: no path - Bounds walks it back).
+                    -- Concave combat-area bypass: when the real objective is inside the combat area, try routing via
+                    -- a lateral in-bounds waypoint before truncating to a stub that stalls on Bounds.
+                    if not goalOutside and realGoal ~= nil and flatDistance(feet, realGoal) > AREA_BYPASS_MIN_GOAL_DIST then
+                        local retries = nav.areaBypassRetries or 0
+                        if nav.areaBypass then
+                            -- Active bypass leg also left the area: clear bypass state, flip side, and retry before giving up.
+                            nav.areaBypass = nil
+                            nav.areaBypassFor = nil
+                            nav.areaBypassStartDist = nil
+                            nav.areaBypassTimer = 0
+                            nav.areaBypassSide = -(nav.areaBypassSide or 1)
+                            retries += 1
+                            nav.areaBypassRetries = retries
+                            nav.areaBypassGoal = realGoal
+                        end
+                        if retries < AREA_BYPASS_MAX_RETRIES then
+                            local bypass, chosenSide = findAreaBypass(nav, feet, realGoal, at, team)
+                            if bypass then
+                                nav.areaBypass = bypass
+                                nav.areaBypassFor = realGoal
+                                nav.areaBypassGoal = realGoal
+                                nav.areaBypassStartDist = flatDistance(feet, bypass)
+                                nav.areaBypassTimer = AREA_BYPASS_TTL
+                                nav.areaBypassSide = chosenSide
+                                nav.areaReplans = 0
+                                nav.areaCutAt = nil
+                                nav.areaCutTimer = 0.0
+                                nav.areaCutStub = false
+                                nav.path = {}
+                                nav.retryTimer = 0.0
+                                nav.requestCooldown = 0.0
+                                nav.stuck = true
+                                Stats.Add("navAreaBypassStarted")
+                                Log.Limited("path area bypass", string.format("%s: concave combat area at [%.1f, %.1f] - bypassing via in-bounds [%.0f, %.0f] toward [%.0f, %.0f]",
+                                    bot.name, at.x, at.z, bypass.x, bypass.z, realGoal.x, realGoal.z))
+                                return
+                            end
+                        end
+                    end
+                    -- Cut at the last waypoint inside (none: no path - keep away from the OOB line instead of sprinting over it).
                     for j = #path, math.max(lastInside, nav.index - 1) + 1, -1 do
                         table.remove(path, j)
                     end
@@ -197,6 +332,9 @@ local function checkArea(bot, nav, feet)
                     while #path >= nav.index and flatDistance(path[#path], at) < AREA_MARGIN do
                         table.remove(path, #path)
                     end
+                    nav.areaCutAt = at
+                    nav.areaCutTimer = AREA_CUT_HOLD_TIME
+                    nav.areaCutStub = #path >= nav.index
                     Stats.Add("pathsCutAtArea")
                     Log.Limited("path area cut", string.format("%s: its path to [%.0f, %.0f] leaves the combat area at [%.1f, %.1f]%s - cut at the line (%d waypoint(s) left)",
                         bot.name, nav.goal and nav.goal.x or 0, nav.goal and nav.goal.z or 0, at.x, at.z,
@@ -352,6 +490,12 @@ end
 
 local GOAL_MOVED_REPATH = 6.0
 local WAYPOINT_REACH = 1.6
+local PATH_END_NEAR_DIST = 4.5 -- m goal distance below which end-of-path uses the longer retry cooldown
+local PATH_END_NEAR_RETRY = 1.25 -- s retry cooldown when reaching end of path near the goal
+local PATH_END_RETRY = 0.45 -- s retry cooldown when reaching end of a partial path farther from the goal
+
+-- Level generation incremented on Level:Loaded so per-bot level state (failedDoors, floorLock*, areaBypass*) resets cleanly.
+local levelGen = 0
 
 -- Per-bot navigation state.
 function Navigator.NewState()
@@ -371,14 +515,12 @@ function Navigator.NewState()
         laneIndex = 0,
         lanePath = nil,
         laneTarget = nil,
-        doorExit = nil,         -- walking out through a door: { door, point, timer, fromStuck } (Doors.FindExit)
-        doorExitCheck = 0.0,    -- next off-navmesh check while there is no path
+        doorExit = nil, -- walking out through a door: { door, point, timer, fromStuck } (Doors.FindExit)
+        doorExitCheck = 0.0, -- next off-navmesh check while there is no path
         doorExitWanted = false, -- long-stuck just now (Steering): look for a door within 6 m, with a path too
+        levelGen = levelGen,
     }
 end
-
--- Level generation incremented on Level:Loaded so per-bot level state (failedDoors, floorLock*) resets cleanly.
-local levelGen = 0
 
 local function clearLevelState(nav)
     nav.failedDoors = nil
@@ -387,6 +529,18 @@ local function clearLevelState(nav)
     nav.floorLockAnchor = nil
     nav.floorLockAt = nil
     nav.meshRecoverCooldown = 0
+    nav.areaBypass = nil
+    nav.areaBypassFor = nil
+    nav.areaBypassGoal = nil
+    nav.areaBypassStartDist = nil
+    nav.areaBypassTimer = 0
+    nav.areaBypassSide = nil
+    nav.areaBypassRetries = 0
+    nav.areaBypassWanted = false
+    nav.areaBypassCooldown = 0
+    nav.areaCutAt = nil
+    nav.areaCutTimer = 0
+    nav.areaCutStub = false
     nav.levelGen = levelGen
 end
 
@@ -716,9 +870,104 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     local feet = transform.trans
     -- A goal in or by the game's water, or one bots couldn't reach, onto ground toward the bot (Water.DryGoal).
     goal = Water.DryGoal(bot, feet, goal)
+    local team = bot.player and bot.player.teamId
+    local realGoal = goal
     nav.retryTimer -= deltaTime
     nav.requestCooldown -= deltaTime
     nav.meshRecoverCooldown = math.max(0, (nav.meshRecoverCooldown or 0) - deltaTime)
+    nav.areaCutTimer = math.max(0, (nav.areaCutTimer or 0) - deltaTime)
+
+    -- Reset per-objective bypass retries whenever the bot switches to a different objective, even if no bypass is active.
+    if nav.areaBypassGoal and flatDistance(realGoal, nav.areaBypassGoal) > AREA_BYPASS_GOAL_CHANGE then
+        nav.areaBypassRetries = 0
+        nav.areaBypassGoal = nil
+        nav.areaBypassCooldown = 0
+    end
+
+    -- Manage active concave combat-area bypass waypoint (routes around OOB indentations instead of stalling at the edge).
+    if nav.areaBypass then
+        nav.areaBypassTimer = (nav.areaBypassTimer or 0) - deltaTime
+        local goalChanged = not nav.areaBypassFor or flatDistance(realGoal, nav.areaBypassFor) > AREA_BYPASS_GOAL_CHANGE
+        local bypassDist = flatDistance(feet, nav.areaBypass)
+        local startDist = nav.areaBypassStartDist or bypassDist
+        local madeProgress = (startDist - bypassDist) >= math.min(AREA_BYPASS_MIN_PROGRESS, startDist * AREA_BYPASS_MIN_PROGRESS_FRAC)
+        local arrivedBypass = bypassDist < AREA_BYPASS_ARRIVE
+        local pastBypass = madeProgress
+            and flatDistance(feet, realGoal) < flatDistance(nav.areaBypass, realGoal)
+            and team ~= nil and segmentInsideArea(feet, realGoal, team)
+        if goalChanged or arrivedBypass or pastBypass or nav.areaBypassTimer <= 0 then
+            nav.areaBypass = nil
+            nav.areaBypassFor = nil
+            nav.areaBypassStartDist = nil
+            nav.areaBypassTimer = 0
+            if nav.request ~= 0 then
+                NavMesh:CancelPath(nav.request)
+                nav.request = 0
+            end
+            nav.path = {}
+            nav.requestCooldown = 0
+            nav.retryTimer = 0
+            if goalChanged then
+                nav.areaBypassRetries = 0
+                nav.areaBypassGoal = nil
+            elseif pastBypass then
+                nav.areaBypassRetries = 0
+                nav.areaBypassGoal = nil
+                nav.areaReplans = 0
+                Stats.Add("navAreaBypassDone")
+            elseif arrivedBypass then
+                -- (Reaching the bypass point says nothing about progress to the goal: keep the retry count, or the
+                -- bypass -> cross the line -> replan -> bypass loop never caps out for the same goal.)
+                nav.areaBypassGoal = realGoal
+                nav.areaReplans = 0
+                Stats.Add("navAreaBypassDone")
+            else
+                -- 18 s TTL expired without reaching or passing the bypass: count as a failed retry so unreachable goals cap out.
+                nav.areaBypassRetries = (nav.areaBypassRetries or 0) + 1
+                nav.areaBypassGoal = realGoal
+                nav.areaBypassSide = -(nav.areaBypassSide or 1)
+            end
+        end
+    end
+
+    -- Escalate repeated Bounds ahead-blocks, OOB ping-pong, or reaching a cut stub into a lateral in-bounds bypass.
+    if nav.areaBypassWanted then
+        nav.areaBypassWanted = false
+        local retries = nav.areaBypassRetries or 0
+        if team ~= nil and retries < AREA_BYPASS_MAX_RETRIES
+            and not Game:IsOutsideCombatArea(feet, team) and not Game:IsOutsideCombatArea(realGoal, team)
+            and flatDistance(feet, realGoal) > AREA_BYPASS_MIN_GOAL_DIST and Clock.now >= (nav.areaBypassCooldown or 0) then
+            nav.areaBypassCooldown = Clock.now + AREA_BYPASS_COOLDOWN
+            nav.areaBypassSide = -(nav.areaBypassSide or 1)
+            local bypass, chosenSide = findAreaBypass(nav, feet, realGoal, nav.areaCutAt, team)
+            if bypass then
+                if nav.request ~= 0 then
+                    NavMesh:CancelPath(nav.request)
+                    nav.request = 0
+                end
+                nav.areaBypass = bypass
+                nav.areaBypassFor = realGoal
+                nav.areaBypassGoal = realGoal
+                nav.areaBypassStartDist = flatDistance(feet, bypass)
+                nav.areaBypassTimer = AREA_BYPASS_TTL
+                nav.areaBypassSide = chosenSide
+                nav.areaBypassRetries = retries + 1
+                nav.areaReplans = 0
+                nav.areaCutAt = nil
+                nav.areaCutTimer = 0.0
+                nav.areaCutStub = false
+                nav.path = {}
+                nav.requestCooldown = 0.0
+                nav.retryTimer = 0.0
+                nav.stuck = true
+                Stats.Add("navAreaBypassStarted")
+            end
+        end
+    end
+
+    if nav.areaBypass then
+        goal = nav.areaBypass
+    end
 
     if nav.request ~= 0 then
         local state, waypoints = NavMesh:TakePath(nav.request)
@@ -821,6 +1070,32 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         if followDoorExit(bot, nav, transform, feet, deltaTime) then
             return
         end
+        -- After an area cut reduced the path to 0 waypoints, do not sprint blindly across the OOB line toward the goal
+        -- (caused repeated out-of-bounds ping-pong and Deserter deaths on concave Airborne boundaries).
+        if (nav.areaCutTimer or 0) > 0 and nav.areaCutAt ~= nil and team ~= nil and not Game:IsOutsideCombatArea(feet, team) then
+            local gdx, gdz = goal.x - feet.x, goal.z - feet.z
+            local gd = math.sqrt(gdx * gdx + gdz * gdz)
+            if gd > 0.5 then
+                local stepAhead = vector.create(feet.x + gdx / gd * AREA_CUT_STEP_AHEAD, feet.y, feet.z + gdz / gd * AREA_CUT_STEP_AHEAD)
+                if Game:IsOutsideCombatArea(stepAhead, team) then
+                    Stats.Add("navAreaCutNoSprint")
+                    local ax, az = feet.x - nav.areaCutAt.x, feet.z - nav.areaCutAt.z
+                    local ad = math.sqrt(ax * ax + az * az)
+                    if ad > 0.2 then
+                        local safeBack = vector.create(feet.x + ax / ad * AREA_CUT_BACK_STEP, feet.y, feet.z + az / ad * AREA_CUT_BACK_STEP)
+                        if not Game:IsOutsideCombatArea(safeBack, team) then
+                            bot.steer.steerGoalY = feet.y
+                            Steering.Steer(bot, transform, safeBack, deltaTime, false, false)
+                            nav.areaBypassWanted = true
+                            return
+                        end
+                    end
+                    Steering.Hold(bot)
+                    nav.areaBypassWanted = true
+                    return
+                end
+            end
+        end
         bot.steer.steerGoalY = goal.y
         Steering.Steer(bot, transform, goal, deltaTime, allowSprint, false)
         return
@@ -898,8 +1173,15 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
 
     local waypoint = nav.path[nav.index]
     if nav.index == #nav.path and flatDistance(waypoint, feet) < WAYPOINT_REACH and math.abs(waypoint.y - feet.y) <= 1.85 then
-        -- End of a (partial) path: straight for the goal, and a new path soon.
+        -- End of a (partial) path: straight for the goal, with a brief retry cooldown so bots already inside the
+        -- goal's arrival radius do not spam A* every tick. If this path was truncated at a concave OOB line,
+        -- request a lateral in-bounds bypass instead of walking straight into Bounds.
+        if nav.areaCutStub then
+            nav.areaCutStub = false
+            nav.areaBypassWanted = true
+        end
         nav.path = {}
+        nav.retryTimer = goalDistance < PATH_END_NEAR_DIST and PATH_END_NEAR_RETRY or PATH_END_RETRY
         nav.onStairs = false
         bot.steer.onStairs = false
         bot.steer.steerGoalY = goal.y
