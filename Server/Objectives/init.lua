@@ -266,12 +266,19 @@ function Objectives.Commit(bot, transform, deltaTime, alive)
             combat.lastSeenTimer = 0
         end
         local move, action = bot.move, bot.action
+        local forward, strafe, sprint, prone = move.forward, move.strafe, move.sprint, move.prone
+        local fire, zoom, reload, crouch = action.fire, action.zoom, action.reload, bot.wantCrouch
         move.forward, move.strafe, move.sprint, move.prone = 0, 0, false, false
         action.fire, action.zoom, action.reload = false, false, false
         bot.wantCrouch = false
         local taken = Airborne.Move(bot, transform, deltaTime, alive)
         if taken and enemy then
             Stats.Add("airborneCommitTicks")
+        elseif not taken then
+            -- (Not taken: the fight's input for this tick - reload, zoom, crouch - goes back.)
+            move.forward, move.strafe, move.sprint, move.prone = forward, strafe, sprint, prone
+            action.fire, action.zoom, action.reload = fire, zoom, reload
+            bot.wantCrouch = crouch
         end
         return taken
     end
@@ -285,7 +292,10 @@ function Objectives.Commit(bot, transform, deltaTime, alive)
     else
         combat.lastSeenTimer = 0 -- (holding interact or an armed own objective within 120 m: nothing is watched)
     end
+    -- Clear the fight's input for the MCOM task; put it back if the task doesn't take the bot.
     local move, action = bot.move, bot.action
+    local forward, strafe, sprint, prone = move.forward, move.strafe, move.sprint, move.prone
+    local fire, zoom, reload, crouch = action.fire, action.zoom, action.reload, bot.wantCrouch
     move.forward, move.strafe, move.sprint, move.prone = 0, 0, false, false
     action.fire, action.zoom, action.reload = false, false, false
     bot.wantCrouch = false
@@ -297,6 +307,11 @@ function Objectives.Commit(bot, transform, deltaTime, alive)
         end
     else
         taken = Rush.DefuseFirst(bot, transform, deltaTime, alive)
+    end
+    if not taken then
+        move.forward, move.strafe, move.sprint, move.prone = forward, strafe, sprint, prone
+        action.fire, action.zoom, action.reload = fire, zoom, reload
+        bot.wantCrouch = crouch
     end
     return taken
 end

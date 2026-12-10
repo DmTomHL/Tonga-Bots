@@ -143,8 +143,9 @@ function Sectors.UpdateRetreat(bot, transform, deltaTime)
     end
     local d = flat(o.retreatTo, feet)
     if d <= 8 then
-        o.retreatTo = nil
-        return false -- there (or still outside bounds: let Bounds.SteerBack / flag logic take over)
+        -- There (or still outside bounds: Bounds.SteerBack / flag logic take over). retreatTo is kept: clearing it
+        -- re-picked the flag (area checks, staging loop, navmesh snaps) every tick for every bot standing there.
+        return false
     end
     o.why = "the game's fall-back order"
     o.activity = string.format("retreating (%.0f m to go)", d)

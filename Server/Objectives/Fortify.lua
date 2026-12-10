@@ -284,7 +284,7 @@ local function stationsFor(team)
         if room and p and Points.Secured(p, team) and (Points.IsCapturable(p) or Points.IsStaging(p))
             and p.position and not Game:IsOutsideCombatArea(p.position, team)
             and (s.restriction == 0 or s.restriction == team) and piece.isValid and piece.isEnabled
-            and not piece.isConstructed and ((piece.reconstructionType or 0) == 0 or (s.emplacement and piece.reconstructionType == 1))
+            and not piece.isConstructed and ((piece.reconstructionType or 0) == 0 or ((s.fort or s.emplacement) and piece.reconstructionType == 1))
             and not ((piece.currentHealth or 0) > 0 and (piece.team or 0) ~= 0 and piece.team ~= team) and Build.ToolCanBuild(piece, team) then
             noteProgress(piece)
             if buildableNow(s) then
