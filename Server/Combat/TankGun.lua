@@ -40,7 +40,7 @@ end
 
 -- Health:WorldDamage (TONGA): a bot crew's shell going off on anything but a soldier - within HIT_RADIUS of its target a
 -- hit, else a miss, with how far off and how high / low. One per shot (a shell's blast damages several parts at once).
-function TankGun.OnWorldDamage(position, damage, giver, isExplosion)
+function TankGun.OnWorldDamage(position, damage, giver)
     Stats.Add("worldDamageEvents")
     if giver and giver.inVehicle then
         Stats.Add("worldDamageFromVehicles")
@@ -254,6 +254,37 @@ end
 
 TankGun.IsAAGun = isAAGun
 
+-- Pitch of world direction (ex, ey, ez) relative to the base transform (or hull forward vector if no full transform).
+-- Accounts for hull pitch along the aim azimuth (cos(relYaw)) AND hull roll (via transform.up) so aiming sideways
+-- or backward (e.g. rotated turret or Archer) on a slope stays accurate.
+local function hullRelativePitch(ex, ey, ez, eh, relYaw, forward, transform)
+    if transform and transform.up then
+        local up = transform.up
+        local dLen = math.sqrt(ex * ex + ey * ey + ez * ez)
+        if dLen > 1e-3 and up.y > 0.1 then
+            return math.asin(math.clamp((ex * up.x + ey * up.y + ez * up.z) / dLen, -1.0, 1.0))
+        end
+    end
+    local fLen = math.sqrt(forward.x * forward.x + forward.z * forward.z)
+    local hullPitch = fLen > 1e-3 and math.atan2(forward.y, fLen) or 0.0
+    return math.atan2(ey, eh) - hullPitch * math.cos(relYaw)
+end
+
+-- True when playerId currently occupies any seat of vehicle entity.
+local function vehicleHasPlayer(vehicle, playerId)
+    if not playerId or not vehicle or not vehicle.isValid then
+        return false
+    end
+    local count = vehicle.entryCount or 0
+    for seat = 0, count - 1 do
+        local p = vehicle:GetPlayerInEntry(seat)
+        if p and p.id == playerId then
+            return true
+        end
+    end
+    return false
+end
+
 -- True when `targetPos` lies within `maxYaw` and `[minPitch, maxPitch]` of the emplacement's fixed base `v.forward`.
 local function withinMountArc(v, me, targetPos, maxYaw, minPitch, maxPitch)
     local fwd = v.forward
@@ -266,15 +297,14 @@ local function withinMountArc(v, me, targetPos, maxYaw, minPitch, maxPitch)
     end
     local ex, ez = targetPos.x - me.x, targetPos.z - me.z
     local eh = math.max(math.sqrt(ex * ex + ez * ez), 0.5)
-    if maxYaw < math.pi - 0.01 then
-        local hullYaw = math.atan2(fwd.x, fwd.z)
-        local relYaw = wrapPi(math.atan2(ex, ez) - hullYaw)
-        if math.abs(relYaw) > maxYaw then
-            return false
-        end
+    local hullYaw = math.atan2(fwd.x, fwd.z)
+    local relYaw = wrapPi(math.atan2(ex, ez) - hullYaw)
+    if maxYaw < math.pi - 0.01 and math.abs(relYaw) > maxYaw then
+        return false
     end
-    local hullPitch = math.atan2(fwd.y, fLen)
-    local relPitch = math.atan2((targetPos.y + 1.0) - (me.y + EYE_HEIGHT), eh) - hullPitch
+    local ey = (targetPos.y + 1.0) - (me.y + EYE_HEIGHT)
+    local vt = v.entity and v.entity.isValid and v.entity.transform or nil
+    local relPitch = hullRelativePitch(ex, ey, ez, eh, relYaw, fwd, vt)
     return relPitch >= minPitch - 0.05 and relPitch <= maxPitch + 0.05
 end
 
@@ -300,36 +330,42 @@ function TankGun.Forget(bot)
     end
 end
 
--- The main gun's shell for this vehicle: { speed, gravity, read } (looked up again every 2 s until read).
+-- The main gun's shell for this vehicle: { speed, gravity, tier } (looked up again every 2 s until tier 3).
 local function readShell(bot, v, g, deltaTime)
     g.shellTimer = (g.shellTimer or 0) - deltaTime
     -- (Again every 2 s until the gun shows a barrel: a barrel can appear only after ~20 s, and until then the
     -- fastest explosive round may be another loadout's gun.)
     if g.shellVehicle ~= v.id then
-        g.shellVehicle, g.shellChecks, g.shell = v.id, 0, nil
+        g.shellVehicle, g.shell, g.shellTimer = v.id, nil, 0.0
     end
-    if (g.shell and g.shell.tier == 3) or g.shellTimer > 0 then
+    if g.shell and (g.shell.tier == 3 or g.shellTimer > 0) then
         return
     end
-    g.shellTimer, g.shellChecks = 2.0, g.shellChecks + 1
+    g.shellTimer = 2.0
+    if not (v.entity and v.entity.isValid) then
+        g.shell = g.shell or { speed = SHELL_SPEED, gravity = GRAVITY, tier = 0 }
+        return
+    end
     local best, bestTier, count = nil, -1, 0
     local raw = {}
     for _, gun in ipairs(v.entity:GetWeapons()) do
         count += 1
-        table.insert(raw, string.format("%.0f%s%s w%s t[%s] f[%s]", gun.speed, gun.explosive and "E" or "", gun.position and "B" or "",
+        table.insert(raw, string.format("%.0f%s%s w%s t[%s] f[%s]", gun.speed or 0, gun.explosive and "E" or "", gun.position and "B" or "",
             tostring(gun.hasWeapon), gun.rawTrans and string.format("%.1f %.1f %.1f", gun.rawTrans.x, gun.rawTrans.y, gun.rawTrans.z) or "-",
             gun.rawForward and string.format("%.2f %.2f %.2f", gun.rawForward.x, gun.rawForward.y, gun.rawForward.z) or "-"))
-        local shell = gun.explosive and gun.speed >= 140
-        local tier = shell and (gun.position and 3 or 2) or 1
-        if tier > bestTier or (tier == bestTier and gun.speed > best.speed) then
-            best, bestTier = gun, tier
+        if gun.speed and gun.speed >= 50 then
+            local shell = gun.explosive and gun.speed >= 140
+            local tier = shell and (gun.position and 3 or 2) or 1
+            if tier > bestTier or (tier == bestTier and gun.speed > best.speed) then
+                best, bestTier = gun, tier
+            end
         end
     end
     Log.Limited("tank guns", string.format("%s's %s at [%.1f, %.1f, %.1f], guns: %s", bot.name, (v.type or "?"):match("[^/]+$") or "?",
         v.position.x, v.position.y, v.position.z, table.concat(raw, " | ")))
     local before = g.shell
-    g.shell = best and { speed = best.speed, gravity = best.gravity, read = true, tier = bestTier }
-        or { speed = SHELL_SPEED, gravity = GRAVITY, read = false, tier = 0 }
+    g.shell = best and { speed = best.speed, gravity = best.gravity or GRAVITY, tier = bestTier }
+        or { speed = SHELL_SPEED, gravity = GRAVITY, tier = 0 }
     if before and before.tier == g.shell.tier and before.speed == g.shell.speed then
         return
     end
@@ -341,9 +377,12 @@ end
 -- A seat's own gun (vehicle:GetWeapons): the not-explosive one whose barrel is nearest the seat, else the first
 -- not-explosive one over 100 m/s - { speed, gravity }, or nil.
 function TankGun.SeatGun(entity, me)
+    if not (entity and entity.isValid) then
+        return nil
+    end
     local best, bestD, first = nil, 1e9, nil
     for _, gun in ipairs(entity:GetWeapons()) do
-        if not gun.explosive and gun.speed > 100 then
+        if not gun.explosive and gun.speed and gun.speed > 100 then
             first = first or gun
             if gun.position then
                 local d = vector.magnitude(gun.position - me)
@@ -450,7 +489,7 @@ local function pickTarget(bot, v, g, alive, me, mainGun, fixedMount)
             local isProne = CharacterPoseType ~= nil and entry.pose == CharacterPoseType.CharacterPoseType_Prone
             local isAttacker = g.attackerTimer > 0 and entry.id == g.attackerId
             -- Stationary HMGs do not spot silent prone soldiers beyond STATIONARY_PRONE_SPOT_RANGE.
-            local proneHidden = (not mainGun) and fixedMount and isProne and d > STATIONARY_PRONE_SPOT_RANGE and not isAttacker
+            local proneHidden = (not mainGun) and fixedMount and isProne and d > STATIONARY_PRONE_SPOT_RANGE and not isAttacker and not entry.firing
             if not proneHidden and d <= maxSoldierRange and (not fixedMount or withinMountArc(v, me, entry.position, maxYaw, minPitch, maxPitch)) then
                 table.insert(candidates, { id = entry.id, position = entry.position, vehicle = false, d = d, name = entry.player.name,
                     player = entry.player, pose = entry.pose })
@@ -462,14 +501,15 @@ local function pickTarget(bot, v, g, alive, me, mainGun, fixedMount)
             if other.id ~= v.id and other.armour and other.crewTeam ~= team and (other.crewTeam == 1 or other.crewTeam == 2) then
                 local d = flat(me, other.position)
                 if d <= ARMOUR_RANGE and (not fixedMount or withinMountArc(v, me, other.position, maxYaw, minPitch, maxPitch)) then
+                    local isAttacker = g.attackerTimer > 0 and vehicleHasPlayer(other.entity, g.attackerId)
                     table.insert(candidates, { id = "v" .. tostring(other.id), position = other.position, vehicle = true, d = d,
-                        name = (other.type or "?"):match("[^/]+$") or "?", vehicleId = other.id })
+                        name = (other.type or "?"):match("[^/]+$") or "?", vehicleId = other.id, isAttacker = isAttacker })
                 end
             end
         end
     end
     for _, c in ipairs(candidates) do
-        local attacker = g.attackerTimer > 0 and c.id == g.attackerId
+        local attacker = g.attackerTimer > 0 and (c.id == g.attackerId or c.isAttacker == true)
         local current = c.id == g.engagedId
         local keep = current and mainGun and Clock.now - g.targetSince < KEEP_TARGET
         local headStart = current and (mainGun and math.max(15, c.d * 0.3) or 15) or 0
@@ -506,10 +546,14 @@ local function readAAGun(bot, v, g, deltaTime)
     if g.aaGunVehicle ~= v.id then
         g.aaGunVehicle, g.aaGun, g.aaGunTimer = v.id, nil, 0.0
     end
-    if (g.aaGun and g.aaGun.tier == 3) or g.aaGunTimer > 0.0 then
+    if g.aaGun and (g.aaGun.tier == 3 or g.aaGunTimer > 0.0) then
         return
     end
     g.aaGunTimer = AA_GUN_REREAD
+    if not (v.entity and v.entity.isValid) then
+        g.aaGun = g.aaGun or { speed = AA_DEFAULT_SPEED, gravity = GRAVITY, tier = 0 }
+        return
+    end
     local best, bestTier = nil, -1
     for _, gun in ipairs(v.entity:GetWeapons()) do
         if gun.speed and gun.speed >= AA_MIN_GUN_SPEED then
@@ -520,8 +564,8 @@ local function readAAGun(bot, v, g, deltaTime)
         end
     end
     local before = g.aaGun
-    g.aaGun = best and { speed = best.speed, gravity = best.gravity or GRAVITY, read = true, tier = bestTier }
-        or { speed = AA_DEFAULT_SPEED, gravity = GRAVITY, read = false, tier = 0 }
+    g.aaGun = best and { speed = best.speed, gravity = best.gravity or GRAVITY, tier = bestTier }
+        or { speed = AA_DEFAULT_SPEED, gravity = GRAVITY, tier = 0 }
     if before and before.tier == g.aaGun.tier and before.speed == g.aaGun.speed then
         return
     end
@@ -620,7 +664,7 @@ end
 
 -- Anti-air tracking, 3D ballistic lead, and burst firing against enemy aircraft.
 -- Returns (handled, stopHull, target). When no aircraft is engageable, returns (false, false, nil) so ground combat runs.
-local function updateAntiAir(bot, v, g, deltaTime, me, seat, fixedMount, mMaxYaw, mMinPitch, mMaxPitch)
+local function updateAntiAir(bot, v, g, deltaTime, me, seat, fixedMount, mMaxYaw, mMinPitch, mMaxPitch, holdFire)
     readAAGun(bot, v, g, deltaTime)
     local team = bot.player.teamId
     local target = g.airTarget
@@ -683,6 +727,8 @@ local function updateAntiAir(bot, v, g, deltaTime, me, seat, fixedMount, mMaxYaw
         end
     end
     if not rawRel then
+        local baseT = (fixedMount and v.entity and v.entity.isValid and v.entity.transform) or seat
+            or (v.entity and v.entity.isValid and v.entity.transform) or nil
         local forward = (fixedMount and v.forward) or (seat and seat.forward) or v.forward
         local fLen = forward and math.sqrt(forward.x * forward.x + forward.z * forward.z) or 0.0
         if fLen < 1e-3 then
@@ -690,8 +736,9 @@ local function updateAntiAir(bot, v, g, deltaTime, me, seat, fixedMount, mMaxYaw
         end
         local ex, ez = aimAt.x - gunPos.x, aimAt.z - gunPos.z
         local eh = math.max(math.sqrt(ex * ex + ez * ez), 0.5)
+        local ey = aimAt.y - gunPos.y
         rawRel = wrapPi(math.atan2(ex, ez) - math.atan2(forward.x, forward.z))
-        rawPitch = math.atan2(aimAt.y - gunPos.y, eh) - math.atan2(forward.y, fLen)
+        rawPitch = hullRelativePitch(ex, ey, ez, eh, rawRel, forward, baseT)
     end
     local inArc = (mMaxYaw >= math.pi - 0.01 or math.abs(rawRel) <= mMaxYaw + 0.02)
         and rawPitch >= mMinPitch - AA_PITCH_MARGIN and rawPitch <= mMaxPitch + AA_PITCH_MARGIN
@@ -731,7 +778,7 @@ local function updateAntiAir(bot, v, g, deltaTime, me, seat, fixedMount, mMaxYaw
         end
     end
     local slewedOn = math.abs(wrapPi(wantYaw - g.yaw)) < AA_ON_AIM and math.abs(wantPitch - g.pitch) < AA_ON_AIM
-    if inArc and slewedOn and g.airReaction <= 0.0 and not g.airBlocked then
+    if not holdFire and inArc and slewedOn and g.airReaction <= 0.0 and not g.airBlocked then
         g.airBurstTimer = (g.airBurstTimer or 0.0) - deltaTime
         if g.airBurstTimer <= 0.0 then
             g.airBurstActive = not g.airBurstActive
@@ -744,7 +791,9 @@ local function updateAntiAir(bot, v, g, deltaTime, me, seat, fixedMount, mMaxYaw
         end
     else
         g.airBurstActive = false
-        Stats.Add(not inArc and "aaAirArcBlocked" or (g.airBlocked and "aaAirLineBlocked" or "aaAirSlewWaits"))
+        if not holdFire then
+            Stats.Add(not inArc and "aaAirArcBlocked" or (g.airBlocked and "aaAirLineBlocked" or "aaAirSlewWaits"))
+        end
     end
     return true, not fixedMount and target.d <= AA_HULL_STOP_RANGE, target
 end
@@ -785,7 +834,8 @@ end
 -- toward it, when the gun can't reach it in elevation), and target (the table, or nil).
 -- fixedMount: the seat is a stationary emplacement (MG / AA / AT gun post), not a vehicle seat. Its seat.forward IS the
 -- gun the bot is turning, so aiming relative to it feeds back on itself and jitters; aim relative to the fixed base instead.
-function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
+-- holdFire: optional; when true, aim/track normally and return stop, turn, target, but skip firing and shot bookkeeping.
+function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount, holdFire)
     local g = stateOf(bot)
     local mainGun = not gunner
     local seat = bot.player.seatTransform
@@ -824,7 +874,7 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
             end
         else
             local aaMaxYaw, aaMinPitch, aaMaxPitch = mountLimits(v.type)
-            local airHandled, airStop, airTarget = updateAntiAir(bot, v, g, deltaTime, me, seat, fixedMount, aaMaxYaw, aaMinPitch, aaMaxPitch)
+            local airHandled, airStop, airTarget = updateAntiAir(bot, v, g, deltaTime, me, seat, fixedMount, aaMaxYaw, aaMinPitch, aaMaxPitch, holdFire)
             if airHandled then
                 g.target = airTarget
                 return airStop, 0, airTarget
@@ -874,6 +924,8 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
         end
         -- The aim sent directly: hull-relative, 0 = the hull's front, yaw sign -1. On a vehicle seat the seat's forward is
         -- the hull's; on a fixed emplacement it's the moving gun, so use the base (v.forward), which doesn't turn with the aim.
+        local baseT = (fixedMount and v.entity and v.entity.isValid and v.entity.transform) or seat
+            or (v.entity and v.entity.isValid and v.entity.transform) or nil
         local forward = (fixedMount and v.forward) or (seat and seat.forward) or v.forward
         local length = math.sqrt(forward.x ^ 2 + forward.z ^ 2)
         if length < 1e-3 then
@@ -904,9 +956,8 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
         local eh = math.max(math.sqrt(ex * ex + ez * ez), 0.5)
         local ey = (aimAt.y + bodyY + 0.5 * g.seatGun.gravity * flight * flight) - (me.y + EYE_HEIGHT)
         local hullYaw = math.atan2(forward.x, forward.z)
-        local hullPitch = math.atan2(forward.y, math.max(length, 1e-3))
         local rawRel = wrapPi(math.atan2(ex, ez) - hullYaw)
-        local rawPitch = math.atan2(ey, eh) - hullPitch
+        local rawPitch = hullRelativePitch(ex, ey, ez, eh, rawRel, forward, baseT)
         local inArc = true
         local targetRel = rawRel
         local targetPitch = math.clamp(rawPitch, -1.2, 1.2)
@@ -972,7 +1023,7 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
         end
         local maxFireRange = fixedMount and STATIONARY_MG_RANGE or GUNNER_FIRE_RANGE
         local slewedOn = math.abs(wrapPi(wantYaw - g.yaw)) < GUNNER_ON_AIM and math.abs(aimedPitch - g.pitch) < GUNNER_ON_AIM
-        if inArc and slewedOn and targetDist < maxFireRange and g.reaction <= 0 and not g.lineBlocker then
+        if not holdFire and inArc and slewedOn and targetDist < maxFireRange and g.reaction <= 0 and not g.lineBlocker then
             -- Bursts of 2.2-3.4 s with pauses of 0.40-0.75 s.
             g.burstTimer = (g.burstTimer or 0.0) - deltaTime
             if g.burstTimer <= 0 then
@@ -1008,7 +1059,7 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
     if target and hullLength > 1e-3 then
         local tx, tz = target.position.x - v.position.x, target.position.z - v.position.z
         local distance = math.sqrt(tx * tx + tz * tz)
-        if distance < (target.vehicle and STOP_ARMOUR or STOP_SOLDIER) and distance > 1 then
+        if distance < (target.vehicle and STOP_ARMOUR or STOP_SOLDIER) and distance >= SHELL_MIN_RANGE then
             local fx, fz = hullForward.x / hullLength, hullForward.z / hullLength
             -- The gun's direction: the hull's front turned by where a fixed gun is mounted.
             local gunX, gunZ = fx, fz
@@ -1018,9 +1069,11 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
             end
             local yawError = math.atan2(gunX * (tz / distance) - gunZ * (tx / distance), gunX * (tx / distance) + gunZ * (tz / distance))
             g.hullYawError = yawError
-            local layHull = true
+            -- No shot at what it sees for 6 s (line of fire blocked, out of the gun's reach): drive on.
+            local drivingOn = g.fightBlocked > DRIVE_ON_AFTER
+            local layHull = not drivingOn
             -- A fixed gun spins the hull in place: rays to its four corners must be clear first, else keep driving.
-            if fixed and math.abs(yawError) > 0.3 then
+            if fixed and layHull and math.abs(yawError) > 0.3 then
                 local rightX, rightZ = fz, -fx
                 local centre = v.position + vector.create(0, 1, 0)
                 for corner = 0, 3 do
@@ -1035,19 +1088,20 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
                 end
             end
             -- A fixed gun off its target for 10 s in a row (no room to swing, or wedged): the crew gets out.
+            -- While driving on (shot blocked for > DRIVE_ON_AFTER s), don't count driving alignment toward bailout.
             if fixed then
-                g.fixedUnlaid = math.abs(g.hullYawError) > 0.26 and (g.fixedUnlaid or 0) + deltaTime or 0
-                if g.fixedUnlaid > 10 then
-                    g.fixedUnlaid = 0
-                    g.bailOut = true
-                    Stats.Add("fixedGunBailouts")
-                    Log.Limited("fixed gun bail", string.format("%s: fixed gun of %s not on a target for 10 s - getting out", bot.name,
-                        (v.type or "?"):match("[^/]+$") or "?"))
+                if drivingOn then
+                    g.fixedUnlaid = 0.0
+                else
+                    g.fixedUnlaid = math.abs(g.hullYawError) > 0.26 and (g.fixedUnlaid or 0) + deltaTime or 0
+                    if g.fixedUnlaid > 10 then
+                        g.fixedUnlaid = 0
+                        g.bailOut = true
+                        Stats.Add("fixedGunBailouts")
+                        Log.Limited("fixed gun bail", string.format("%s: fixed gun of %s not on a target for 10 s - getting out", bot.name,
+                            (v.type or "?"):match("[^/]+$") or "?"))
+                    end
                 end
-            end
-            -- No shot at what it sees for 6 s (line of fire blocked, out of the gun's reach): a turret drives on.
-            if not fixed and g.fightBlocked > DRIVE_ON_AFTER then
-                layHull = false
             end
             if layHull then
                 stop = true
@@ -1066,7 +1120,11 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
                     target.name, target.vehicle and " (armour)" or "", distance))
             end
             g.engagedId = target.id
+        else
+            g.fixedUnlaid = 0.0
         end
+    else
+        g.fixedUnlaid = 0.0
     end
 
     -- Where the aim has to be: the target's bearing and the shell's drop, relative to the hull. No target: back to the
@@ -1092,13 +1150,14 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
 
         local tx, tz = target.position.x - v.position.x, target.position.z - v.position.z
         horizontal = math.max(math.sqrt(tx * tx + tz * tz), 0.5)
-        local flight = horizontal / g.shell.speed
+        local flight = horizontal / math.max(g.shell.speed, 50)
         local lead = (g.mainLeadVel or vector.create(0, 0, 0)) * flight
         -- A soldier past 35 m: aim 0.55 m up (lower torso), so a slightly high shell lands near the feet instead of
         -- passing over.
         local bodyH = target.vehicle and 1.4 or (horizontal > 35.0 and 0.55 or 0.95)
         local aimY = target.position.y + bodyH + 0.5 * g.shell.gravity * flight * flight
-        local point = vector.create(target.position.x + lead.x, aimY, target.position.z + lead.z)
+        local leadPoint = vector.create(target.position.x + lead.x, aimY, target.position.z + lead.z)
+        local point = leadPoint
         local gunHeight = fixedMount and TOWABLE_GUN_HEIGHT or GUN_HEIGHT
         -- The native aim is from the seat; shift the point by the gun's offset (gunHeight up the hull) so the angle is the gun's.
         if seat then
@@ -1114,10 +1173,14 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
         if yaw then
             wantYaw, wantPitch = wrapPi(yaw), pitch
         elseif hullLength > 1e-3 then
+            local ltx, ltz = leadPoint.x - v.position.x, leadPoint.z - v.position.z
+            local leadHoriz = math.max(math.sqrt(ltx * ltx + ltz * ltz), 0.5)
+            local lty = leadPoint.y - (v.position.y + gunHeight)
             local hullYaw = math.atan2(hullForward.x, hullForward.z)
-            local hullPitch = math.atan2(hullForward.y, hullLength)
-            wantYaw = -wrapPi(math.atan2(tx, tz) - hullYaw - fixedRel)
-            wantPitch = math.atan2(aimY - (v.position.y + gunHeight), horizontal) - hullPitch
+            local relYaw = wrapPi(math.atan2(ltx, ltz) - hullYaw)
+            local hullT = v.entity and v.entity.isValid and v.entity.transform or nil
+            wantYaw = -wrapPi(relYaw - fixedRel)
+            wantPitch = hullRelativePitch(ltx, lty, ltz, leadHoriz, relYaw, hullForward, hullT)
         end
         -- (0.03 rad past the limit still counts: the gun at its stop is that close.)
         local effMinPitch = fixedMount and mMinPitch or MIN_PITCH
@@ -1141,7 +1204,8 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
     g.yaw = wrapPi(g.yaw + math.clamp(wrapPi(wantYaw - g.yaw), -YAW_RATE * deltaTime, YAW_RATE * deltaTime))
     g.pitch += math.clamp(wantPitch - g.pitch, -PITCH_RATE * deltaTime, PITCH_RATE * deltaTime)
     if aimGun then
-        bot.input:SetVehicleAim(g.yaw < 0 and g.yaw + TWO_PI or g.yaw, g.pitch)
+        g.sentYaw, g.sentPitch = g.yaw < 0 and g.yaw + TWO_PI or g.yaw, g.pitch
+        bot.input:SetVehicleAim(g.sentYaw, g.sentPitch)
     end
     local onAim = target ~= nil and aimGun and reachable and math.abs(wrapPi(wantYaw - g.yaw)) < ON_AIM
         and math.abs(wantPitch - g.pitch) < ON_AIM
@@ -1160,7 +1224,7 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
         laid = math.abs(g.hullYawError) < 0.05
     end
     local gunHeight = fixedMount and TOWABLE_GUN_HEIGHT or GUN_HEIGHT
-    if laid and aimGun and horizontal >= 8 then
+    if not holdFire and laid and aimGun and horizontal >= 8 then
         local ex, ez = (target.position.x - v.position.x) / horizontal, (target.position.z - v.position.z) / horizontal
         local out = math.min(4.0, horizontal * 0.4)
         local from = vector.create(v.position.x + ex * out, v.position.y + gunHeight, v.position.z + ez * out)
@@ -1176,10 +1240,10 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
     end
     -- A teammate near the shell's line or landing spot holds the shot (not counted toward driving on).
     local teamHold = nil
-    if laid and g.fireTimer <= 0 and horizontal < SHELL_MIN_RANGE then
+    if not holdFire and laid and g.fireTimer <= 0 and horizontal < SHELL_MIN_RANGE then
         teamHold = "its own crew (the target is too close for a shell)"
         Stats.Add("tankTooCloseHolds")
-    elseif laid and g.fireTimer <= 0 then
+    elseif not holdFire and laid and g.fireTimer <= 0 then
         local gun = v.position + vector.create(0, gunHeight, 0)
         teamHold = teamNearBlast(bot, target.position, alive)
             or teamInLine(bot, v, gun, target.position + vector.create(0, target.vehicle and 1.4 or 1.0, 0), alive, SHELL_LINE_RADIUS)
@@ -1191,28 +1255,29 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount)
         Log.Limited("tank team hold", string.format("%s holds the main gun on %s (%.0f m) - %s", bot.name, target.name, horizontal,
             horizontal < SHELL_MIN_RANGE and teamHold or (teamHold .. " near the line or the blast")))
     end
-    -- No shot possible (out of reach, or on aim but the line blocked): counted toward driving on.
-    do
-        local lineBlocked = not fixed and g.onAim > SETTLE and not laid
+    -- No shot possible (out of reach, too close for a shell, or on aim but the line blocked): counted toward driving on.
+    if not holdFire then
+        local tooClose = horizontal < SHELL_MIN_RANGE
+        local lineBlocked = g.onAim > SETTLE and not laid
         local before = g.fightBlocked
-        if g.pitchBlocked or lineBlocked then
+        if g.pitchBlocked or lineBlocked or tooClose then
             g.fightBlocked += deltaTime
-        elseif laid then
+        elseif laid and not teamHold then
             g.fightBlocked = 0.0
         end
         if before <= DRIVE_ON_AFTER and g.fightBlocked > DRIVE_ON_AFTER then
             Stats.Add("tankDriveOns")
             Log.Limited("tank drive on", string.format("%s: no main-gun shot at %s (%.0f m) for 6 s (%s) - driving on", bot.name, target.name,
-                horizontal, g.pitchBlocked and "beyond the gun's elevation" or "line of fire blocked"))
+                horizontal, tooClose and "target within minimum shell range" or g.pitchBlocked and "beyond the gun's elevation" or "line of fire blocked"))
         end
     end
-    if laid and g.fireTimer <= 0 and not teamHold then
+    if not holdFire and laid and g.fireTimer <= 0 and not teamHold then
         bot.action.fire = true
         g.fireTimer = 2.0 + math.random()
         shots[bot.player.id] = { at = Clock.now, target = target.position, d = target.d, name = target.name, vehicle = target.vehicle,
             shooter = bot.name, from = v.position }
         if target.vehicle then
-            ArmourHits.NoteShot(bot, "tank shell", target.name)
+            ArmourHits.NoteShot(bot, "tank shell")
         else
             -- The shell's own explosion does the damage; a round landing nearby suppresses a bot.
             local victim = getBot and target.player and getBot(target.player)

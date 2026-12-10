@@ -20,7 +20,8 @@ local REPAIR_STOP_FRAC = 0.98      -- stop once back near full health
 local REPAIR_STALL_TIME = 8.0 -- s with no HP rise -> stop (covers 5.5-6.5 s heavy tank repair ring)
 local REPAIR_STOP_SPEED = 0.15 -- m/s max ground hull speed before starting self-repair hold
 local REPAIR_ROLL_ABORT_SPEED = 0.8 -- m/s ground hull speed during repair that indicates slope roll and aborts
-local REPAIR_BRAKE_MIN_SPEED = 0.15 -- m/s along-hull speed threshold for active counter-throttle braking before repair
+local REPAIR_BRAKE_DEADBAND = 0.55 -- m/s along-hull deadband: below this hold neutral so 4 Hz lag never rocks the hull
+local REPAIR_BRAKE_MAX_THROTTLE = 0.55 -- max gentle proportional counter-throttle when braking to self-repair
 local REPAIR_BRAKE_MAX = 2.5 -- s max wait for ground hull to halt before deferring self-repair
 local REPAIR_MAX_DUR = 18.0        -- hard safety cap per repair hold
 local GROUND_SAFE_WAIT = 3.0       -- s since last hit before halting ground armour to repair
@@ -56,20 +57,62 @@ function VehicleRepair.Reset()
     tracked = {}
 end
 
-function VehicleRepair.IsRepairing(vehicleId)
-    local s = vehicleId and tracked[vehicleId] or nil
-    return s ~= nil and (s.repairing == true or (s.brakeWait or 0.0) > 0.0)
-end
-
 local function readHealth(entity)
     if not entity or not entity.isValid then
         return nil, nil, nil
     end
     local hp, max = entity.health, entity.maxHealth
-    if hp and max and max > 0 then
+    if hp and hp > 0 and max and max > 0 then
         return hp, max, hp / max
     end
     return nil, nil, nil
+end
+
+local function isActiveRepairState(s, now)
+    if not s then
+        return false
+    end
+    if not (s.repairing == true or (s.brakeWait or 0.0) > 0.0) then
+        return false
+    end
+    if s.lastTickAt ~= nil and now - s.lastTickAt > 1.0 then
+        return false
+    end
+    return true
+end
+
+function VehicleRepair.IsRepairing(vehicleId)
+    local s = vehicleId and tracked[vehicleId] or nil
+    return isActiveRepairState(s, Clock.now)
+end
+
+-- True while self-repair or pre-repair braking is active (or immediately due on this tick),
+-- so TankGun keeps tracking without firing phantom shots that UpdateGround would immediately clear.
+-- Returns false when `hullTurnNeeded` is true unless self-repair is already active, breaking fixed-gun deadlocks.
+function VehicleRepair.WantsHoldFire(vehicleId, hullTurnNeeded)
+    local s = vehicleId and tracked[vehicleId] or nil
+    if not s then
+        return false
+    end
+    local now = Clock.now
+    if isActiveRepairState(s, now) then
+        if hullTurnNeeded and not s.repairing then
+            return false
+        end
+        return true
+    end
+    if hullTurnNeeded then
+        return false
+    end
+    local hp, _, frac = readHealth(s.entity)
+    if not hp or frac >= REPAIR_START_FRAC then
+        return false
+    end
+    return s.counterStartedAt == nil
+        and now >= s.repairCooldownUntil
+        and now - s.lastHitAt >= GROUND_SAFE_WAIT
+        and now - (s.counterEndedAt or -1e9) >= COUNTER_REPAIR_GAP
+        and not (s.repairCapHp and hp >= s.repairCapHp - CAP_DROP_MARGIN)
 end
 
 local function hasRearRetreatRoom(v)
@@ -112,6 +155,12 @@ local function getOrCreate(id, entity, hp)
             repairCooldownUntil = 0.0,
             repairCapHp = nil,
             brakeWait = 0.0,
+            driverId = nil,
+            lastTickAt = nil,
+            prevPos = nil,
+            prevPosAt = nil,
+            liveVx = nil,
+            liveVz = nil,
             retreatElapsed = 0.0,
             retreatCooldown = 0.0,
             lastSeenAt = Clock.now,
@@ -193,7 +242,7 @@ end
 
 -- Drives a short countermeasure pulse: EIAFireCountermeasure + gadget1 (and gadget2 for ground armour only; planes
 -- never press gadget2 because Pacific fighters carry bombs on gadget2).
-local function tickCountermeasure(bot, s, triggerNow, hp, maxHp, statPrefix, label, allowGadget2)
+local function tickCountermeasure(bot, s, triggerNow, hp, maxHp, statPrefix, label, allowGadget2, suppressOutputs)
     local now = Clock.now
     -- (Never during a repair hold: the pulse's EIAFireCountermeasure is the hold's key.)
     if not s.counterStartedAt and not s.repairing and triggerNow and now >= s.counterCooldownUntil then
@@ -207,10 +256,12 @@ local function tickCountermeasure(bot, s, triggerNow, hp, maxHp, statPrefix, lab
     if s.counterStartedAt then
         local elapsed = now - s.counterStartedAt
         if elapsed <= COUNTER_PULSE_DUR then
-            bot.action.countermeasure = true
-            bot.action.gadget1 = true
+            if not suppressOutputs then
+                bot.action.countermeasure = true
+                bot.action.gadget1 = true
+            end
         elseif allowGadget2 and elapsed <= COUNTER_PULSE_DUR * 2.0 + 0.08 then
-            if elapsed >= COUNTER_PULSE_DUR + 0.08 then
+            if not suppressOutputs and elapsed >= COUNTER_PULSE_DUR + 0.08 then
                 bot.action.gadget2 = true
             end
         else
@@ -227,6 +278,54 @@ local function tickCountermeasure(bot, s, triggerNow, hp, maxHp, statPrefix, lab
     end
 end
 
+-- Cancels a stale repair/brake state when the driver changed or repair stopped ticking (e.g. driver exited/died
+-- or an amphibious tank re-entered water), without recording a false stall or locking repairCapHp.
+local function clearStaleRepair(s, driverId, now)
+    if (s.repairing or (s.brakeWait or 0.0) > 0.0)
+        and ((s.driverId ~= nil and s.driverId ~= driverId) or (s.lastTickAt ~= nil and now - s.lastTickAt > 1.0)) then
+        s.repairing = false
+        s.brakeWait = 0.0
+        s.repairPeakSpeed = 0.0
+        s.driverId = nil
+        s.lastTickAt = nil
+    end
+end
+
+-- Measures low-lag horizontal velocity from the live entity transform (falls back to Vehicles' 4 Hz EMA velocity).
+local function sampleLiveVelocity(s, v, now)
+    local transform = v.entity and v.entity.isValid and v.entity.transform or nil
+    local pos = transform and transform.trans or nil
+    if pos then
+        if s.prevPos and s.prevPosAt then
+            local dt = now - s.prevPosAt
+            if dt >= 0.02 and dt <= 0.5 then
+                local vx = (pos.x - s.prevPos.x) / dt
+                local vz = (pos.z - s.prevPos.z) / dt
+                if vx * vx + vz * vz < 900.0 then
+                    local alpha = math.min(1.0, dt * 10.0)
+                    s.liveVx = (s.liveVx or vx) + (vx - (s.liveVx or vx)) * alpha
+                    s.liveVz = (s.liveVz or vz) + (vz - (s.liveVz or vz)) * alpha
+                end
+                s.prevPos = pos
+                s.prevPosAt = now
+            elseif dt > 0.5 then
+                s.prevPos = pos
+                s.prevPosAt = now
+                s.liveVx = v.velocityX or 0.0
+                s.liveVz = v.velocityZ or 0.0
+            end
+        else
+            s.prevPos = pos
+            s.prevPosAt = now
+            s.liveVx = v.velocityX or 0.0
+            s.liveVz = v.velocityZ or 0.0
+        end
+    end
+    local vx = s.liveVx ~= nil and s.liveVx or (v.velocityX or 0.0)
+    local vz = s.liveVz ~= nil and s.liveVz or (v.velocityZ or 0.0)
+    return vx, vz, math.sqrt(vx * vx + vz * vz)
+end
+
 -- Ends an active self-repair hold, counting real HP gained and setting the appropriate cooldown / attrition cap.
 local function finishRepair(bot, s, hp, maxHp, reason, detail, statPrefix, label, speed)
     local healed = math.max(0.0, math.max(hp, s.repairBestHp) - s.repairStartHp)
@@ -235,6 +334,8 @@ local function finishRepair(bot, s, hp, maxHp, reason, detail, statPrefix, label
     local afterCounter = s.counterEndedAt and string.format("%.1fs", Clock.now - s.counterEndedAt) or "none"
     s.repairing = false
     s.repairPeakSpeed = 0.0
+    s.driverId = nil
+    s.lastTickAt = nil
     if healed >= 1.0 then
         Stats.Add(statPrefix .. "RepairsDone")
         Stats.Add(statPrefix .. "RepairHpHealed", math.floor(healed + 0.5))
@@ -266,7 +367,11 @@ end
 -- Runs the real-health hold-to-self-repair state machine. Returns true while actively holding self-repair.
 local function tickSelfRepair(bot, s, hp, maxHp, frac, canRepair, abortWhy, safeWait, statPrefix, label, speed, checkRoll)
     local now = Clock.now
+    local driverId = bot.player and bot.player.id or bot.name
+    clearStaleRepair(s, driverId, now)
     if s.repairing then
+        s.driverId = driverId
+        s.lastTickAt = now
         if speed and speed > (s.repairPeakSpeed or 0.0) then
             s.repairPeakSpeed = speed
         end
@@ -307,6 +412,8 @@ local function tickSelfRepair(bot, s, hp, maxHp, frac, canRepair, abortWhy, safe
         return false
     end
     s.repairing = true
+    s.driverId = driverId
+    s.lastTickAt = now
     s.repairStartedAt = now
     s.repairStartHp = hp
     s.repairBestHp = hp
@@ -341,6 +448,9 @@ function VehicleRepair.UpdateGround(bot, v, d, deltaTime, hullTurnNeeded, outsid
         s.entity = v.entity
         s.lastSeenAt = Clock.now
     end
+    local now = Clock.now
+    local driverId = bot.player and bot.player.id or bot.name
+    clearStaleRepair(s, driverId, now)
     syncHealth(s, hp)
 
     local shortType = d.typeName or s.shortType
@@ -348,11 +458,11 @@ function VehicleRepair.UpdateGround(bot, v, d, deltaTime, hullTurnNeeded, outsid
         shortType = (v.type or "?"):match("[^/]+$") or "?"
         s.shortType = shortType
     end
-    local sinceHit = Clock.now - s.lastHitAt
+    local sinceHit = now - s.lastHitAt
     local underFire = sinceHit < COUNTER_HIT_WINDOW
     tickCountermeasure(bot, s, underFire and frac < GROUND_COUNTER_FRAC, hp, maxHp, "veh", shortType, true)
 
-    local speed = math.sqrt((v.velocityX or 0.0) ^ 2 + (v.velocityZ or 0.0) ^ 2)
+    local vx, vz, speed = sampleLiveVelocity(s, v, now)
 
     -- Critically damaged under fire (0.4-3.0 s since hit, clear rear room): back up briefly into smoke / behind crest.
     if not outsideBounds and frac < GROUND_CRIT_FRAC and sinceHit >= 0.4 and sinceHit < 3.0 and (s.retreatCooldown or 0) <= Clock.now then
@@ -394,18 +504,26 @@ function VehicleRepair.UpdateGround(bot, v, d, deltaTime, hullTurnNeeded, outsid
         and Clock.now - s.lastHitAt >= GROUND_SAFE_WAIT
         and Clock.now - (s.counterEndedAt or -1e9) >= COUNTER_REPAIR_GAP
         and not (s.repairCapHp and hp >= s.repairCapHp - CAP_DROP_MARGIN)
+    -- Transition tick where TankGun just fired (e.g. hullTurnNeeded just cleared): let the shell fire cleanly
+    -- for 1 tick without clearing bot.action.fire or setting a cooldown; WantsHoldFire holds fire on the next tick.
+    if eligibleToStart and (s.brakeWait or 0.0) <= 0.0 and bot.action.fire then
+        return false
+    end
     if eligibleToStart and speed > REPAIR_STOP_SPEED then
         s.brakeWait = (s.brakeWait or 0.0) + deltaTime
         if s.brakeWait <= REPAIR_BRAKE_MAX then
+            s.driverId = driverId
+            s.lastTickAt = now
             local brakeForward = 0.0
-            if v.forward then
-                local fl = math.sqrt(v.forward.x * v.forward.x + v.forward.z * v.forward.z)
+            local fwd = (v.entity and v.entity.isValid and v.entity.transform and v.entity.transform.forward) or v.forward
+            if fwd then
+                local fl = math.sqrt(fwd.x * fwd.x + fwd.z * fwd.z)
                 if fl > 1e-3 then
-                    local along = ((v.velocityX or 0.0) * v.forward.x + (v.velocityZ or 0.0) * v.forward.z) / fl
-                    if along > REPAIR_BRAKE_MIN_SPEED then
-                        brakeForward = -1.0
-                    elseif along < -REPAIR_BRAKE_MIN_SPEED then
-                        brakeForward = 1.0
+                    local along = (vx * fwd.x + vz * fwd.z) / fl
+                    local absAlong = math.abs(along)
+                    if absAlong > REPAIR_BRAKE_DEADBAND then
+                        local mag = math.clamp((absAlong - REPAIR_BRAKE_DEADBAND) / 3.5, 0.12, REPAIR_BRAKE_MAX_THROTTLE)
+                        brakeForward = along > 0 and -mag or mag
                     end
                 end
             end
@@ -419,7 +537,9 @@ function VehicleRepair.UpdateGround(bot, v, d, deltaTime, hullTurnNeeded, outsid
             return true
         end
         s.brakeWait = 0.0
-        s.repairCooldownUntil = Clock.now + REPAIR_ABORT_CD
+        s.driverId = nil
+        s.lastTickAt = nil
+        s.repairCooldownUntil = now + REPAIR_ABORT_CD
         Stats.Add("vehRepairBrakeTimeouts")
         Log.Limited("veh repair brake", string.format("vehicle repair: %s's %s could not brake below %.2f m/s in %.1f s (speed %.2f m/s) - deferred",
             bot.name, shortType, REPAIR_STOP_SPEED, REPAIR_BRAKE_MAX, speed))
@@ -441,7 +561,7 @@ function VehicleRepair.UpdateGround(bot, v, d, deltaTime, hullTurnNeeded, outsid
 end
 
 -- Plane defensive quick-repair / smoke pulse & in-flight self-repair during safe cruise (never during dive/fire/bomb/pull-up).
-function VehicleRepair.UpdatePlane(bot, f, deltaTime, safeCruise)
+function VehicleRepair.UpdatePlane(bot, f, safeCruise)
     maybePrune()
     if not f or not f.vehicle or not f.vehicle.isValid then
         return false
@@ -464,13 +584,17 @@ function VehicleRepair.UpdatePlane(bot, f, deltaTime, safeCruise)
         s.entity = f.vehicle
         s.lastSeenAt = Clock.now
     end
+    local now = Clock.now
+    local driverId = bot.player and bot.player.id or bot.name
+    clearStaleRepair(s, driverId, now)
     syncHealth(s, hp)
 
     local shortType = f.short or "plane"
-    local sinceHit = Clock.now - s.lastHitAt
+    local sinceHit = now - s.lastHitAt
     local underFire = sinceHit < COUNTER_HIT_WINDOW
-    if safeCruise and not f.press then
-        tickCountermeasure(bot, s, underFire and frac < PLANE_COUNTER_FRAC, hp, maxHp, "plane", shortType, false)
+    -- Trigger new pulses only in safeCruise, but always tick/close an in-progress pulse even if safeCruise turns false.
+    if safeCruise or s.counterStartedAt ~= nil then
+        tickCountermeasure(bot, s, safeCruise and underFire and frac < PLANE_COUNTER_FRAC, hp, maxHp, "plane", shortType, false, not safeCruise)
     end
 
     local abortWhy = (not safeCruise) and "unsafeCruise"
