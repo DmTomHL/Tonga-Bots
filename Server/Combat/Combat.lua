@@ -494,7 +494,7 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
     if Grenades.Update(bot, soldier, me, deltaTime) then
         return "hold"
     end
-    -- Decay combat timers, consume damage hits, and refresh targeting first so interact holds (Outpost / Rush),
+    -- Decay combat timers, consume damage hits, and refresh targeting first so interact holds (rush.hold),
     -- gear actions and AntiTank always see fresh enemy visibility, suppression and hits.
     combat.suppression = math.max(0, combat.suppression - 0.35 * deltaTime)
     combat.attackerTimer -= deltaTime
@@ -504,8 +504,8 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
     local target = Targeting.Update(bot, combat, deltaTime, alive, me, objective)
     local visible = target ~= nil and combat.targetVisible == true
     checkHumanHit(bot, combat, alive, me, target, visible)
-    -- Active objective interact holds (Rush/Frontlines arm or defuse, Airborne bomb/defuse, Outpost) go on before
-    -- gear, anti-tank or revives (dropping interact restarts the timer), with fresh enemy visibility.
+    -- An active objective interact hold (isHoldingInteract: rush.hold, i.e. arming or defusing through Rush.lua; not
+    -- Outpost's outpostHold) goes on before gear, anti-tank or revives (dropping interact restarts the timer).
     local commitChecked = false
     if isHoldingInteract(bot) then
         commitChecked = true
@@ -547,7 +547,10 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
     combat.crouchHold = 0
     combat.crouchRest = 0
     combat.closingIn = false
-    Rush.StopPushing(bot) -- (no enemy in view: the walking path takes over)
+    -- (No enemy in view: the walking path takes over - except on the way to unreached cover, kept below.)
+    if not (bot.cover.active and bot.cover.stay <= 0) then
+        Rush.StopPushing(bot)
+    end
     combat.flagPush = false
     if owner.revive() then
         return "owned", "revive"
@@ -576,17 +579,30 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
         return "hold"
     end
     -- In cover and ducked out of sight: stay behind it and peek again, rather than edge out like the watch below.
-    -- Drop unreached cover (stay <= 0) when the target disappears so it doesn't pull the bot back in the next fight.
+    -- Unreached cover: keep walking to it while its timer runs - a cover spot blocks the enemy's view, so the enemy is
+    -- usually lost just before the bot gets there; arriving there counts as reaching it.
     local cover = bot.cover
-    if cover.active then
-        if cover.stay > 0 then
-            if Cover.HoldHidden(bot, combat, transform, me, deltaTime) then
-                return "hold"
-            end
-            cover.active, cover.cooldown = false, 6.0
+    if cover.active and cover.stay <= 0 then
+        cover.timer -= deltaTime
+        local toSpot = math.sqrt((cover.spot.x - me.feet.x) ^ 2 + (cover.spot.z - me.feet.z) ^ 2)
+        if toSpot <= 0.8 then
+            Rush.StopPushing(bot)
+            Stats.Add("coverReached")
+            cover.stay = deltaTime
+        elseif cover.timer > 0 then
+            Rush.PushTo(bot, transform, cover.spot, deltaTime)
+            return "hold"
         else
+            Rush.StopPushing(bot)
+            Stats.Add("coverTimeouts")
             cover.active = false
         end
+    end
+    if cover.active then
+        if Cover.HoldHidden(bot, combat, transform, me, deltaTime) then
+            return "hold"
+        end
+        cover.active, cover.cooldown = false, 6.0
     end
     if combat.lastSeenTimer > 0 and combat.lastSeen and watchLastSeen(bot, combat, soldier, me, alive, deltaTime) then
         return "hold"
