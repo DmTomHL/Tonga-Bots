@@ -44,13 +44,26 @@ local loggedStride = nil   -- the stride last logged (the tick rate line)
 local lastAlive = nil      -- the last perception snapshot (taken every other tick)
 local objectivesTime = 0.0 -- time since the objectives' last tick
 
+-- Live world position of a living player: vehicle transform while seated (a seated soldier's transform can stay at the
+-- boarding spot), else the soldier's feet.
+local function livePosition(player, soldier)
+    if player.inVehicle then
+        local vehicle = player.vehicle
+        local transform = vehicle and vehicle.isValid and vehicle.transform
+        if transform and transform.trans then
+            return transform.trans
+        end
+    end
+    return soldier.worldTransform.trans
+end
+
 -- Every human's flat position this tick (players with a real online id and a living soldier).
 local function humanPositions()
     local list = {}
     for _, player in ipairs(PlayerManager:GetPlayers()) do
         local soldier = player.onlineId ~= 0 and player.soldier
         if soldier and soldier.isAlive then
-            table.insert(list, soldier.worldTransform.trans)
+            table.insert(list, livePosition(player, soldier))
         end
     end
     return list
@@ -791,7 +804,7 @@ function BotManager.OnEngineUpdate(deltaTime)
         Perf.Stop("soldierRead", start)
         if soldier and humans and farEvery > 1 then
             bot.farTurn = (bot.farTurn or math.random(1, 7)) + 1 -- (each bot its own slot)
-            if bot.farTurn % farEvery ~= 0 and farFromHumans(soldier.worldTransform.trans, humans) then
+            if bot.farTurn % farEvery ~= 0 and farFromHumans(livePosition(bot.player, soldier), humans) then
                 Stats.Add("farThinksSkipped")
                 thinks = false
             end
