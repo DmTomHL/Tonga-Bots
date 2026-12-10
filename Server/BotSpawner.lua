@@ -29,10 +29,12 @@ local function ashore(position, hqs)
     return onLand(position)
 end
 
--- A team whose HQ spawns all stand over water: its HQ is ships. Cached per level and team.
+-- A team whose HQ spawns all stand over water: its HQ is ships. Cached per level, mode and team.
 local shipBorneCache = {}
+local spotCache = {} -- teamId -> { at, spots = { position } }
+local refusedBeacons = {} -- beacon id -> Clock.now until which it is skipped
 local function hqAfloat(teamId, points)
-    local key = (Game:GetMapName() or "") .. ":" .. teamId
+    local key = (Game:GetMapName() or "") .. ":" .. tostring(Game:GetGameMode() or "") .. ":" .. teamId
     if shipBorneCache[key] == nil then
         local any, afloat = false, true
         for _, point in ipairs(points) do
@@ -41,7 +43,10 @@ local function hqAfloat(teamId, points)
                 afloat = afloat and Water.Surface(point.position) ~= nil and not onLand(point.position)
             end
         end
-        shipBorneCache[key] = any and afloat
+        if not any then
+            return false
+        end
+        shipBorneCache[key] = afloat
         Log.Info(string.format("spawns: team %d's HQ is %s", teamId, shipBorneCache[key] and "ships (squad spawns on squadmates ashore)" or "on land"))
     end
     return shipBorneCache[key]
@@ -90,6 +95,9 @@ function BotSpawner.OnLevelLoaded()
     teamSides = {}
     pointsCache, spawnersCache = {}, {}
     basePoints, basePointCount = {}, -1
+    shipBorneCache = {}
+    spotCache = {}
+    refusedBeacons = {}
 end
 
 -- The loaded kits as { side, class, kit }.
@@ -152,13 +160,14 @@ local function randomLoadout(kit, class)
     local names = {} -- kit slot -> the asset's name
     for _, slot in ipairs(Config.LoadoutSlots) do
         local part = parts[slot + 1]
-        local options, empty = {}, {}
+        local options = {}
         for _, unlock in ipairs(part and part.SelectableUnlocks or {}) do
             if unlock:Is("SoldierWeaponUnlockAsset") then
                 local weapon = SoldierWeaponUnlockAsset(unlock)
                 local name = tostring(weapon.Name)
-                if not name:find("Z_Obsolete", 1, true) and not name:find("/BF1_", 1, true) then
-                    table.insert((name:match("[^/]+$") or ""):find("^No") and empty or options, weapon)
+                if not name:find("Z_Obsolete", 1, true) and not name:find("/BF1_", 1, true)
+                    and not (name:match("[^/]+$") or ""):find("^No") then
+                    table.insert(options, weapon)
                 end
             end
         end
@@ -399,15 +408,7 @@ local function readTeamSpawners(teamId)
     while entity do
         local spawner = SpawnEntity(entity)
         if spawner and spawner.isEnabled and spawner.team == teamId then
-            local spots = {}
-            for _, spot in ipairs(spawner.alternateSpawns) do
-                if spot.enabled and (spot.team == 0 or spot.team == teamId) then
-                    table.insert(spots, spot.transform)
-                end
-            end
-            local transform = spawner.transform
-            table.insert(list, { name = "team spawner " .. tostring(spawner.uniqueId), hq = true, spots = spots, spawner = spawner,
-                position = transform and transform.trans })
+            table.insert(list, { name = "team spawner " .. tostring(spawner.uniqueId), hq = true, spawner = spawner })
         end
         entity = iterator:Next()
     end
@@ -431,7 +432,6 @@ end
 
 -- Whether `position` is within `radius` m of one of `teamId`'s usable spawn spots (read at most every 5 s per team).
 -- For beacons: the game seems not to take a beacon near a spawn.
-local spotCache = {} -- teamId -> { at, spots = { position } }
 function BotSpawner.NearOwnSpawn(teamId, position, radius)
     local cache = spotCache[teamId]
     if not cache or Clock.now - cache.at > 5 or Clock.now < cache.at then
@@ -514,13 +514,15 @@ local function nativeSpawn(player, points)
     end
     for i = 0, #points - 1 do
         local point = points[(spawnRotation + i) % #points + 1]
-        local start = Perf.Start()
-        result = player:SpawnOnSpawnPoint(point.spawner) -- (TEST PERF spawnNative: the engine's own deploy)
-        Perf.Stop("spawnNative", start)
-        Log.Limited("native spawn", string.format("%s: native spawn at %s %s -> %d", player.name,
-            point.hq and "HQ" or "flag", point.name, result))
-        if result ~= 3 and result ~= 4 and result ~= -2 then
-            break
+        if point.spawner and point.spawner.isValid then
+            local start = Perf.Start()
+            result = player:SpawnOnSpawnPoint(point.spawner) -- (TEST PERF spawnNative: the engine's own deploy)
+            Perf.Stop("spawnNative", start)
+            Log.Limited("native spawn", string.format("%s: native spawn at %s %s -> %d", player.name,
+                point.hq and "HQ" or "flag", point.name, result))
+            if result ~= 3 and result ~= 4 and result ~= -2 then
+                break
+            end
         end
     end
     return result
@@ -548,6 +550,20 @@ local function besideTeammate(player, squadOnly, atArmed, ashoreOnly)
                 table.insert(mates, mate)
             end
         end
+    end
+    -- Drop teammates currently swimming/submerged or trapped in a NavMesh dead-end before picking armed/objective mates
+    -- (prevents spawning squadmates into flooded pits or turning a long-stuck teammate into a corner spawn-magnet).
+    for i = #mates, 1, -1 do
+        local mPos = mates[i].soldier and mates[i].soldier.worldTransform and mates[i].soldier.worldTransform.trans
+        if not mPos or Water.InWater(mPos.x, mPos.y, mPos.z) then
+            table.remove(mates, i)
+        elseif Navigator.IsTrapped and Navigator.IsTrapped(mates[i].id) then
+            Stats.Add("squadSpawnSkippedTrapped")
+            table.remove(mates, i)
+        end
+    end
+    if #mates == 0 then
+        return nil
     end
     -- atArmed (Rush, an own armed MCOM): the living squadmate nearest one of the team's own armed MCOMs (within 80 m of it),
     -- as a player deploys on the one at the MCOM the moment it is armed. None that close: nil (the usual spawn).
@@ -581,29 +597,9 @@ local function besideTeammate(player, squadOnly, atArmed, ashoreOnly)
             Stats.Add("rushSquadSpawnsNearObjective")
         end
     end
-    -- Drop teammates currently swimming/submerged or trapped in a NavMesh dead-end (prevents spawning squadmates
-    -- into flooded pits or turning a long-stuck teammate into a corner spawn-magnet).
-    for i = #mates, 1, -1 do
-        local mPos = mates[i].soldier and mates[i].soldier.worldTransform and mates[i].soldier.worldTransform.trans
-        if not mPos or Water.InWater(mPos.x, mPos.y, mPos.z) then
-            table.remove(mates, i)
-        elseif Navigator.IsTrapped and Navigator.IsTrapped(mates[i].id) then
-            Stats.Add("squadSpawnSkippedTrapped")
-            table.remove(mates, i)
-        end
-    end
-    if #mates == 0 then
-        return nil
-    end
     -- A spot in rings of 2 / 3 / 4 m round one squadmate: nobody within 1.2 m, a clear line from its chest (else bots
     -- land behind walls), real ground height via raycast, navmesh within 0.8 m up / 0.6 m across, 1.8 m headroom.
     local mate = first or mates[math.random(#mates)]
-    if first then
-        local fPos = first.soldier and first.soldier.worldTransform and first.soldier.worldTransform.trans
-        if not fPos or Water.InWater(fPos.x, fPos.y, fPos.z) or (Navigator.IsTrapped and Navigator.IsTrapped(first.id)) then
-            mate = mates[math.random(#mates)]
-        end
-    end
     local transform = mate.soldier.worldTransform
     local at = transform.trans
     local occupied = {}
@@ -650,7 +646,6 @@ end
 --  - neither, the team holding a flag: beside any teammate;
 --  - else the team's own spawn points through the engine, each in turn.
 -- Returns the transform (nil when the engine already spawned the soldier, spawned = true) and where it is.
-local refusedBeacons = {} -- beacon id -> Clock.now until which it is skipped
 -- The spawn points with no crewed enemy armour within 80 m and fewer than 2 enemy soldiers within 40 m - all of them
 -- when every one is under fire. HQs are never dropped: the game protects them.
 local function notUnderFire(points, teamId)
@@ -752,12 +747,6 @@ local function spawnTransform(bot)
             return transform, "beside squadmate " .. tostring(mate) .. " ashore"
         end
     end
-    if shipBorne then
-        local boatV, boatSeat = Driving.PickSpawnBoat(teamId)
-        if boatV and boatSeat ~= nil then
-            bot._pendingSpawnBoat = { v = boatV, seat = boatSeat }
-        end
-    end
     local squadSpawn = not firstSectorDefender and (#flags > 0 or sectorMode) and math.random() < Config.SquadSpawnChance
     local flagSpawn = not squadSpawn and #flags > 0 and (sectorMode or math.random(0, #flags) ~= 0)
     -- A squad spawn may go into the free gunner seat of a squadmate bot's plane in the air (the deploy screen offers a
@@ -769,6 +758,7 @@ local function spawnTransform(bot)
             Log.Limited("plane seat spawn", string.format("%s deploys into a seat of its squadmate's %s -> %d", bot.name,
                 tostring(plane.controllableType):match("[^/]+$") or "?", result))
             if result == 0 then
+                bot.shipBorneAt = nil
                 Stats.Add("spawnsInPlaneSeat")
                 return nil, "a gunner seat of a squadmate's plane", true
             end
@@ -782,13 +772,14 @@ local function spawnTransform(bot)
         for _, beacon in ipairs(Vehicles.Beacons()) do
             local creator = beacon.creator
             local left = beacon.entity.isValid and beacon.entity.mobileSpawnsLeft
-            if creator and creator.teamId == teamId and creator.squadId == player.squadId and left and left ~= 0
+            if creator and creator.isValid and creator.teamId == teamId and creator.squadId == player.squadId and left and left ~= 0
                 and Clock.now >= (refusedBeacons[beacon.id] or 0) then
                 local result = player:SpawnOnVehicle(beacon.entity)
                 Log.Limited("beacon spawn", string.format("%s deploys on %s's spawn beacon at [%.0f, %.0f] (%d left) -> %d%s", bot.name,
                     tostring(creator.name), beacon.position.x, beacon.position.z, left, result,
                     result == 0 and "" or " (4 squad/team, 6 combat area, 9 none left / not yet)"))
                 if result == 0 then
+                    bot.shipBorneAt = nil
                     Stats.Add("spawnsOnBeacon")
                     return nil, "beacon of " .. tostring(creator.name), true
                 end
@@ -798,9 +789,10 @@ local function spawnTransform(bot)
             end
         end
     end
-    if squadSpawn then
+    if squadSpawn and not shipBorne then
         local transform, mate = besideTeammate(player, true)
         if transform then
+            bot.shipBorneAt = nil
             Stats.Add("spawnsOnSquadmate")
             return transform, "beside squadmate " .. tostring(mate)
         end
@@ -839,6 +831,12 @@ local function spawnTransform(bot)
         -- (The danger check here too, or this rotation spawns bots on the flags it kept them off.)
         local result = nativeSpawn(player, teamSpawn and points or notUnderFire(points, teamId))
         if result == 0 then
+            if shipBorne then
+                local boatV, boatSeat = Driving.PickSpawnBoat(teamId)
+                if boatV and boatSeat ~= nil then
+                    bot._pendingSpawnBoat = { v = boatV, seat = boatSeat }
+                end
+            end
             Stats.Add(teamSpawn and "spawnsAtTeamSpawner" or "spawnsAtSpawnPoint")
             return nil, teamSpawn and "a team spawner (no capture point)" or "a team spawn point", true
         end
@@ -943,11 +941,14 @@ function BotSpawner.SpawnSteps(bot)
             return false
         end
         local before = soldier.worldTransform
-        local x, z = before.trans.x, before.trans.z
-        transform = awayFromOthers(before, bot.player.id)
+        transform = before
         -- (Not a soldier seated by its deploy - a paratroop plane's: the seat holds it.)
-        if not bot.player.inVehicle and (transform.trans.x ~= x or transform.trans.z ~= z) then
-            soldier:SetPosition(transform.trans)
+        if not bot.player.inVehicle then
+            local x, z = before.trans.x, before.trans.z
+            transform = awayFromOthers(before, bot.player.id)
+            if transform.trans.x ~= x or transform.trans.z ~= z then
+                soldier:SetPosition(transform.trans)
+            end
         end
         mark = step("spawnPlace", mark)
     elseif not transform then

@@ -17,10 +17,12 @@ local Perf = require('Perf')
 local Governor = require('Governor')
 local Heat = require('Heat')
 local NavMapExport = require('NavMapExport')
+local PlaneRecorder = require('PlaneRecorder')
 local GameMode = require('Objectives/GameMode')
 local Combat = require('Combat/Combat')
 local Mcoms = require('Objectives/Mcoms')
 local Driving = require('Movement/Driving')
+local Flying = require('Movement/Flying')
 local Navigator = require('Movement/Navigator')
 local LocalNav = require('Movement/LocalNav')
 
@@ -84,7 +86,7 @@ local SUMMARY_ORDER = { "bots", "alive", "botsMadeRoom", "botsRefilled", "spawns
     -- Combat (Combat/*): shots and hits (the hit rate line comes first), engagements, ammo, range holds, stance.
     "shots", "hits", "pelletHits", "sidearmShots", "sidearmHits", "fireTicks", "fightTicks", "noticed", "targetsAcquired",
     "targetsLost", "threatTargets", "sightGraceReacquires", "attackerThroughCover", "sightChestBlocked", "sightHeadChecks", "sightHeadOnly", "hitsTaken", "unseenHitReactions",
-    "heardShots", "lastSeenTicks", "suppressFireTicks", "suppressTeammateHolds", "reloads", "safeReloads", "outOfAmmo",
+    "heardShots", "lastSeenTicks", "suppressFireTicks", "suppressTeammateHolds", "reloads", "outOfAmmo",
     "sidearmHolds", "lowAmmo", "resupplied", "closingIn", "closingInTicks", "closingInFlips", "ammoSavingHolds",
     "proneHolds", "crouches", "crouchNoCover", "strafes", "fireChecks", "fireTeammate", "fireOtherSoldier", "fireMaterial",
     "firePenetrable", "sightSeeThrough", "weaponDataMissing", "pitchTrimLearns", "pitchTrimSkips", "pitchTrimAtCap", "gunPitchErrorMrad", "recoilBurstCuts",
@@ -97,25 +99,25 @@ local SUMMARY_ORDER = { "bots", "alive", "botsMadeRoom", "botsRefilled", "spawns
     "navDoorAligns", "navTrafficYields", "navDoorBlocksAvoided", "navSquadPathsReused", "navOrcaYields", "navFloorLocks",
     "navSmartVaults", "navHighMantles", "navVaultFailed",
     "navAntiClumpPushes", "navUrbanFlanks", "navDangerAvoided", "navStairTicks",
-    "navWireBuildsSkipped", "navWireOracleMarks", "navWireAvoids", "navWireBlastsStarted",
-    "badGoals", "goalsUnreachableByPath", "goalsOffBad", "badGoalsNoMove", "badGoalHolds",
+    "navWireBuildsSkipped", "navWireOracleMarks", "navWireAvoids",
+    "badGoals", "goalsUnreachableByPath", "goalsOffBad", "badGoalsNoMove",
     -- Objectives (Objectives/*): flags, the director, Rush's MCOMs, sectors.
     "objectiveTicks", "attackChoices", "defendChoices", "directorChoices", "directorAssignments", "flagRescues", "flagChanges",
     "captureTicks", "holdTicks", "defendTicks", "defenseSpots", "defenseCover", "windowSpots", "supportSpots", "flankRoutes",
     "securedHolds", "huntTicks", "sectorFalls", "sectorMoves", "nativeRetreats", "retreatTicks", "mcomChanges", "mcomPicks",
     "mcomArmTries", "mcomDefuseTries", "interactTicks", "mcomGuardTicks", "mcomYields", "mcomCloseIns", "mcomSideMoves",
-    "mcomOuterSpots", "mcomCommits", "mcomCommitTicks", "defuseRuns", "defenseRallies", "defenseGatherTicks", "defuseFirstTicks",
-    "spawnsOnSquadmate", "spawnsOnFlag", "spawnsAtHQ", "spawnsAtTeamSpawner","spawnsOnAttackedFlag", "gaveUp", "giveUpNotDowned",
+    "mcomOuterSpots", "mcomCommits", "mcomCommitTicks", "defuseRuns", "defenseGatherTicks", "defuseFirstTicks",
+    "spawnsOnSquadmate", "spawnsOnFlag", "spawnsAtTeamSpawner", "gaveUp", "giveUpNotDowned",
     -- Revives (Revive.lua).
     "reviveAssignedMedic", "reviveAssignedSquad", "revivesStartedMedic", "revivesStartedSquad", "revivesDone", "reviveRefusals",
-    "reviveRetries", "reviveStalls", "reviveTimeouts", "giveUpHeldForReviver", "reviveFromShort",
+    "reviveStalls", "reviveTimeouts", "giveUpHeldForReviver",
     -- Grenades (Combat/Grenades.lua) and the explosion damage bots dealt.
     "grenadeThrowsStarted", "grenadeThrows_frag", "grenadeThrows_fire", "grenadeThrowsLeftHand", "grenadeThrowsPressedNotThrown",
     "grenadeThrowsNeverPressed", "grenadeTeamHolds", "explosionHitsEnemy", "explosionHitsTeam",
     -- Supplies (Supplies.lua).
     "gear_ownPouch", "gear_pouch", "gear_crate", "gearAborts", "medPouchDelivered", "medPouchNoChange", "medPouchNotThrown",
     "medPouchUnavailable", "ammoPouchDelivered", "ammoPouchNoChange", "ammoPouchNotThrown", "ammoPouchUnavailable",
-    "cratesPlaced", "cratesNotPlaced", "ammoSeeks", "ammoSeekTimeouts",
+    "cratesPlaced", "cratesNotPlaced", "ammoSeeks",
     -- Smoke (Combat/Grenades.lua) and sight lines it hid (Perception).
     "smokeThrows", "smokeLaunches", "smokeThrowsLeftHand", "smokeThrowsPressedNotThrown", "smokeThrowsNeverPressed", "sightSmokeChecks", "sightSmoke",
     -- Anti-tank (Combat/AntiTank.lua).
@@ -130,7 +132,7 @@ local SUMMARY_ORDER = { "bots", "alive", "botsMadeRoom", "botsRefilled", "spawns
     "outpostJobs_plant", "outpostJobs_defuse", "outpostPiecesFinished", "outpostPiecesSkipped", "outpostGuards", "outpostPushes", "outpostJobFightBreaks", "outpostBuildGlanceTicks", "outpostInteractTicks", "outpostCommitTicks", "bombWayInSearches", "bombWayInNone", "bombWayInsReached", "bombWayInsClear", "bombWayInsTimedOut", "plantedHoldCloseTicks", "plantedHoldWideTicks", "retakeRallies", "retakePushes", "retakeRallyTicks", "retakeRallyPushTicks", "gunGuardTicks", "gunsThreatened", "gunGatherTicks", "gunStageTicks", "gunStageHolds", "airborneCommitTicks",
     -- Vehicles (Movement/Driving.lua).
     "driveClaims", "rideClaims", "driveEntered", "rideEntered", "drivePaths", "drivePathsFailed", "driveArrived",
-    "driveReverses", "driveBailed", "rideEnded", "rideMissed", "driveWalkTimeouts", "driveBlockedWaits", "crewArrived", "crewHolds", "crewHunts", "vehicleDismounts", "parkedVehicleBlocks",
+    "driveReverses", "driveBailed", "rideEnded", "driveWalkTimeouts", "driveBlockedWaits", "crewHolds", "crewHunts", "parkedVehicleBlocks",
     -- Tank deploys (TankDeploys.lua).
     "tankTargets", "tankSightChecks", "tankShots", "tankShotsAtArmour", "tankShotsAtInfantry", "tankTeamHolds", "tankHitsEnemy", "tankHitsTeam", "gunnerBursts", "gunnerHitsEnemy", "gunnerHitsTeam", "tankShellNear", "tankShellMissed", "worldDamageEvents", "worldDamageFromVehicles", "roadkillsEnemy", "roadkillsTeam", "armourHits", "armourHits_rocket", "armourHits_ATgrenade",
     "armourHits_lungemine", "armourHits_tankshell", "armourHits_ATmine", "armourDamage",
@@ -169,11 +171,14 @@ end
 
 -- The TEST SUMMARY line's text (a `!bots report` file holds it too).
 function BotManager.SummaryText()
-    local alive = 0
+    local alive, valid = 0, 0
     for _, bot in ipairs(bots) do
-        alive += bot:Soldier() and 1 or 0
+        if bot:IsValid() then
+            valid += 1
+            alive += bot:Soldier() and 1 or 0
+        end
     end
-    Stats.counts.bots = #bots
+    Stats.counts.bots = valid
     Stats.counts.alive = alive
     return string.format("TEST SUMMARY: %.0f s, %s %s, navmesh %s, load %.2f (scan %.2f s, %d sight checks, far bots every %d), tickets %s - %s - %s",
         Clock.now - levelStart, tostring(Game:GetMapName()), tostring(Game:GetGameMode()), tostring(NavMesh:IsAvailable()),
@@ -209,7 +214,10 @@ end
 local function indexBots()
     botsById = {}
     for _, bot in ipairs(bots) do
-        botsById[bot.player.id] = bot
+        local id = bot.id or (bot:IsValid() and bot.player.id or nil)
+        if id then
+            botsById[id] = bot
+        end
     end
 end
 
@@ -286,16 +294,14 @@ local function fixSquadLeaders()
         local leaders, firstHuman, firstMember = {}, {}, {}
         for _, player in ipairs(PlayerManager:GetPlayersByTeam(team)) do
             local squad = player.squadId
-            if squad >= 1 and squad <= 32 then
+            if squad >= 1 and squad <= Config.MaxSquads then
                 firstMember[squad] = firstMember[squad] or player
                 if not firstHuman[squad] and player.onlineId ~= 0 then
                     firstHuman[squad] = player
                 end
                 if player.isSquadLeader then
                     leaders[squad] = leaders[squad] or {}
-                    if #leaders[squad] < 4 then
-                        table.insert(leaders[squad], player)
-                    end
+                    table.insert(leaders[squad], player)
                 end
             end
         end
@@ -376,6 +382,7 @@ function BotManager.Add(count, teamId)
             perTeam[team] += 1
         end
         local bot = Bot.new(player)
+        bot.id = player.id
         table.insert(bots, bot)
         botsById[player.id] = bot
         assignSquad(bot)
@@ -387,28 +394,31 @@ function BotManager.Add(count, teamId)
     return made, perTeam[1], perTeam[2]
 end
 
--- A bot leaving lets go of what it holds for others: its path search, vehicle seat claim, a revive (else the teammate
--- stays BeingRevived) and a tank deploy under way.
+-- A bot leaving lets go of what it holds for others: its path search, vehicle seat claim, flight, a revive (else the
+-- teammate stays BeingRevived) and a tank deploy under way.
 local function letGo(bot)
     Navigator.Reset(bot)
     Revive.Reset(bot)
     Driving.Forget(bot)
+    Flying.Forget(bot)
     TankDeploys.Forget(bot)
 end
 
 -- Removes every bot (also on Extension:Unloading, before a reload). Returns how many were removed.
 function BotManager.RemoveAll()
+    local list = bots
+    bots = {}
+    botsById = {}
+    lastAlive = nil
     local removed = 0
-    -- (A copy: each delete raises Player:Left, which removes the bot from `bots` mid-loop.)
-    for _, bot in ipairs(table.clone(bots)) do
+    -- (Cleared before DeletePlayer so synchronous Player:Left doesn't re-run letGo or rebuild botsById per bot.)
+    for _, bot in ipairs(list) do
         letGo(bot)
         if bot:IsValid() then
             bot.player.input = nil
             removed += PlayerManager:DeletePlayer(bot.player) and 1 or 0
         end
     end
-    bots = {}
-    indexBots()
     return removed
 end
 
@@ -416,6 +426,7 @@ end
 -- Gameplay/MP/GameModeConfig (e.g. Rush 32, Conquest 64), else Config.MaxBots; never above Config.MaxBots. The game
 -- doesn't cap it itself.
 local autoBotCount = 0
+local teamShare = nil -- optional { team1, team2 } share override when an admin uses "!bots add <count> <team>"
 
 local function modePlayerCount()
     local mode = tostring(Game:GetGameMode()) -- "Rush0", "BreakthroughLarge0", ...
@@ -438,8 +449,18 @@ end
 
 -- Config.AutoBotCount: seconds left until the bots are added on their own (nil = not pending).
 local autoBotTimer = nil
-local autoBotsAdded = false -- (room for humans starts once they are in)
+local autoBotsAdded = false -- (room for humans starts once initial fill finishes)
 local autoBotsWaitLogged = false
+-- Per human (by id): when its player was made, and whether it has loaded in (its client said so, or it had a soldier).
+-- player.isInGame is no use: it turns true while the client is still loading.
+local humanCreated = {}
+local humanLoaded = {}
+-- "!bots add": the teams (false = balanced) of bots still to create, one at a time.
+local addQueue = {}
+local ROOM_PERIOD = 1.0
+local ROOM_WAIT = 15.0
+local roomTimer = 0.0
+local roomWait = { 0.0, 0.0 }
 
 -- Sets autoBotCount from Config.AutoBotCount (a number, or "auto" for the mode's count). Returns why, for the log.
 local function resolveAutoBotCount()
@@ -457,6 +478,7 @@ end
 -- "!bots set AutoBotCount": the new count on this map. Missing bots are added; extra ones leave one at a time through
 -- room for humans (BotsMakeRoomForHumans), dead and downed bots first. Returns the count.
 function BotManager.ApplyAutoBotCount()
+    teamShare = nil
     local why = resolveAutoBotCount()
     Log.Notice(string.format("automatic bots: now %d for %s (%s)", autoBotCount, tostring(Game:GetGameMode()), why))
     if autoBotsAdded then
@@ -476,10 +498,18 @@ function BotManager.OnLevelLoaded()
     end
     autoBotTimer = autoBotCount > 0 and Config.AutoBotDelay or nil
     autoBotsAdded, autoBotsWaitLogged = false, false
+    teamShare = nil
+    humanCreated, humanLoaded = {}, {}
+    addQueue = {}
+    roomTimer, roomWait = 0.0, { 0.0, 0.0 }
+    lastAlive, objectivesTime = nil, 0.0
     -- Each level is its own round in the log: totals, event lines and the summary clock start again.
     Stats.Reset()
     Heat.Reset()
     NavMapExport.Reset()
+    Governor.Reset()
+    Perf.Reset()
+    PlaneRecorder.Reset()
     Log.ResetLimits()
     ShotTracer.Reset()
     levelStart = Clock.now
@@ -489,6 +519,8 @@ function BotManager.OnLevelLoaded()
     for index, bot in ipairs(bots) do
         bot.kit = nil
         bot.downTime = 0.0
+        bot.wasDown = false
+        bot.heldForReviver = false
         bot:ForgetLevel()
         bot.deadTime = math.random() * Config.RespawnDelay - (index - 1) * loginStagger()
     end
@@ -503,11 +535,6 @@ function BotManager.HumanPresent()
     end
     return false
 end
-
--- Per human (by id): when its player was made, and whether it has loaded in (its client said so, or it had a soldier).
--- player.isInGame is no use: it turns true while the client is still loading.
-local humanCreated = {}
-local humanLoaded = {}
 
 function BotManager.OnPlayerCreated(player)
     if player.onlineId ~= 0 then
@@ -553,6 +580,7 @@ end
 -- DLL does (one per 6 ticks). Several in one tick flood joining clients with create-messages: 31 at once crashed a
 -- tester's game on TeamDeathMatch, and 4 a tick still crashed players.
 local CREATE_EVERY = 0.2
+local AUTO_FILL_RETRY = 5.0 -- s backoff when CreatePlayer fails (e.g. server temporarily full)
 local nextCreate = 0.0
 
 -- Creates one bot (on `team`, or balanced) unless one was created less than CREATE_EVERY s ago. Returns how many.
@@ -564,57 +592,131 @@ local function createPaced(team)
     return (BotManager.Add(1, team))
 end
 
--- "!bots add": the teams (false = balanced) of bots still to create, one at a time.
-local addQueue = {}
-
 function BotManager.QueueAdd(count, team)
     for _ = 1, count do
         table.insert(addQueue, team or false)
     end
 end
 
+function BotManager.QueuedAddCount()
+    return #addQueue
+end
+
 -- Adds bots up to the automatic count, balanced over the teams, one per call; with Config.BotsMakeRoomForHumans
--- humans count towards it. Re-arms the auto-bot timer until the target is reached.
+-- humans count towards it. Re-arms the auto-bot timer until the target is reached, and only enables room-for-humans
+-- once the initial fill finishes.
 local function addAutoBots()
-    autoBotsAdded = true
+    -- Let queued manual additions ("!bots add") drain first so they aren't starved and don't overshoot target after fill.
+    if #addQueue > 0 then
+        autoBotTimer = math.max(nextCreate - Clock.now, 0.05)
+        return
+    end
     local humans = humansByTeam()
     local target = math.min(autoBotCount - (Config.BotsMakeRoomForHumans and humans[1] + humans[2] or 0), Config.MaxBots)
     if #bots < target then
-        createPaced(nil)
+        if Clock.now < nextCreate then
+            autoBotTimer = math.max(nextCreate - Clock.now, 0.05)
+            return
+        end
+        if createPaced(nil) == 0 then
+            autoBotsAdded = true
+            autoBotTimer = AUTO_FILL_RETRY
+            Log.Limited("auto fill stalled", string.format("automatic bots: stalled at %d/%d (humans team 1 %d, team 2 %d) - retrying in %.0f s",
+                #bots, target, humans[1], humans[2], AUTO_FILL_RETRY))
+            return
+        end
     end
     if #bots < target then
         autoBotTimer = CREATE_EVERY -- more to add
-    elseif target > 0 then
-        Log.Notice(string.format("automatic bots: %d in (humans team 1 %d, team 2 %d)", #bots, humans[1], humans[2]))
+    else
+        autoBotsAdded = true
+        if target > 0 then
+            Log.Notice(string.format("automatic bots: %d in (humans team 1 %d, team 2 %d)", #bots, humans[1], humans[2]))
+        end
     end
 end
 
 -- "!bots kickall": no automatic bots, none still queued and no room-for-humans changes until the next level.
 function BotManager.StopAutoBots()
+    autoBotCount = 0
     autoBotTimer, autoBotsAdded = nil, false
+    teamShare = nil
     addQueue = {}
 end
 
--- Raise the maintained bot count to `n` (capped at MaxBots), so room-for-humans keeps bots an admin added with
--- "!bots add" instead of trimming back to the mode's count. Without this, adding past the mode's player count made
--- the extra bots leave one a second.
-function BotManager.RaiseTarget(n)
-    autoBotCount = math.min(math.max(autoBotCount, n), Config.MaxBots)
-    autoBotsAdded = true
+-- Raise the maintained count to `n` bots (plus loaded humans when BotsMakeRoomForHumans is on), so room-for-humans
+-- keeps bots an admin added with "!bots add" instead of trimming them back. When `team` is 1 or 2, raise only that
+-- team's share so asymmetrical manual additions aren't immediately kicked back to 50/50.
+function BotManager.RaiseTarget(n, team)
+    local humans, totalHumans = humansByTeam()
+    local humanOffset = Config.BotsMakeRoomForHumans and totalHumans or 0
+    if team == 1 or team == 2 then
+        local planned = {
+            Config.BotsMakeRoomForHumans and humans[1] or 0,
+            Config.BotsMakeRoomForHumans and humans[2] or 0,
+        }
+        for _, bot in ipairs(bots) do
+            if bot:IsValid() and planned[bot.player.teamId] then
+                planned[bot.player.teamId] += 1
+            end
+        end
+        local simPlayers = { #PlayerManager:GetPlayersByTeam(1), #PlayerManager:GetPlayersByTeam(2) }
+        local queued = { 0, 0 }
+        for _, qTeam in ipairs(addQueue) do
+            local targetTeam = qTeam or (simPlayers[1] <= simPlayers[2] and 1 or 2)
+            if planned[targetTeam] then
+                planned[targetTeam] += 1
+                simPlayers[targetTeam] += 1
+                queued[targetTeam] += 1
+            end
+        end
+        if autoBotsAdded or autoBotTimer ~= nil then
+            local base = teamShare or { math.ceil(autoBotCount / 2), math.floor(autoBotCount / 2) }
+            teamShare = { base[1], base[2] }
+            teamShare[team] = math.max(teamShare[team], planned[team])
+            local other = 3 - team
+            if queued[other] > 0 then
+                teamShare[other] = math.max(teamShare[other], planned[other])
+            end
+        else
+            teamShare = { planned[1], planned[2] }
+        end
+        autoBotCount = math.min(math.max(autoBotCount, teamShare[1] + teamShare[2]), Config.MaxBots + humanOffset)
+    else
+        local desiredTotal = math.min(n, Config.MaxBots) + humanOffset
+        autoBotCount = math.min(math.max(autoBotCount, desiredTotal), Config.MaxBots + humanOffset)
+        -- (Keep an earlier "add <count> <team>" share and spread only the extra, smaller team first: dropping it put
+        -- room-for-humans back to 50/50 and kicked that team's extra bots.)
+        if teamShare then
+            local extra = autoBotCount - (teamShare[1] + teamShare[2])
+            if extra > 0 then
+                local small = teamShare[1] <= teamShare[2] and 1 or 2
+                local other = 3 - small
+                teamShare[small] += math.ceil(extra / 2)
+                teamShare[other] += math.floor(extra / 2)
+            end
+        end
+    end
+    if not autoBotTimer then
+        autoBotsAdded = true
+    end
     return autoBotCount
 end
 
 -- Takes one bot off the server (as RemoveAll, for one).
 local function removeBot(bot)
-    letGo(bot)
-    bot.player.input = nil
-    PlayerManager:DeletePlayer(bot.player)
     for i = #bots, 1, -1 do
         if bots[i] == bot then
             table.remove(bots, i)
         end
     end
     indexBots()
+    lastAlive = nil
+    letGo(bot)
+    if bot:IsValid() then
+        bot.player.input = nil
+        PlayerManager:DeletePlayer(bot.player)
+    end
 end
 
 -- How much leaving now would break off (lower goes first): dead, downed, on foot, squad leader, and last a crew member,
@@ -635,10 +737,11 @@ end
 
 -- Room for humans (Config.BotsMakeRoomForHumans), every second: a team over its share loses one bot, one under it gets
 -- one - one change a check, so a whole team switching over goes a bot a second. A team with no dead or downed bot waits
--- up to ROOM_WAIT s for one before a living bot leaves.
-local ROOM_PERIOD, ROOM_WAIT = 1.0, 15.0
-local roomTimer, roomWait = 0.0, 0.0
+-- up to ROOM_WAIT s for one before a living bot leaves. Kicks run before refills so full servers don't deadlock.
 local function makeRoomForHumans(deltaTime)
+    if #addQueue > 0 then
+        return
+    end
     roomTimer -= deltaTime
     if roomTimer > 0 then
         return
@@ -651,10 +754,14 @@ local function makeRoomForHumans(deltaTime)
             botCounts[bot.player.teamId] += 1
         end
     end
-    local share = { math.ceil(autoBotCount / 2), math.floor(autoBotCount / 2) }
+    local share = teamShare or { math.ceil(autoBotCount / 2), math.floor(autoBotCount / 2) }
+    local overByTeam = {
+        humans[1] + botCounts[1] - share[1],
+        humans[2] + botCounts[2] - share[2],
+    }
+    -- Pass 1: make room on overfull teams first (without starving team 2 while team 1 waits on roomWait).
     for team = 1, 2 do
-        local over = humans[team] + botCounts[team] - share[team]
-        if over > 0 and botCounts[team] > 0 then
+        if overByTeam[team] > 0 and botCounts[team] > 0 then
             local best, bestCost = nil, math.huge
             for _, bot in ipairs(bots) do
                 if bot:IsValid() and bot.player.teamId == team then
@@ -664,25 +771,32 @@ local function makeRoomForHumans(deltaTime)
                     end
                 end
             end
-            roomWait += ROOM_PERIOD
-            if bestCost <= 1 or (bestCost <= 3 and roomWait >= ROOM_WAIT) or roomWait >= 2 * ROOM_WAIT then
-                roomWait = 0.0
+            roomWait[team] += ROOM_PERIOD
+            if best and (bestCost <= 1 or (bestCost <= 3 and roomWait[team] >= ROOM_WAIT) or roomWait[team] >= 2 * ROOM_WAIT) then
+                roomWait[team] = 0.0
                 Stats.Add("botsMadeRoom")
                 Log.Info(string.format("room for humans: team %d has %d humans and %d bots (its share %d) - %s leaves (%s)",
                     team, humans[team], botCounts[team], share[team], best.name,
                     ({ [0] = "dead", "downed", "alive", "squad leader", "busy" })[bestCost]))
                 removeBot(best)
+                return
             end
-            return
-        elseif over < 0 and #bots < Config.MaxBots then
-            local made = createPaced(team)
-            Stats.Add("botsRefilled")
-            Log.Info(string.format("room for humans: team %d has %d humans and %d bots (its share %d) - %d bot added",
-                team, humans[team], botCounts[team], share[team], made))
-            return
+        else
+            roomWait[team] = 0.0
         end
     end
-    roomWait = 0.0
+    -- Pass 2: refill underfull teams; only count/return when a bot was actually created.
+    for team = 1, 2 do
+        if overByTeam[team] < 0 and #bots < Config.MaxBots then
+            local made = createPaced(team)
+            if made > 0 then
+                Stats.Add("botsRefilled")
+                Log.Info(string.format("room for humans: team %d has %d humans and %d bots (its share %d) - %d bot added",
+                    team, humans[team], botCounts[team], share[team], made))
+                return
+            end
+        end
+    end
 end
 
 -- Round over (Server:RoundOver, till Server:RoundReset or a new level): bots stop thinking and spawning, keys released.
@@ -703,8 +817,6 @@ function BotManager.SetRoundOver(over)
             Stats.Get("gaveUpTeam2"), Stats.Get("giveUpHeldTeam1"), Stats.Get("giveUpHeldTeam2"), Stats.Get("revivesDoneTeam1"),
             Stats.Get("revivesDoneTeam2"), Stats.Get("mcomArmed"), Stats.Get("mcomDefused"), Stats.Get("mcomDestroyed"),
             Stats.Get("sectorsFallen")))
-    end
-    if over then
         for _, bot in ipairs(bots) do
             bot:ReleaseInput()
         end
@@ -717,6 +829,26 @@ function BotManager.OnEngineUpdate(deltaTime)
     Clock.Advance(deltaTime)
     if roundOver then
         return
+    end
+    local dropped = false
+    for i = #bots, 1, -1 do
+        if not bots[i]:IsValid() then
+            Log.Limited("lost", bots[i].name .. " is gone - dropped from the bot list")
+            letGo(bots[i])
+            table.remove(bots, i)
+            dropped = true
+        end
+    end
+    if dropped then
+        indexBots()
+        lastAlive = nil
+    end
+    if #addQueue > 0 and Clock.now >= nextCreate then
+        if createPaced(addQueue[1] or nil) > 0 then
+            table.remove(addQueue, 1)
+        else
+            addQueue = {} -- MaxBots reached or the server is full
+        end
     end
     if autoBotTimer then
         autoBotTimer -= deltaTime
@@ -735,29 +867,14 @@ function BotManager.OnEngineUpdate(deltaTime)
             end
         end
     end
-    if #addQueue > 0 and Clock.now >= nextCreate then
-        if createPaced(addQueue[1] or nil) > 0 then
-            table.remove(addQueue, 1)
-        else
-            addQueue = {} -- MaxBots reached or the server is full
-        end
-    end
     if Config.BotsMakeRoomForHumans and autoBotsAdded and autoBotCount > 0 then
         makeRoomForHumans(deltaTime)
     end
     if #bots > 0 then
         summaryTimer += deltaTime
-        if summaryTimer >= Config.SummaryPeriod then
+        if summaryTimer >= math.max(Config.SummaryPeriod or 60, 1) then
             summaryTimer = 0
             logSummary()
-        end
-    end
-    for i = #bots, 1, -1 do
-        if not bots[i]:IsValid() then
-            Log.Limited("lost", bots[i].name .. " is gone - dropped from the bot list")
-            letGo(bots[i])
-            table.remove(bots, i)
-            indexBots()
         end
     end
     -- The brain thinks at 30 Hz: `stride` ticks make one think (30 Hz -> 1, 60 -> 2), bots spread over them by player id,
@@ -878,6 +995,7 @@ function BotManager.OnEngineUpdate(deltaTime)
                 Stats.Add("giveUpHeldTeam" .. tostring(bot.player.teamId))
             end
             if bot.downTime >= giveUpAfter and not waiting then
+                local waited = bot.downTime
                 bot.heldForReviver = false
                 bot.downTime = 0.0
                 local gaveUp = body:GiveUp()
@@ -886,7 +1004,7 @@ function BotManager.OnEngineUpdate(deltaTime)
                     Stats.Add("gaveUpTeam" .. tostring(bot.player.teamId))
                 end
                 Log.Limited("giveup", string.format("%s downed for %.0f s with no revive - %s", bot.name,
-                    Config.GiveUpSeconds, gaveUp and "gave up" or "not man-down, nothing to give up"))
+                    waited, gaveUp and "gave up" or "not man-down, nothing to give up"))
             end
         else
             bot.downTime = 0.0
@@ -931,34 +1049,34 @@ function BotManager.OnEngineUpdate(deltaTime)
     Governor.Update(os.clock() - tickStart - spawnWork, deltaTime)
 end
 
--- Gives every bot the order (see Bot.order). Returns how many got it.
-function BotManager.OrderAll(order)
-    for _, bot in ipairs(bots) do
-        bot.order = order
-        bot.roamGoal = nil
-    end
-    return #bots
-end
-
 -- Player:Left: a bot whose player was removed some other way (kicked) leaves the list.
 function BotManager.OnPlayerLeft(player)
+    lastAlive = nil
     humanCreated[player.id], humanLoaded[player.id] = nil, nil
+    local removedBot = false
     for i = #bots, 1, -1 do
         if bots[i].player == player then
             letGo(bots[i])
             table.remove(bots, i)
+            removedBot = true
         end
     end
-    indexBots()
+    if removedBot then
+        indexBots()
+    end
     -- A human leaving with none left (and bots set to wait for a human): clear the bots and re-arm, so they come back
     -- when a human rejoins. Without this they linger on the server's player list - a listen host back at the menu keeps
     -- its server up, so the bots from the match stay there.
-    if player.onlineId ~= 0 and Config.AutoBotsWaitForHuman and #bots > 0 and not BotManager.HumanPresent() then
-        Log.Notice("last human left - clearing bots until one returns")
-        BotManager.RemoveAll()
-        addQueue = {}
+    if player.onlineId ~= 0 and Config.AutoBotsWaitForHuman and not BotManager.HumanPresent() then
+        if #bots > 0 or #addQueue > 0 then
+            Log.Notice("last human left - clearing bots until one returns")
+            BotManager.RemoveAll()
+            addQueue = {}
+        end
         autoBotTimer = autoBotCount > 0 and Config.AutoBotDelay or nil
         autoBotsAdded = false
+        autoBotsWaitLogged = false
+        teamShare = nil
     end
 end
 

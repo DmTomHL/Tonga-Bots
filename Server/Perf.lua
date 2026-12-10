@@ -66,7 +66,7 @@ function Perf.EndTick(deltaTime, botCount)
         p.tick = 0.0
     end
     timer += deltaTime
-    if timer < Config.SummaryPeriod or ticks == 0 then
+    if timer < math.max(Config.SummaryPeriod or 60, 1) then
         return
     end
     local whole = parts.total and parts.total.total or 0
@@ -89,6 +89,14 @@ function Perf.EndTick(deltaTime, botCount)
     Log.Info(Perf.last[2])
     gapCounts, worstGap = { 0, 0, 0, 0, 0, 0 }, 0.0
     parts, order, ticks, timer = {}, {}, 0, 0.0
+end
+
+function Perf.Reset()
+    parts, order, ticks, timer = {}, {}, 0, 0.0
+    gapCounts, worstGap = { 0, 0, 0, 0, 0, 0 }, 0.0
+    lastTickEnd = nil
+    Perf.last = nil
+    Perf.lastTotal = nil
 end
 
 return Perf

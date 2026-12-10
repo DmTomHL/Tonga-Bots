@@ -18,25 +18,37 @@ local BLOCK_MARK_RADIUS = 1.0 -- (a 2 m cell's own circle)
 local LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 local AUTO_PAD = 200
 local AUTO_STEP = 2
+local STATIC_FLAGS = bit32.bor(RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll,
+    RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
 
 local job = nil
+local isBlockedLevel = nil -- cached per level (cleared on Reset)
 
 -- Levels (part of the level path) whose blocked cells become path obstacles: rubble and bricked-up doors the navmesh
--- leaves out, which halved stucks there. The export runs on these even with Config.NavMapExport off.
+-- leaves out, which halved stucks there. Blocked-cell scanning runs on these even with Config.NavMapExport off.
 local BLOCKED_LEVELS = { "MP_Devastation" }
 
 local function blockedLevel()
-    local level = tostring(Game:GetMapName())
-    for _, part in ipairs(BLOCKED_LEVELS) do
-        if level:find(part, 1, true) then
-            return true
+    if isBlockedLevel == nil then
+        local raw = Game:GetMapName()
+        if not raw or raw == "" then
+            return false
+        end
+        local level = tostring(raw)
+        isBlockedLevel = false
+        for _, part in ipairs(BLOCKED_LEVELS) do
+            if level:find(part, 1, true) then
+                isBlockedLevel = true
+                break
+            end
         end
     end
-    return false
+    return isBlockedLevel
 end
 
 function NavMapExport.Reset()
     job = nil
+    isBlockedLevel = nil
 end
 
 -- The "auto" area from the level's objectives, or nil while none are known yet.
@@ -74,6 +86,9 @@ local function autoArea()
             table.insert(spots, p)
         end
     end
+    if #spots == 0 then
+        spots = all
+    end
     local x0, x1, z0, z1, ySum, yMin = 1e9, -1e9, 1e9, -1e9, 0, 1e9
     for _, p in ipairs(spots) do
         x0, x1, z0, z1 = math.min(x0, p.x), math.max(x1, p.x), math.min(z0, p.z), math.max(z1, p.z)
@@ -88,12 +103,16 @@ local function autoArea()
 end
 
 function NavMapExport.Update()
-    local setting = Config.NavMapExport
-    if not setting and blockedLevel() then
-        setting = "auto" -- (the blocked cells' path obstacles need the export)
-    end
-    if not setting then
+    local rawSetting = Config.NavMapExport
+    local exportEnabled = rawSetting == "auto" or rawSetting == true or type(rawSetting) == "table"
+    local blocked = blockedLevel()
+    if not exportEnabled and not blocked then
         return
+    end
+    local setting = exportEnabled and (rawSetting == true and "auto" or rawSetting) or "auto"
+    if job and exportEnabled and not job.export then
+        -- Export was enabled while or after the silent blocked-cell scan ran: run the full export now.
+        job = nil
     end
     if not job then
         if not NavMesh:IsAvailable() then
@@ -104,18 +123,25 @@ function NavMapExport.Update()
             return -- (auto: the objectives aren't read yet)
         end
         area.base, area.per = area.base or 50, area.per or 1
-        job = { area = area, z = area.z1, x = area.x0, row = {}, done = false, rows = 0, walk = {} }
-        Log.Info(string.format("NAVMAP start: x %d..%d, z %d..%d, step %g m, query height %d, base %d per %g", area.x0, area.x1,
-            area.z0, area.z1, area.step, area.y, area.base, area.per))
+        job = { area = area, z = area.z1, x = area.x0, row = {}, done = false, rows = 0, walk = {}, export = exportEnabled }
+        if job.export then
+            Log.Info(string.format("NAVMAP start: x %d..%d, z %d..%d, step %g m, query height %d, base %d per %g", area.x0, area.x1,
+                area.z0, area.z1, area.step, area.y, area.base, area.per))
+        end
     end
     if job.done then
         -- Second pass, the top surface (roofs, terrain): a ray down at each grid point, from 150 m over the query height
-        -- to 80 m under it; "SURFACE row ..." lines in the same letters ("." no hit).
+        -- to 80 m under it; "SURFACE row ..." lines in the same letters ("." no hit). Skipped when only marking blocked cells.
         local s = job.surface
         if not s then
-            s = { z = job.area.z1, x = job.area.x0, row = {}, rows = 0 }
-            job.surface = s
-            Log.Info("SURFACE start")
+            if not job.export then
+                s = { done = true }
+                job.surface = s
+            else
+                s = { z = job.area.z1, x = job.area.x0, row = {}, rows = 0 }
+                job.surface = s
+                Log.Info("SURFACE start")
+            end
         end
         if s.done then
             -- Third pass, solid things on walkable navmesh: a ray down from BLOCK_FROM m over each walkable cell's floor;
@@ -124,7 +150,9 @@ function NavMapExport.Update()
             if not b then
                 b = { i = 1, found = {}, total = 0, cells = {} }
                 job.blocked = b
-                Log.Info(string.format("BLOCKED start: %d walkable cells", #job.walk))
+                if job.export then
+                    Log.Info(string.format("BLOCKED start: %d walkable cells", #job.walk))
+                end
             end
             if b.done then
                 return
@@ -132,14 +160,16 @@ function NavMapExport.Update()
             for _ = 1, RAYS_PER_TICK do
                 local p = job.walk[b.i]
                 if not p then
-                    if #b.found > 0 then
-                        Log.Info("BLOCKED " .. table.concat(b.found, " "))
+                    if job.export then
+                        if #b.found > 0 then
+                            Log.Info("BLOCKED " .. table.concat(b.found, " "))
+                        end
+                        Log.Info(string.format("BLOCKED done: %d of %d walkable cells blocked", b.total, #job.walk))
                     end
                     b.done = true
-                    Log.Info(string.format("BLOCKED done: %d of %d walkable cells blocked", b.total, #job.walk))
                     job.walk = nil
                     -- On BLOCKED_LEVELS every blocked cell becomes a soft path cost for the round, not a hard block.
-                    if blockedLevel() then
+                    if blocked then
                         for _, cell in ipairs(b.cells) do
                             NavMesh:MarkObstacle(cell, BLOCK_MARK_RADIUS, 100000)
                         end
@@ -150,14 +180,16 @@ function NavMapExport.Update()
                     return
                 end
                 b.i += 1
-                local hit = RaycastManager:Raycast(vector.create(p.x, p.y + BLOCK_FROM, p.z), vector.create(p.x, p.y + 0.1, p.z))
+                local hit = RaycastManager:Raycast(vector.create(p.x, p.y + BLOCK_FROM, p.z), vector.create(p.x, p.y + 0.1, p.z), STATIC_FLAGS)
                 if hit and hit.position.y > p.y + BLOCK_MIN then
                     table.insert(b.cells, p)
-                    table.insert(b.found, string.format("%d,%d", math.floor(p.x + 0.5), math.floor(p.z + 0.5)))
                     b.total += 1
-                    if #b.found >= 150 then
-                        Log.Info("BLOCKED " .. table.concat(b.found, " "))
-                        b.found = {}
+                    if job.export then
+                        table.insert(b.found, string.format("%d,%d", math.floor(p.x + 0.5), math.floor(p.z + 0.5)))
+                        if #b.found >= 150 then
+                            Log.Info("BLOCKED " .. table.concat(b.found, " "))
+                            b.found = {}
+                        end
                     end
                 end
             end
@@ -166,7 +198,7 @@ function NavMapExport.Update()
         local area = job.area
         local top, bottom = area.y + 150, area.y - 80
         for _ = 1, RAYS_PER_TICK do
-            local hit = RaycastManager:Raycast(vector.create(s.x, top, s.z), vector.create(s.x, bottom, s.z))
+            local hit = RaycastManager:Raycast(vector.create(s.x, top, s.z), vector.create(s.x, bottom, s.z), STATIC_FLAGS)
             local char = "."
             if hit then
                 local level = math.clamp(math.floor((hit.position.y - area.base) / area.per + 0.5), 0, #LETTERS - 1)
@@ -195,21 +227,30 @@ function NavMapExport.Update()
         local onMesh = NavMesh:Snap(query)
         local char = "."
         if onMesh and math.sqrt((onMesh.x - job.x) ^ 2 + (onMesh.z - job.z) ^ 2) <= 0.5 then
-            local level = math.clamp(math.floor((onMesh.y - area.base) / area.per + 0.5), 0, #LETTERS - 1)
-            char = string.sub(LETTERS, level + 1, level + 1)
+            if job.export then
+                local level = math.clamp(math.floor((onMesh.y - area.base) / area.per + 0.5), 0, #LETTERS - 1)
+                char = string.sub(LETTERS, level + 1, level + 1)
+            end
             table.insert(job.walk, onMesh) -- (the blocked-spot pass's cells, with their exact floor height)
         end
-        table.insert(job.row, char)
+        if job.export then
+            table.insert(job.row, char)
+        end
         budget -= 1
         job.x += area.step
         if job.x > area.x1 then
-            Log.Info(string.format("NAVMAP row %g x0 %d step %g %s", job.z, area.x0, area.step, table.concat(job.row)))
+            if job.export then
+                Log.Info(string.format("NAVMAP row %g x0 %d step %g %s", job.z, area.x0, area.step, table.concat(job.row)))
+                job.row = {}
+            end
             job.rows += 1
-            job.row, job.x = {}, area.x0
+            job.x = area.x0
             job.z -= area.step
             if job.z < area.z0 then
                 job.done = true
-                Log.Info(string.format("NAVMAP done: %d rows", job.rows))
+                if job.export then
+                    Log.Info(string.format("NAVMAP done: %d rows", job.rows))
+                end
                 return
             end
         end

@@ -44,9 +44,6 @@ local Config = {
     -- Chance a bot spawns next to a squadmate instead of at a flag.
     SquadSpawnChance = 0.5,
 
-    -- On a map with no spawn points, bots spawn this many metres around a player of their team.
-    SpawnRingRadius = 6.0,
-
     -- Weapon slots a bot gets: 0 primary, 1 sidearm, 2 and 5 gadgets, 6 grenade.
     LoadoutSlots = { 0, 1, 2, 5, 6 },
 
@@ -82,11 +79,9 @@ local Config = {
     ---------------------------------------------------------------------------------------------------------------
 
     -- Switch to the next map in this list every TestRotationMinutes while no player is on. {} = off.
-    TestRotation = {} or {
-        { "Levels/MP/MP_ArcticFjord/MP_ArcticFjord", "Conquest0" },
-        { "Levels/MP/MP_ArcticFjord/MP_ArcticFjord", "Rush0" },
-        { "Levels/MP/MP_Rotterdam/MP_Rotterdam", "Breakthrough0" },
-    },
+    -- Example:
+    --   { { "Levels/MP/MP_ArcticFjord/MP_ArcticFjord", "Conquest0" }, { "Levels/MP/MP_Rotterdam/MP_Rotterdam", "Breakthrough0" } }
+    TestRotation = {},
     TestRotationMinutes = 7,
 
     -- Send a bot through a window every 25 s and log the result.
@@ -110,6 +105,9 @@ local Config = {
 
     -- Log every soldier's position every 2 s in Rush, for the trails page.
     TrailLog = false,
+
+    -- Record human pilots' flight paths at 10 Hz into the log, for tuning Flying.lua.
+    PlaneRecorder = false,
 }
 
 return Config
