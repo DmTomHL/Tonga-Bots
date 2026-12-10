@@ -855,8 +855,8 @@ function Driving.Consider(bot, feet, goal)
         local rideRange = (onShip and isWatercraft) and CLAIM_RANGE or RIDE_RANGE
         local movingFast = isWatercraft and ((v.velocityX or 0) ^ 2 + (v.velocityZ or 0) ^ 2) >= 16.0
         if drivableType(v.type) and id ~= bot.avoidVehicleId and v.entity.isValid and v.entity.acceptsPlayers
-            and not Bounds.IsOutside(v.position, team)
             and not movingFast and flat(feet, v.position) <= rideRange and not unloads[id]
+            and not Bounds.IsOutside(v.position, team) -- (after the cheap range test: a native call per vehicle)
             and not (justLanded and isWatercraft)
             and not (amphibiousType(v.type) and Driving.Walled(v.position)) then
             local driver = v.entity:GetPlayerInEntry(0)
@@ -894,9 +894,9 @@ function Driving.Consider(bot, feet, goal)
             end
             if gunPostType(v.type) and (not isAA or aaGunners < AA_MAX_GUNNERS_PER_TEAM)
                 and v.entity.isValid and v.entity.acceptsPlayers and not v.entity:GetPlayerInEntry(0)
-                and not Bounds.IsOutside(v.position, team)
                 and not (claims[key] and claims[key] ~= bot) and Clock.now >= (postBarred[id] or 0)
-                and flat(feet, v.position) <= POST_RANGE and flat(flag.position, v.position) <= POST_FLAG_RANGE then
+                and flat(feet, v.position) <= POST_RANGE and flat(flag.position, v.position) <= POST_FLAG_RANGE
+                and not Bounds.IsOutside(v.position, team) then
                 claims[key] = bot
                 bot.drive = newTrip(id, v.entity, v.type, 0, nil, "walking")
                 bot.drive.post = true
@@ -915,9 +915,9 @@ function Driving.Consider(bot, feet, goal)
         local id = v.id
         local key = seatKey(id, 0)
         if towableType(v.type) and not TankGun.IsAAGun(v.type) and v.entity.isValid and v.entity.acceptsPlayers and not v.entity:GetPlayerInEntry(0)
-            and not Bounds.IsOutside(v.position, team)
             and not (claims[key] and claims[key] ~= bot) and Clock.now >= (postBarred[id] or 0)
-            and flat(feet, v.position) <= POST_RANGE and enemyArmourNear(v.position, team, TOWABLE_ARMOUR_RANGE) then
+            and flat(feet, v.position) <= POST_RANGE and not Bounds.IsOutside(v.position, team)
+            and enemyArmourNear(v.position, team, TOWABLE_ARMOUR_RANGE) then
             claims[key] = bot
             bot.drive = newTrip(id, v.entity, v.type, 0, nil, "walking")
             bot.drive.post = true
@@ -935,8 +935,8 @@ function Driving.Consider(bot, feet, goal)
             local key = seatKey(id, 0)
             if aaGunPost(v.type) and v.entity.isValid and v.entity.acceptsPlayers and not v.entity:GetPlayerInEntry(0)
                 and not (claims[key] and claims[key] ~= bot) and Clock.now >= (postBarred[id] or 0)
-                and not Bounds.IsOutside(v.position, team)
-                and flat(feet, v.position) <= AA_POST_RANGE and enemyPlaneNear(v.position, team, AA_CLAIM_RANGE) then
+                and flat(feet, v.position) <= AA_POST_RANGE and not Bounds.IsOutside(v.position, team)
+                and enemyPlaneNear(v.position, team, AA_CLAIM_RANGE) then
                 claims[key] = bot
                 bot.drive = newTrip(id, v.entity, v.type, 0, nil, "walking")
                 bot.drive.post = true
@@ -954,10 +954,9 @@ function Driving.Consider(bot, feet, goal)
         for _, v in ipairs(Vehicles.List()) do
             local movingFast = ((v.velocityX or 0) ^ 2 + (v.velocityZ or 0) ^ 2) >= 4.0
             if watercraftType(v.type) and v.id ~= bot.avoidVehicleId and v.entity.isValid and v.entity.acceptsPlayers
-                and not wedged(v) and not Bounds.IsOutside(v.position, team)
-                and not unloads[v.id] and not movingFast
+                and not wedged(v) and not unloads[v.id] and not movingFast
                 and not v.entity:GetPlayerInEntry(0) and not claims[seatKey(v.id, 0)]
-                and flat(feet, v.position) <= CLAIM_RANGE
+                and flat(feet, v.position) <= CLAIM_RANGE and not Bounds.IsOutside(v.position, team)
                 and not (amphibiousType(v.type) and Driving.Walled(v.position)) then
                 if not onShip and onLand(feet) then
                     break
@@ -986,8 +985,9 @@ function Driving.Consider(bot, feet, goal)
         if boat and ashore == nil and flat(feet, v.position) < bestD then
             ashore = onLand(feet)
         end
+        -- (CLAIM_RANGE + 15: an amphibian counts 15 m nearer below; the range test saves a native area check per vehicle.)
         if drivableType(v.type) and id ~= bot.avoidVehicleId and v.entity.isValid and v.entity.acceptsPlayers and not wedged(v)
-            and not Bounds.IsOutside(v.position, team)
+            and flat(feet, v.position) <= CLAIM_RANGE + 15 and not Bounds.IsOutside(v.position, team)
             and not unloads[id] and not (boat and ashore ~= false) and not (justLanded and watercraftType(v.type))
             and not (amphibiousType(v.type) and Driving.Walled(v.position)) then
             -- (An amphibian counts 15 m nearer for a bot off the navmesh: it drives on ashore, and a parked one blocks
@@ -1551,7 +1551,8 @@ local function drive(bot, deltaTime, alive)
     if v and v.armour and d.vehicle and d.vehicle.isValid and bot.player.inVehicle then
         local onLandArmour = not (d.watercraft and not d.ashore)
         local outsideBounds = bot.bounds and bot.bounds.outside
-        local holdFire = onLandArmour and not outsideBounds and VehicleRepair.WantsHoldFire(v.id, bot.tankGun and bot.tankGun.lastHullTurnNeeded)
+        local holdFire = onLandArmour and not outsideBounds and VehicleRepair.WantsHoldFire(v.id,
+            bot.tankGun and bot.tankGun.lastHullTurnNeeded, bot.tankGun and bot.tankGun.lastCloseThreat)
         local gunStart = Perf.Start()
         local stop, turn, target = TankGun.Update(bot, v, alive, deltaTime, false, false, holdFire)
         Perf.Stop("tankGun", gunStart) -- (TEST PERF: inside "driving")
@@ -1579,6 +1580,9 @@ local function drive(bot, deltaTime, alive)
             bot.tankGun.lastHullTurnNeeded = hullTurnNeeded
         end
         local closeThreat = target ~= nil and (target.vehicle or (target.d or math.huge) <= REPAIR_CLOSE_THREAT_RANGE)
+        if bot.tankGun then
+            bot.tankGun.lastCloseThreat = closeThreat
+        end
         if onLandArmour and VehicleRepair.UpdateGround(bot, v, d, deltaTime, hullTurnNeeded, outsideBounds, closeThreat) then
             if bot.action.selfRepair then
                 d.calPhase = 0
@@ -1607,7 +1611,7 @@ local function drive(bot, deltaTime, alive)
     else
         d.fighting = false
         if bot.tankGun then
-            bot.tankGun.lastHullTurnNeeded = false
+            bot.tankGun.lastHullTurnNeeded, bot.tankGun.lastCloseThreat = false, false
         end
     end
     -- (A deployed vehicle shows in Vehicles' list on its next refresh - Vehicles.Track - so a moment without it is fine.)
@@ -3001,11 +3005,11 @@ local function nearestEnemyArmour(bot, d)
     local landOnly = not d.amphibious
     local best, bestD = nil, HUNT_RANGE
     for _, v in ipairs(Vehicles.List()) do
-        if v.id ~= own.id and v.armour and v.crewTeam ~= 0 and v.crewTeam ~= team
-            and not Bounds.IsOutside(v.position, team)
-            and not (landOnly and (Water.IsDeep(v.position) or inWaterHull(v.position, 0.8))) then
+        if v.id ~= own.id and v.armour and v.crewTeam ~= 0 and v.crewTeam ~= team then
+            -- (Distance first: this runs every tick for each armour crew without a target.)
             local dist = flat(own.position, v.position)
-            if dist < bestD then
+            if dist < bestD and not Bounds.IsOutside(v.position, team)
+                and not (landOnly and (Water.IsDeep(v.position) or inWaterHull(v.position, 0.8))) then
                 best, bestD = v, dist
             end
         end

@@ -88,20 +88,22 @@ end
 
 -- True while self-repair or pre-repair braking is active (or immediately due on this tick),
 -- so TankGun keeps tracking without firing phantom shots that UpdateGround would immediately clear.
--- Returns false when `hullTurnNeeded` is true unless self-repair is already active, breaking fixed-gun deadlocks.
-function VehicleRepair.WantsHoldFire(vehicleId, hullTurnNeeded)
+-- Returns false when `hullTurnNeeded` or `closeThreat` (last tick's: target within REPAIR_CLOSE_THREAT_RANGE or enemy
+-- armour) is true unless self-repair is already active - UpdateGround won't start a repair then, so holding fire would
+-- leave the tank silent in front of the enemy until it is hit again.
+function VehicleRepair.WantsHoldFire(vehicleId, hullTurnNeeded, closeThreat)
     local s = vehicleId and tracked[vehicleId] or nil
     if not s then
         return false
     end
     local now = Clock.now
     if isActiveRepairState(s, now) then
-        if hullTurnNeeded and not s.repairing then
+        if (hullTurnNeeded or closeThreat) and not s.repairing then
             return false
         end
         return true
     end
-    if hullTurnNeeded then
+    if hullTurnNeeded or closeThreat then
         return false
     end
     local hp, _, frac = readHealth(s.entity)
