@@ -114,6 +114,12 @@ function SquadLead.Think(bot)
         return at
     end
     o.squadLeadFlag = nil
+    -- Vehicle drivers (tanks/LVTs/cars) skip the 10-25 m pedestrian escort leash when no flag is ordered, so they
+    -- keep pushing frontline objectives instead of parking idly behind the human squad leader.
+    if bot.drive and bot.drive.phase == "driving" then
+        o.escort = nil
+        return nil
+    end
     -- Its own spot round the leader, picked again once the leader has moved off it.
     local e = o.escort
     if not e or flat(e.around, at) > ESCORT_LEASH then

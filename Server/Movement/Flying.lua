@@ -8,6 +8,7 @@ local Points = require('../Objectives/Points')
 local Perception = require('../Combat/Perception')
 local Vehicles = require('../Vehicles')
 local TankGun = require('../Combat/TankGun')
+local VehicleRepair = require('VehicleRepair')
 
 local Flying = {}
 local attackTarget -- (below)
@@ -19,8 +20,9 @@ local learned = {}
 -- Bombs: which input releases them isn't in the game data, so a pilot tries each key in turn; the bomb weapon's rounds
 -- dropping within BOMB_CHECK s settles it per plane type (a blast can't tell: terrain hits aren't reported).
 local EXTEND_TIME = 12.0    -- s of cruise after a pass, a release or an overrun
--- (Select-weapon + fire. Gadget1/2 are the plane's repair and smoke, so they aren't tried.)
+-- (Select-weapon slots only: never probe gadget1/gadget2 which hold repair/smoke on planes without gadget bombs.)
 local BOMB_KEYS = { "weapon2", "weapon3" }
+local BOMB_SLOT = { weapon2 = 2, weapon3 = 3 }
 local SECONDARY_CHECK = 1.0 -- s after the first aimed burst on the second slot: which weapon's rounds dropped
 local BOMB_WINDOW = 10.0   -- s a landing is looked for (logged only)
 -- (Shorter presses didn't release a bomb bay.)
@@ -50,7 +52,7 @@ local REVENGE_TIME = 30.0  -- s the attacker stays the preferred target
 local ARMOUR_WEIGHT = 0.6
 local ARMOUR_BOMB_WINDOW = 10.0 -- s after a release on armour its damage is the bomb's
 local BOMBS_EMPTY_TIME = 90.0 -- s without bomb runs after the known bomb key dropped nothing
-local BOMB_ALONG = 15.0    -- m: a release's predicted landing at most this far past the aim point
+local BOMB_ALONG = 18.0    -- m: a release's predicted landing at most this far past the aim point (symmetric with -6 m early)
 -- A target another bot plane already has counts this much farther for each: several dove on the same soldier.
 local CLAIM_PENALTY = 300.0
 -- Slow flight: nose down for speed (see the cruise's height hold).
@@ -205,28 +207,52 @@ local function trackTarget(f, target, deltaTime)
 end
 
 -- A loaded bomb rack's fall, m/s^2 (vehicle:GetWeaponAmmo gravity: its BulletEntityData Gravity), or nil with none.
--- (Plane bombs fall at 19.6, not 9.81; the Blockbuster at 7.5.)
-local function bombGravity(vehicle)
+-- Uses this flight's own confirmed bombWeapon when known (stored per plane instance so a second plane of the same type
+-- with a different specialization still bombs!), otherwise prefers real "bomb" ordnance over rocket specs.
+local function bombGravity(vehicle, f)
+    local bestBomb, bestOther = nil, nil
     for _, w in ipairs(vehicle:GetWeaponAmmo()) do
-        if w.ammo + math.max(w.spare, 0) > 0 and isBombWeapon(w.name) and (w.gravity or 0) > 0 then
-            return w.gravity
+        local rounds = w.ammo + math.max(w.spare, 0)
+        if rounds > 0 and (w.gravity or 0) > 0 then
+            if f and f.bombWeapon and w.name == f.bombWeapon then
+                return w.gravity
+            elseif isBombWeapon(w.name) then
+                if w.name:lower():find("bomb", 1, true) then
+                    if not bestBomb or w.gravity > bestBomb then
+                        bestBomb = w.gravity
+                    end
+                elseif not bestOther or w.gravity > bestOther then
+                    bestOther = w.gravity
+                end
+            end
         end
     end
-    return nil
+    if f and f.bombWeapon then
+        return nil -- this flight's confirmed bomb rack is empty until resupplied
+    end
+    return bestBomb or bestOther
 end
 
-local function bombKey(l)
-    l.bombKey = l.bombKey or 1
-    return BOMB_KEYS[l.bombKey]
+local function bombKey(f)
+    f.bombKey = f.bombKey or 1
+    return BOMB_KEYS[f.bombKey]
 end
 
 -- The release: the key pressed for 0.4 s (select-weapon 2 then fire for weapon2), the drop noted for the blast check.
 local function dropBomb(bot, f, l, target, range, lead, height, miss)
-    local key = l.bombConfirmed or bombKey(l)
+    local key = f.bombConfirmed or bombKey(f)
     if not key then
-        -- Every key was ruled out while this run was on (l.noBombs): a gun run instead.
+        -- Every key was ruled out while this run was on (f.noBombs): a gun run instead.
         f.runKind = "guns"
         return
+    end
+    if l and not l.loadoutLogged and f.vehicle and f.vehicle.GetWeaponAmmo then
+        l.loadoutLogged = true
+        local parts = {}
+        for idx, w in ipairs(f.vehicle:GetWeaponAmmo() or {}) do
+            parts[#parts + 1] = string.format("%d:%s(%d+%d,g=%.1f)", idx, tostring(w.name), w.ammo or 0, w.spare or 0, w.gravity or 0)
+        end
+        Log.Info(string.format("plane loadout: %s - [%s]", f.short, table.concat(parts, " | ")))
     end
     f.press = { key = key, untilT = Clock.now + BOMB_PRESS }
     drops[bot.player.id] = { bot = bot, flight = f, key = key, at = Clock.now, stepAt = Clock.now, target = target.position, lead = lead,
@@ -265,6 +291,16 @@ local function settleSecondary(bot, f)
         #spent > 0 and table.concat(spent, ", ") or "no rounds spent"))
 end
 
+-- A press cut off (pull-up, ceiling, area turn) before any bomb left says nothing about its key: its drop is forgotten
+-- so settleDrops doesn't count it as a key that released nothing.
+local function cancelPress(bot, f)
+    local drop = drops[bot.player.id]
+    if f.press and not f.press.drops and drop and drop.flight == f and not drop.checked then
+        drops[bot.player.id] = nil
+    end
+    f.press = nil
+end
+
 local function pressBombKey(bot, f)
     local press = f.press
     local action = bot.action
@@ -290,7 +326,7 @@ local function pressBombKey(bot, f)
         return
     end
     -- The slot selected, then fire held once it's in hand (the press's last BOMB_FIRE s).
-    action.selectWeapon = press.key == "weapon3" and 3 or 2
+    action.selectWeapon = BOMB_SLOT[press.key] or 2
     action.fire = press.untilT - Clock.now < BOMB_FIRE
     -- When each bomb really left, against the press (logged only: the release assumes BOMB_PRESS - BOMB_FIRE).
     local bombs = 0
@@ -317,41 +353,47 @@ local function settleDrops()
             drop.checked = true
             local plane = drop.flight.vehicle
             local after = plane.isValid and weaponRounds(plane) or {}
-            local changed, bombed = {}, false
+            local changed, bombed, bombedName = {}, false, nil
             for name, before in pairs(drop.before) do
                 local now = after[name]
                 if now and now < before then
                     table.insert(changed, string.format("%s %d -> %d", name, before, now))
-                    bombed = bombed or isBombWeapon(name)
+                    if isBombWeapon(name) then
+                        bombed = true
+                        bombedName = bombedName or name
+                    end
                 end
             end
-            local l = learned[drop.typeName]
+            local fl = drop.flight
             local short = drop.typeName:match("[^/]+$") or drop.typeName
             Log.Limited("plane bomb check", string.format("%s's %s release (%s): %s", drop.bot.name, short, drop.key,
                 #changed > 0 and table.concat(changed, ", ") or "no weapon's rounds dropped"))
-            if not bombed and l and l.bombConfirmed == drop.key then
+            if not bombed and fl and fl.bombConfirmed == drop.key then
                 -- The known key dropped nothing: this rack is spent (other bomb rounds aboard may not be on it).
                 -- No bomb runs for this flight for a while.
-                drop.flight.bombsEmptyUntil = Clock.now + BOMBS_EMPTY_TIME
+                fl.bombsEmptyUntil = Clock.now + BOMBS_EMPTY_TIME
                 Stats.Add("planeBombRackEmpty")
             end
             if bombed then
                 Stats.Add("planeBombsReleased")
-                if l and not l.bombConfirmed then
-                    l.bombConfirmed = drop.key
+                if bombedName and not fl.bombWeapon then
+                    fl.bombWeapon = bombedName
+                end
+                if fl and not fl.bombConfirmed then
+                    fl.bombConfirmed = drop.key
                     Log.Info(string.format("plane bombs: %s - %s releases the bombs (%s)", short, drop.key, table.concat(changed, ", ")))
                 end
-            elseif l and not l.bombConfirmed and BOMB_KEYS[l.bombKey] == drop.key then
+            elseif fl and not fl.bombConfirmed and BOMB_KEYS[fl.bombKey] == drop.key then
                 Stats.Add("planeBombNoDrop")
                 Log.Info(string.format("plane bombs: %s - %s released nothing", short, drop.key))
-                l.bombKey = l.bombKey + 1
-                if l.bombKey > #BOMB_KEYS then
-                    l.noBombs = true
+                fl.bombKey = fl.bombKey + 1
+                if fl.bombKey > #BOMB_KEYS then
+                    fl.noBombs = true
                     Log.Info(string.format("plane bombs: %s - no key released a bomb, bomb runs off", short))
                 elseif plane.isValid then
                     -- The next key, now.
-                    drop.key, drop.stepAt, drop.before, drop.checked = BOMB_KEYS[l.bombKey], Clock.now, after, false
-                    drop.flight.press = { key = drop.key, untilT = Clock.now + BOMB_PRESS }
+                    drop.key, drop.stepAt, drop.before, drop.checked = BOMB_KEYS[fl.bombKey], Clock.now, after, false
+                    fl.press = { key = drop.key, untilT = Clock.now + BOMB_PRESS }
                 end
             end
         end
@@ -398,11 +440,11 @@ local MAX_DIVE = 0.35       -- rad nose down on a run
 local FIRE_RANGE = 400.0    -- m
 -- (From the 150 m cruise a bomb needs ~440 m of lead, leaving no room to line up; humans bomb from 37-54 m.)
 local BOMB_AGL = 60.0       -- m over the ground a bomb run comes down to
-local BOMB_GLIDE = 0.15     -- rad: the steepest slope a bomb run is planned on (flown at up to MAX_DESCENT x 1.5)
+local BOMB_GLIDE = 0.22     -- rad: the steepest slope a bomb run is planned on (flown at up to MAX_DESCENT x 1.8)
 local AIR_TARGET_AGL = 100.0 -- m over the ground an enemy plane must be for a chase (airInReach)
 local SKY_CHECK = 60.0     -- m straight up from a ground target that must be clear (openSky)
-local BOMB_ACROSS = 8.0    -- m to the side of the target a release may land (a 500 lb bomb's BlastRadius is 12)
-local BOMB_HIGH = 40.0    -- m over BOMB_AGL (over the target) a release may still come
+local BOMB_ACROSS = 11.5   -- m to the side of the target a release may land (a 500 lb bomb's BlastRadius is 12)
+local BOMB_HIGH = 55.0    -- m over BOMB_AGL (over the target) a release may still come
 -- (Long enough to outlast a dogfight between bomb picks.)
 local BOMB_LOW_TIME = 60.0  -- s after the extension a too-high bomb run's plane cruises at BOMB_LOW_AGL
 -- (Lower flew into tall objects thinner than the look-ahead rays; 110 still leaves room to glide down.)
@@ -759,7 +801,8 @@ function attackTarget(bot, f, p, heading)
     end
     -- Crewed enemy vehicles, for a plane with bombs only (guns barely scratch armour).
     local l = learned[f.typeName]
-    if l and not l.noBombs and f.secondary ~= "gun" and Clock.now >= (f.bombsEmptyUntil or 0) and bombGravity(f.vehicle) then
+    local canBomb = not f.noBombs and f.secondary ~= "gun" and Clock.now >= (f.bombsEmptyUntil or 0) and bombGravity(f.vehicle, f)
+    if canBomb then
         for _, v in ipairs(Vehicles.List()) do
             local entry = groundEntry(v, bot.player.teamId)
             if entry then
@@ -936,6 +979,21 @@ local function setPhase(f, phase)
     f.phase, f.phaseStart = phase, Clock.now
 end
 
+-- Module-level zero-allocation helpers for terrain look-ahead in Flying.Update.
+local function ignoreDiveTargetGround(f, p, hit)
+    if not hit then
+        return false
+    end
+    return f.diving and f.divePoint ~= nil and not f.targetAir
+        and hit.position.y < f.divePoint.y + 15
+        and vector.magnitude(hit.position - p) > vector.magnitude(f.divePoint - p) - 80
+end
+
+local function arcPoint(p, flatSpeed, w, track, vy, s)
+    return p + vector.create(flatSpeed / w * (math.cos(track) - math.cos(track + w * s)), vy * s,
+        flatSpeed / w * (math.sin(track + w * s) - math.sin(track)))
+end
+
 -- One think while bot.flight: writes bot.move (forward = throttle, pitch, roll, turn = yaw). False when the flight is
 -- over (out of the plane, or the plane gone).
 function Flying.Update(bot, deltaTime)
@@ -1062,9 +1120,11 @@ function Flying.Update(bot, deltaTime)
     local middle = mapMiddle() or p
     local dx, dz = middle.x - p.x, middle.z - p.z
     local away = math.sqrt(dx * dx + dz * dz)
-    -- (Straight on inside ORBIT_RADIUS, not a circle: a circle was ~1 km wide and left the combat area.)
-    local wantHeading = away > ORBIT_RADIUS and math.atan2(dx, dz) or a.heading
-    local attackPitch = nil
+    -- Hold the release flight-path pitch while an armed bomb bay is opening/detaching (~0.65 s) so pulling up early
+    -- does not change vy/fall time and lob the bomb past the target!
+    local bombDetaching = f.press ~= nil and Clock.now < (f.press.untilT - BOMB_FIRE + 0.15)
+    local wantHeading = (not bombDetaching and away > ORBIT_RADIUS) and math.atan2(dx, dz) or a.heading
+    local attackPitch = bombDetaching and (f.bombReleasePitch or math.clamp(a.pitch, -0.15, 0.05)) or nil
     bot.action.fire = false
     f.bombLining = false
     -- Just hit by an enemy plane: break toward it (the turn that takes it off this plane's tail) for EVADE_TIME s, the
@@ -1100,18 +1160,18 @@ function Flying.Update(bot, deltaTime)
             local truePitch = math.atan2(ty, range)
             local picked = f.runKind == nil
             if picked then
-                f.bombGravity = Clock.now >= (f.bombsEmptyUntil or 0) and bombGravity(f.vehicle) or nil
-                f.runKind = (not target.air and not l.noBombs and f.secondary ~= "gun" and f.bombGravity
+                f.bombGravity = Clock.now >= (f.bombsEmptyUntil or 0) and bombGravity(f.vehicle, f) or nil
+                f.runKind = (not target.air and not f.noBombs and f.secondary ~= "gun" and f.bombGravity
                     and (target.ground or math.random() < 0.5 or Clock.now < (f.bombLowUntil or 0))) and "bomb" or "guns"
             end
             local gravity = f.bombGravity or BOMB_GRAVITY
             -- Where a release from BOMB_AGL over the target would be: the glide down to it has to fit before that.
             local lowLead = f.speed * math.sqrt(2 * BOMB_AGL / gravity)
             if picked then
-                -- No room for a BOMB_GLIDE slope down to BOMB_AGL: away and low first, the next pick from there.
+                -- No room for a BOMB_GLIDE slope down to releasable height: away and low first, the next pick from there.
                 -- A plane already in its low cruise flies it anyway.
                 if f.runKind == "bomb" and Clock.now >= (f.bombLowUntil or 0)
-                    and range - lowLead < math.max(-ty - BOMB_AGL, 0) / math.tan(BOMB_GLIDE) then
+                    and range - lowLead < math.max(-ty - (BOMB_AGL + BOMB_HIGH * 0.6), 0) / math.tan(BOMB_GLIDE) then
                     Stats.Add("planeBombGoLow")
                     Log.Limited("plane bomb low", string.format("%s's %s: %.0f m over %s, %.0f m off - no room to come down, extending low first",
                         bot.name, f.short, -ty, target.player.name, range))
@@ -1123,15 +1183,15 @@ function Flying.Update(bot, deltaTime)
             if not target then
                 -- (Extending low.)
             elseif f.runKind == "bomb" then
-                -- A level bomb run: released where the fall carries the bomb onto the target. The bomb inherits the
-                -- plane's whole velocity: its sink shortens the fall, the lead is the flat speed.
+                -- Fire is held only once the slot is in hand, BOMB_PRESS - BOMB_FIRE s after the press.
+                -- Account for altitude lost during that delay so diving bomb releases don't systematically land short!
+                local delay = BOMB_PRESS - BOMB_FIRE
                 local v = f.velocity or vector.create(0, 0, 0)
                 local sink = -v.y
-                local fall = (math.sqrt(sink * sink + 2 * gravity * math.max(-ty, 1)) - sink) / gravity
+                local dropHeight = math.max(-ty - sink * delay, 1)
+                local fall = (math.sqrt(sink * sink + 2 * gravity * dropHeight) - sink) / gravity
                 local flat = math.sqrt(v.x * v.x + v.z * v.z)
                 local lead = (flat > 1 and flat or f.speed) * fall
-                -- Fire is held only once the slot is in hand, BOMB_PRESS - BOMB_FIRE s after the press.
-                local delay = BOMB_PRESS - BOMB_FIRE
                 -- At where the target will be when the bomb lands (a runner covers 15-20 m; the blast radius is 12 m).
                 trackTarget(f, target, deltaTime)
                 local aim = target.position + f.targetVel * (delay + fall)
@@ -1151,10 +1211,11 @@ function Flying.Update(bot, deltaTime)
                 local slope = -math.atan2(-ty - BOMB_AGL, math.max(range - lowLead, 100))
                 -- (The floor over the highest ground ahead, as the cruise holds it, not only the ground below.)
                 local floorAgl = math.min(agl, f.aheadClearance or agl)
-                attackPitch = math.clamp(math.max(slope, (BOMB_AGL - floorAgl) * 0.01), -MAX_DESCENT * 1.5, MAX_CLIMB)
-                -- Pressed as the predicted landing point reaches the target: within BOMB_ACROSS across and 0..BOMB_ALONG
-                -- along (later lands past the blast radius; an overrun comes round again).
-                local releasing = math.abs(across) < BOMB_ACROSS and along >= 0 and along < BOMB_ALONG
+                attackPitch = math.clamp(math.max(slope, (BOMB_AGL - floorAgl) * 0.01), -MAX_DESCENT * 1.8, MAX_CLIMB)
+                -- Pressed as the predicted landing point reaches the target: symmetric [-6..BOMB_ALONG] window plus
+                -- zero-crossing capture so coarse tick steps never jump over the release point.
+                local crossed = f.prevAlong ~= nil and f.prevAlong < 0 and along >= 0 and along < 28.0 and math.abs(across) < 15.0
+                local releasing = (math.abs(across) < BOMB_ACROSS and along >= -6.0 and along < BOMB_ALONG) or crossed
                 -- (Diagnostics: the drop point passing the target with no release - why.)
                 if f.prevAlong and f.prevAlong < 0 and along >= 0 and not releasing then
                     Stats.Add("planeBombWindowMissed")
@@ -1170,12 +1231,13 @@ function Flying.Update(bot, deltaTime)
                         bot.name, f.short, target.player.name, -ty, agl, range))
                     f.target, f.runKind, f.extendUntil = nil, nil, Clock.now + EXTEND_TIME
                     f.bombLowUntil = Clock.now + EXTEND_TIME + BOMB_LOW_TIME
-                elseif releasing then
+                elseif releasing and not f.pullingUp then
                     local miss = string.format("lands %+.0f m along, %+.0f m across, target moving %.1f m/s", along, across,
                         vector.magnitude(f.targetVel))
+                    f.bombReleasePitch = math.clamp(a.pitch, -0.22, 0.08)
                     dropBomb(bot, f, l, target, range, lead, -ty, miss)
-                elseif range < lead + 250 and turnError > BOMB_LINEUP * 2 then
-                    -- Not lined up by now: the release point would be overrun - a gun run on it instead.
+                elseif range < lead + 120 and turnError > BOMB_LINEUP * 2.5 then
+                    -- Not lined up by now (~1.4 s from release and still >21 deg off): convert to guns or go around.
                     Stats.Add("planeBombToGuns")
                     f.runKind = "guns"
                     -- (Not on a vehicle: the guns barely scratch armour - round again.)
@@ -1333,6 +1395,14 @@ function Flying.Update(bot, deltaTime)
         end
     end
     pressBombKey(bot, f)
+    -- Re-evaluate bombDetaching AFTER dropBomb() may have armed f.press on this very tick!
+    bombDetaching = f.press ~= nil and Clock.now < (f.press.untilT - BOMB_FIRE + 0.15)
+    if bombDetaching and not attackPitch then
+        attackPitch = f.bombReleasePitch or math.clamp(a.pitch, -0.15, 0.05)
+    end
+    -- Defensive smoke / quick-repair on heavy hits during safe flight (never overrides active bomb-slot press or pull-up).
+    local safeCruise = not f.diving and not bot.action.fire and not f.press and not f.pullingUp
+    VehicleRepair.UpdatePlane(bot, f, deltaTime, safeCruise)
     settleDrops()
     settleShots()
     -- Ground ahead, or under TERRAIN_FLOOR m: wings level and climb, over everything else. Looked for along where the
@@ -1340,11 +1410,7 @@ function Flying.Update(bot, deltaTime)
     local path = (f.velocity and f.speed > 20) and f.velocity / f.speed or t.forward
     -- (7 s: a turn away at 75 m/s banked 1.0 needs a ~320 m radius.)
     local aheadHit = RaycastManager:Raycast(p + path * 10, p + path * (10 + math.max(f.speed, 40) * 7), GROUND_FLAGS)
-    -- In a dive on a ground target, ignore ground at or past the target at its height: the nose points there, and the
-    -- dive's own pull-out handles it. (Not on a plane: the chase follows it past its point.)
-    if aheadHit and f.diving and f.divePoint and not f.targetAir
-        and vector.magnitude(aheadHit.position - p) > vector.magnitude(f.divePoint - p) - 80
-        and aheadHit.position.y < f.divePoint.y + 15 then
+    if ignoreDiveTargetGround(f, p, aheadHit) then
         aheadHit = nil
     end
     -- And from either wingtip, WING_PROBE s out: the middle ray misses thin tall things.
@@ -1354,14 +1420,17 @@ function Flying.Update(bot, deltaTime)
         if length > 1e-3 then
             side = side / length * WING_HALF
             local reach = path * (math.max(f.speed, 40) * WING_PROBE)
-            for _, s in ipairs({ side, -side }) do
-                local from = p + s + path * 10
-                local hit = RaycastManager:Raycast(from, from + reach, GROUND_FLAGS)
-                if hit and not (f.diving and f.divePoint and not f.targetAir and hit.position.y < f.divePoint.y + 15
-                    and vector.magnitude(hit.position - p) > vector.magnitude(f.divePoint - p) - 80) then
-                    aheadHit = hit
+            local fromL = p + side + path * 10
+            local hitL = RaycastManager:Raycast(fromL, fromL + reach, GROUND_FLAGS)
+            if hitL and not ignoreDiveTargetGround(f, p, hitL) then
+                aheadHit = hitL
+                Stats.Add("planeWingProbeHits")
+            else
+                local fromR = p - side + path * 10
+                local hitR = RaycastManager:Raycast(fromR, fromR + reach, GROUND_FLAGS)
+                if hitR and not ignoreDiveTargetGround(f, p, hitR) then
+                    aheadHit = hitR
                     Stats.Add("planeWingProbeHits")
-                    break
                 end
             end
         end
@@ -1375,16 +1444,12 @@ function Flying.Update(bot, deltaTime)
     local w = f.trackRate or 0
     if not aheadHit and math.abs(w) > 0.05 and f.velocity then
         local flatSpeed = math.sqrt(f.velocity.x ^ 2 + f.velocity.z ^ 2)
-        local function onArc(s)
-            return p + vector.create(flatSpeed / w * (math.cos(track) - math.cos(track + w * s)), f.velocity.y * s,
-                flatSpeed / w * (math.sin(track + w * s) - math.sin(track)))
-        end
-        local from = onArc(0.15)
-        for _, s in ipairs({ 1, 2, 3 }) do
-            local to = onArc(s)
+        local vy = f.velocity.y
+        local from = arcPoint(p, flatSpeed, w, track, vy, 0.15)
+        for s = 1, 3 do
+            local to = arcPoint(p, flatSpeed, w, track, vy, s)
             local hit = RaycastManager:Raycast(from, to, GROUND_FLAGS)
-            if hit and not (f.diving and f.divePoint and not f.targetAir and hit.position.y < f.divePoint.y + 15
-                and vector.magnitude(hit.position - p) > vector.magnitude(f.divePoint - p) - 80) then
+            if hit and not ignoreDiveTargetGround(f, p, hit) then
                 aheadHit = hit
                 Stats.Add("planeTurnProbeHits")
                 break
@@ -1428,6 +1493,7 @@ function Flying.Update(bot, deltaTime)
                 bot.name, f.short, aheadHit and string.format("ground %.0f m ahead", vector.magnitude(aheadHit.position - p)) or "too low", agl, a.pitch))
             f.target, f.fireTime, f.bestAim, f.diving, f.runKind, f.extendUntil = nil, 0, nil, false, nil, Clock.now + EXTEND_TIME
         end
+        cancelPress(bot, f)
         bot.action.fire = false
         -- (Slow planes stall on a hard pull: under 70 m/s a gentle climb, under PULL_UP_MIN_SPEED only as much nose as
         -- stops the sink, at most 0.1. Close terrain ahead with good airspeed pulls harder to clear the ridge.)
@@ -1516,6 +1582,7 @@ function Flying.Update(bot, deltaTime)
             Stats.Add("planeCeilings")
         end
         attackPitch = CEILING_DIVE
+        cancelPress(bot, f)
         bot.action.fire = false
     end
     f.overCeiling = ceiling
@@ -1534,6 +1601,7 @@ function Flying.Update(bot, deltaTime)
         if not f.pullingUp then
             wantHeading = math.atan2(middle.x - p.x, middle.z - p.z)
         end
+        cancelPress(bot, f)
         bot.action.fire = false
     end
     f.outside = outside
@@ -1571,6 +1639,9 @@ function Flying.Update(bot, deltaTime)
     -- rollLead s ahead, by the error's own rate: the bank lags its want and would swing the heading through the aim.
     local errorRate = (f.lastHeadingError and deltaTime > 0) and wrapPi(headingError - f.lastHeadingError) / deltaTime or 0
     f.lastHeadingError = headingError
+    if f.pullingUp or ceiling or outside then
+        f.bombLining = false
+    end
     -- (Gain 5 in a dive: at 3 the heading stayed off.)
     local fine = f.diving or f.bombLining
     -- (A longer lead on a bomb line-up: the bank lags its want ~1 s there.)
@@ -1646,7 +1717,7 @@ function Flying.Update(bot, deltaTime)
         pitchInput = (a.inverted and a.pitch < -0.15) and -0.25 or 0
     -- (Pull-turn down to 0.1 rad with a target, so the release's tighter line-up is reached; not in a dive, where it
     -- would drop the nose aim.)
-    elseif math.abs(headingError) > ((f.target and not f.diving) and 0.1 or 0.25) and (not f.pullingUp or f.hardTurn) and not ceiling
+    elseif not f.bombLining and math.abs(headingError) > ((f.target and not f.diving) and 0.1 or 0.25) and (not f.pullingUp or f.hardTurn) and not ceiling
         and not regain then
         -- (Eased off past 0.35 rad nose up, as humans turn; past 0.05 on a bomb run or its low cruise, where the pull
         -- would otherwise climb the plane above release height.)
