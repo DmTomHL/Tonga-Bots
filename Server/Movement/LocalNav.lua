@@ -25,7 +25,11 @@ local HOLD_STRAFE_FLAGS = RayCastFlags and bit32 and bit32.bor(
     RayCastFlags.DontCheckRagdoll or 0, RayCastFlags.DontCheckCharacter or 0,
     RayCastFlags.DontCheckPhantoms or 0) or 0
 
-local MAX_FLOOR_DY = 1.85       -- vertical tolerance for same-floor waypoint/friendly checks (m)
+local MAX_FLOOR_DY = 1.85 -- vertical tolerance for same-floor waypoint/friendly checks (m)
+local WAYPOINT_PASS_DIST = 4.0 -- max lateral distance to advance past an intermediate waypoint (m)
+local WAYPOINT_BYPASS_DIST = 5.5 -- extended bypass distance around a wide obstacle when line to next is open (m)
+local WAYPOINT_BYPASS_MARGIN = 1.0 -- closer to nextPoint than current required for extended obstacle bypass (m)
+local WAYPOINT_BYPASS_CHECK_TTL = 0.5 -- s cooldown between NavMesh:CanGoStraight bypass queries on the same waypoint
 local TEAM_CACHE_TTL = 0.20     -- refresh team positions at 5 Hz across all bots on that team
 local TRAFFIC_DIST = 2.10       -- friendly ahead within this range counts as body-block traffic, not a solid wall
 local TRAFFIC_COS = 0.42        -- ~65 deg half-cone ahead
@@ -52,6 +56,63 @@ local aliveGrid = nil           -- { buckets = { [cellKey] = {...} }, at = numbe
 local aliveTeamEntries = {}     -- teamId -> { { id, x, y, z }, ... } built in UpdateAliveGrid for O(32) CrowdHeat
 local squadCorridors = {}       -- "team:squad" -> { at = number, goal = vec, path = { vec, ... } }
 local dangerSpots = {}          -- teamId -> { next = int, list = { { x, z, at, w }, ... } }
+local doorFlow = {}             -- teamId -> { [cellKey] = { fx, fz, at } } active chokepoint flow wave (1.6 s TTL)
+local DOOR_FLOW_TTL = 1.6
+
+-- 12-slot zero-allocation Context Steering tables (Andrew Fray, Game AI Pro 2):
+-- Slot 1 is straight ahead (0 rad); slots step counter-clockwise by 30 deg (pi/6).
+local CTX_SLOTS = 12
+local CTX_STEP = (2.0 * math.pi) / CTX_SLOTS
+local CTX_ANGLES = {}
+local CTX_COS = {}
+local CTX_SIN = {}
+local CTX_INT = {}
+local CTX_DNG = {}
+local CTX_PROBED = {}
+local CTX_PROBE_PRIMARY = { 2, 12, 3, 11 } -- +/-30 deg, +/-60 deg
+local CTX_PROBE_WIDE = { 4, 10 } -- +/-90 deg
+local CTX_PROBE_ESCAPE = { 5, 9 } -- +/-120 deg
+for i = 1, CTX_SLOTS do
+    local a = (i - 1) * CTX_STEP
+    if a > math.pi then
+        a = a - 2.0 * math.pi
+    end
+    CTX_ANGLES[i] = a
+    CTX_COS[i] = math.cos(a)
+    CTX_SIN[i] = math.sin(a)
+    CTX_INT[i] = 0.0
+    CTX_DNG[i] = 0.0
+    CTX_PROBED[i] = false
+end
+
+-- Sparse 2D Modular Tactical Influence Grid (Dave Mark, Game AI Pro 2 Ch. 30):
+-- Coarse 12 m cells keyed by integer (cx * 65536 + cz) with 3x3 kernel stamping and lazy exponential decay.
+-- Three decoupled atomic layers per team: friendly crowd density (2 Hz), enemy threat/deaths (half-life ~22 s),
+-- and dynamic stuck/choke hotspots (half-life ~38 s).
+local INF_CELL = 12.0
+local INV_INF_CELL = 1.0 / INF_CELL
+local INF_CROWD_PERIOD = 0.50
+local INF_THREAT_LAMBDA = 0.032 -- ln(2) / ~21.7 s
+local INF_CHOKE_LAMBDA = 0.018 -- ln(2) / ~38.5 s
+local INF_MAX_VALUE = 6.0
+local infCrowd = {} -- teamId -> { [cellKey] = val } (reused via clearTable)
+local infSquadCrowd = {} -- teamId -> { [squadId] = { [cellKey] = val } } (reused via clearTable, excludes own squad)
+local infCrowdAt = -1e9
+
+local function clearTable(t)
+    if table.clear then
+        table.clear(t)
+    else
+        for k in pairs(t) do
+            t[k] = nil
+        end
+    end
+end
+local infThreat = {} -- teamId -> { [cellKey] = { v = num, t = num } }
+local infChoke = {} -- teamId -> { [cellKey] = { v = num, t = num } }
+local INF_KERNEL_DX = { 0, -1, 1, 0, 0, -1, -1, 1, 1 }
+local INF_KERNEL_DZ = { 0, 0, 0, -1, 1, -1, 1, -1, 1 }
+local INF_KERNEL_W = { 1.0, 0.40, 0.40, 0.40, 0.40, 0.20, 0.20, 0.20, 0.20 }
 
 local function clamp(x, lo, hi)
     if x < lo then return lo end
@@ -138,6 +199,12 @@ function LocalNav.Reset()
     aliveTeamEntries = {}
     squadCorridors = {}
     dangerSpots = {}
+    doorFlow = {}
+    infCrowd = {}
+    infSquadCrowd = {}
+    infCrowdAt = -1e9
+    infThreat = {}
+    infChoke = {}
     wireSpots = {}
     wireNext = 1
 end
@@ -208,6 +275,83 @@ function LocalNav.WireAvoidSteer(feet, dx, dz)
     return nx / nl, nz / nl, true
 end
 
+local function stampLazyLayer(layersByTeam, team, x, z, weight, lambda, maxVal)
+    if not team then
+        return
+    end
+    local grid = layersByTeam[team]
+    if not grid then
+        grid = {}
+        layersByTeam[team] = grid
+    end
+    local now = Clock.now
+    local cx = math.floor(x * INV_INF_CELL)
+    local cz = math.floor(z * INV_INF_CELL)
+    local w = weight or 1.0
+    for i = 1, 9 do
+        local key = (cx + INF_KERNEL_DX[i]) * GRID_STRIDE + (cz + INF_KERNEL_DZ[i])
+        local add = w * INF_KERNEL_W[i]
+        local cell = grid[key]
+        if cell then
+            local age = now - cell.t
+            local prev = age > 0 and (cell.v * math.exp(-lambda * age)) or cell.v
+            cell.v = math.min(maxVal, prev + add)
+            cell.t = now
+        else
+            grid[key] = { v = math.min(maxVal, add), t = now }
+        end
+    end
+end
+
+local function sampleLazyLayer(layersByTeam, team, x, z, lambda)
+    local grid = team and layersByTeam[team]
+    if not grid then
+        return 0.0
+    end
+    local key = math.floor(x * INV_INF_CELL) * GRID_STRIDE + math.floor(z * INV_INF_CELL)
+    local cell = grid[key]
+    if not cell then
+        return 0.0
+    end
+    local age = Clock.now - cell.t
+    if age < 0 then
+        return cell.v
+    end
+    local val = cell.v * math.exp(-lambda * age)
+    if val < 0.02 then
+        grid[key] = nil
+        return 0.0
+    end
+    return val
+end
+
+local function sampleCrowdLayer(team, x, z, squadId, selfCx, selfCz)
+    local grid = team and infCrowd[team]
+    if not grid then
+        return 0.0
+    end
+    local gx = math.floor(x * INV_INF_CELL)
+    local gz = math.floor(z * INV_INF_CELL)
+    local key = gx * GRID_STRIDE + gz
+    local val = grid[key] or 0.0
+    if squadId and squadId > 0 then
+        local bySq = infSquadCrowd[team]
+        local sqGrid = bySq and bySq[squadId]
+        if sqGrid then
+            val -= sqGrid[key] or 0.0
+        end
+    elseif selfCx ~= nil and selfCz ~= nil then
+        local ddx = math.abs(gx - selfCx)
+        local ddz = math.abs(gz - selfCz)
+        if ddx == 0 and ddz == 0 then
+            val -= INF_KERNEL_W[1]
+        elseif ddx <= 1 and ddz <= 1 then
+            val -= (ddx + ddz == 1) and INF_KERNEL_W[2] or INF_KERNEL_W[6]
+        end
+    end
+    return val > 0.0 and val or 0.0
+end
+
 -- Ephemeral runtime memory of recent bot deaths & choke long-stucks (100% online, zero pre-baked waypoints).
 -- Online flanking uses this to steer squads around active meat-grinders on any map.
 function LocalNav.NoteDangerSpot(team, pos, weight)
@@ -222,6 +366,40 @@ function LocalNav.NoteDangerSpot(team, pos, weight)
     local idx = rec.next
     rec.list[idx] = { x = pos.x, z = pos.z, at = Clock.now, w = weight or 1.0 }
     rec.next = (idx % DANGER_CAP) + 1
+    stampLazyLayer(infThreat, team, pos.x, pos.z, weight or 1.0, INF_THREAT_LAMBDA, INF_MAX_VALUE)
+end
+
+-- Records a repeated stuck pocket or chokepoint into the sparse tactical influence grid so teammates detour around it.
+function LocalNav.NoteChokeSpot(team, pos, weight)
+    if not team or not pos then
+        return
+    end
+    stampLazyLayer(infChoke, team, pos.x, pos.z, weight or 1.0, INF_CHOKE_LAMBDA, INF_MAX_VALUE)
+end
+
+-- Samples combined tactical pressure (friendly crowd excluding self/own squad + enemy threat + stuck chokes) along 3 points of a corridor (O(3)).
+-- notFromFeet: the corridor doesn't start at the bot (a second leg), so a squadless bot's own stamp isn't taken off at a.
+function LocalNav.CorridorPressure(team, ax, az, bx, bz, bot, notFromFeet)
+    if not team then
+        return 0.0, 0.0, 0.0, 0.0
+    end
+    local squadId = (bot and bot.player and bot.player.squadId) or 0
+    local selfCx = (bot and squadId == 0 and not notFromFeet) and math.floor(ax * INV_INF_CELL) or nil
+    local selfCz = (bot and squadId == 0 and not notFromFeet) and math.floor(az * INV_INF_CELL) or nil
+    local crowdSum, threatSum, chokeSum = 0.0, 0.0, 0.0
+    for k = 1, 3 do
+        local t = k * 0.25
+        local px = ax + (bx - ax) * t
+        local pz = az + (bz - az) * t
+        crowdSum += sampleCrowdLayer(team, px, pz, squadId, selfCx, selfCz)
+        threatSum += sampleLazyLayer(infThreat, team, px, pz, INF_THREAT_LAMBDA)
+        chokeSum += sampleLazyLayer(infChoke, team, px, pz, INF_CHOKE_LAMBDA)
+    end
+    local crowd = crowdSum / 3.0
+    local threat = threatSum / 3.0
+    local choke = chokeSum / 3.0
+    local total = crowd * 0.65 + threat * 1.9 + choke * 1.5
+    return total, crowd, threat, choke
 end
 
 -- Decaying danger heat at (x, z) within `radius` metres for `team` (O(32) scalar loop, called only on flank picks).
@@ -346,6 +524,12 @@ function LocalNav.PickOnlineFlank(bot, feet, goalPos, team, avgFlagSpacing, allo
                     local heat = LocalNav.DangerHeat(team, onMesh.x, onMesh.z, dangerR) + midHeat * 0.65
                     local midCrowd = LocalNav.CrowdHeat(team, (feet.x + onMesh.x) * 0.5, (feet.z + onMesh.z) * 0.5, crowdR, myId)
                     local crowd = LocalNav.CrowdHeat(team, onMesh.x, onMesh.z, crowdR, myId) + midCrowd * 0.5
+                    -- Add modular sparse influence layers (2 Hz friendly density + decaying threat + stuck chokes).
+                    local leg1P, _, leg1T, leg1K = LocalNav.CorridorPressure(team, feet.x, feet.z, onMesh.x, onMesh.z, bot)
+                    local leg2P, _, leg2T, leg2K = LocalNav.CorridorPressure(team, onMesh.x, onMesh.z, goalPos.x, goalPos.z, bot, true)
+                    local chokePen = leg1K + leg2K
+                    heat = heat + (leg1T + leg2T) * 0.55 + chokePen * 0.70
+                    crowd = crowd + (leg1P + leg2P) * 0.25
                     if probe == 1 then
                         probe1Heat = heat
                         probe1Crowd = crowd
@@ -398,6 +582,7 @@ function LocalNav.UpdateAliveGrid(alive)
                     x = px,
                     y = py,
                     z = pz,
+                    squadId = other.player ~= nil and other.player.squadId or 0,
                     isHuman = other.player ~= nil and other.player.onlineId ~= 0,
                 }
                 local b = buckets[key]
@@ -420,6 +605,53 @@ function LocalNav.UpdateAliveGrid(alive)
     end
     aliveGrid = { buckets = buckets, at = Clock.now }
     aliveTeamEntries = byTeam
+
+    -- Update coarse 12 m friendly density influence layer at 2 Hz using 3x3 kernel splatting (reuse tables via clearTable).
+    if Clock.now - infCrowdAt >= INF_CROWD_PERIOD then
+        infCrowdAt = Clock.now
+        for _, grid in pairs(infCrowd) do
+            clearTable(grid)
+        end
+        for _, bySq in pairs(infSquadCrowd) do
+            for _, sqGrid in pairs(bySq) do
+                clearTable(sqGrid)
+            end
+        end
+        for tid, list in pairs(byTeam) do
+            local grid = infCrowd[tid]
+            if not grid then
+                grid = {}
+                infCrowd[tid] = grid
+            end
+            local bySq = infSquadCrowd[tid]
+            if not bySq then
+                bySq = {}
+                infSquadCrowd[tid] = bySq
+            end
+            for i = 1, #list do
+                local e = list[i]
+                local cx = math.floor(e.x * INV_INF_CELL)
+                local cz = math.floor(e.z * INV_INF_CELL)
+                local sqId = e.squadId or 0
+                local sqGrid = nil
+                if sqId > 0 then
+                    sqGrid = bySq[sqId]
+                    if not sqGrid then
+                        sqGrid = {}
+                        bySq[sqId] = sqGrid
+                    end
+                end
+                for k = 1, 9 do
+                    local key = (cx + INF_KERNEL_DX[k]) * GRID_STRIDE + (cz + INF_KERNEL_DZ[k])
+                    local w = INF_KERNEL_W[k]
+                    grid[key] = (grid[key] or 0.0) + w
+                    if sqGrid then
+                        sqGrid[key] = (sqGrid[key] or 0.0) + w
+                    end
+                end
+            end
+        end
+    end
 end
 
 -- Computes reciprocal separation push from nearby living soldiers using the shared 4 m spatial grid
@@ -684,6 +916,15 @@ function LocalNav.ApplyFriendlyYield(bot, feet, dx, dz, nearDoor)
     local rxSum, rzSum = 0.0, 0.0
     local yielded = false
     local speedScale = 1.0
+    local now = Clock.now
+
+    -- Active doorway flow wave (team-scoped zero-alloc cell lookup): teammates moving with the wave win right-of-way.
+    local doorCellKey = nearDoor and (cx * GRID_STRIDE + cz) or nil
+    local teamFlow = doorFlow[team]
+    local activeFlow = doorCellKey and teamFlow and teamFlow[doorCellKey] or nil
+    local hasFlow = activeFlow ~= nil and (now - activeFlow.at) < DOOR_FLOW_TTL
+    local selfWithFlow = hasFlow and ((dx * activeFlow.fx + dz * activeFlow.fz) > 0.45) or false
+    local selfYieldedDoor = false
 
     -- Left perpendicular of travel direction (dx, dz)
     local lx, lz = -dz, dx
@@ -706,32 +947,74 @@ function LocalNav.ApplyFriendlyYield(bot, feet, dx, dz, nearDoor)
                             if ahead > -0.15 then
                                 local weight = (radius - d) / radius
                                 local lat = (ox * lx + oz * lz) / d
+                                local headOn = (dx * m.fx + dz * m.fz) < -0.35
                                 local sideSign
-                                if math.abs(lat) > 0.18 then
+                                if headOn and math.abs(lat) < 0.48 then
+                                    -- Asymmetric right-hand rule bias across a wide head-on band breaks symmetric corridor/door freeze.
+                                    sideSign = -1.0
+                                elseif math.abs(lat) > 0.18 then
                                     -- Push away from the side the teammate occupies.
                                     sideSign = lat > 0 and -1.0 or 1.0
-                                elseif (dx * m.fx + dz * m.fz) < -0.3 then
-                                    -- Head-on approach: both keep to their own right -> opposite world sides!
+                                elseif headOn then
                                     sideSign = -1.0
                                 else
                                     -- Same-direction overtaking: deterministic left/right split by player.id.
                                     sideSign = (selfId < m.id) and 1.0 or -1.0
                                 end
+
                                 local push = weight * (nearDoor and ORCA_DOOR_PUSH or ORCA_OPEN_PUSH)
+                                if nearDoor then
+                                    local otherWithFlow = hasFlow and ((m.fx * activeFlow.fx + m.fz * activeFlow.fz) > 0.45) or false
+                                    local otherHasPriority
+                                    if otherWithFlow ~= selfWithFlow then
+                                        otherHasPriority = otherWithFlow
+                                    else
+                                        otherHasPriority = (selfId > m.id)
+                                    end
+                                    if headOn and otherHasPriority and d < 1.75 then
+                                        -- Head-on chokepoint pre-threshold yield: lower-priority bot steps aside and pauses
+                                        -- briefly so the higher-priority flow clears the doorframe/stair cleanly.
+                                        push = push * 1.40
+                                        local doorScale = d < 1.25 and 0.35 or 0.55
+                                        if doorScale < speedScale then
+                                            speedScale = doorScale
+                                        end
+                                        selfYieldedDoor = true
+                                    elseif headOn and not otherHasPriority then
+                                        -- Higher-priority head-on bot holds a tighter centerline through the chokepoint.
+                                        push = push * 0.45
+                                    elseif not headOn and d < 1.30 and ahead > 0.68 and selfId > m.id then
+                                        -- Same-direction file: mild spacing ease only (avoid braking squads on stairs).
+                                        speedScale = math.min(speedScale, 0.72)
+                                    end
+                                end
+
                                 rxSum = rxSum + lx * (sideSign * push)
                                 rzSum = rzSum + lz * (sideSign * push)
                                 yielded = true
-
-                                -- If a teammate is directly in front at a tight doorway, ease throttle briefly so they clear.
-                                if nearDoor and d < 1.35 and ahead > 0.65 and selfId > m.id then
-                                    speedScale = math.min(speedScale, 0.70)
-                                end
                             end
                         end
                     end
                 end
             end
         end
+    end
+
+    -- Refresh active doorway flow wave when punching through without yielding (isolated per team).
+    if doorCellKey and not selfYieldedDoor then
+        if not teamFlow then
+            teamFlow = {}
+            doorFlow[team] = teamFlow
+        end
+        local flow = teamFlow[doorCellKey]
+        if flow then
+            flow.fx, flow.fz, flow.at = dx, dz, now
+        else
+            teamFlow[doorCellKey] = { fx = dx, fz = dz, at = now }
+        end
+    end
+    if selfYieldedDoor and speedScale <= 0.56 then
+        Stats.Add("navDoorPreYields")
     end
 
     if not yielded then
@@ -757,6 +1040,205 @@ function LocalNav.ApplyFriendlyYield(bot, feet, dx, dz, nearDoor)
 
     Stats.Add("navOrcaYields")
     return nx, nz, true, speedScale
+end
+
+-- 3b. 12-Slot Context Steering Detour with Danger Masking and Sub-Slot Parabolic Gradient Interpolation
+-- (Andrew Fray, Game AI Pro 2). Invoked only when the straight chest probe is blocked; zero per-call heap allocations.
+-- Returns: outDx, outDz, detourYaw, found (bool).
+function LocalNav.ContextDetour(state, feet, dx, dz, probeLen, probeFn, nearDoor, bot)
+    local now = Clock.now
+    local fx, fy, fz = feet.x, feet.y, feet.z
+    local hasPrev = state ~= nil and state.lastDetourYaw ~= nil and (now - (state.lastDetourAt or -1e9)) < 2.2
+    local prevYaw = hasPrev and state.lastDetourYaw or 0.0
+
+    -- 1. Interest Map (goal alignment + detour hysteresis) and initial Danger Map (slot 1 is already known blocked).
+    for i = 1, CTX_SLOTS do
+        local goalInt = CTX_COS[i] > 0.0 and CTX_COS[i] or (CTX_COS[i] > -0.55 and 0.08 or 0.02)
+        local hyst = 0.0
+        if hasPrev then
+            local hc = math.cos(CTX_ANGLES[i] - prevYaw)
+            if hc > 0.0 then
+                hyst = 0.22 * hc
+            end
+        end
+        CTX_INT[i] = goalInt + hyst
+        CTX_DNG[i] = 0.0
+        CTX_PROBED[i] = false
+    end
+    CTX_DNG[1] = 1.0
+    CTX_PROBED[1] = true
+    -- Soft shoulder danger spill from blocked dead-ahead obstacle into +/-30 deg slots.
+    CTX_DNG[2] = 0.22
+    CTX_DNG[12] = 0.22
+
+    -- 2. Zero-ray Danger Projection from known nearby barbed wire spots.
+    for i = 1, #wireSpots do
+        local w = wireSpots[i]
+        if w and w.untilAt > now and math.abs(w.y - fy) <= MAX_FLOOR_DY then
+            local ox, oz = w.x - fx, w.z - fz
+            local d2 = ox * ox + oz * oz
+            if d2 > 1e-4 and d2 < 20.25 then -- within 4.5 m
+                local d = math.sqrt(d2)
+                -- Transform wire offset into goal-aligned local frame: forward = (dx, dz), left = (-dz, dx).
+                local locFwd = (ox * dx + oz * dz) / d
+                local locLeft = (ox * (-dz) + oz * dx) / d
+                local prox = clamp((4.5 - d) / 4.5, 0.0, 1.0)
+                for s = 2, CTX_SLOTS do
+                    local align = CTX_COS[s] * locFwd + CTX_SIN[s] * locLeft
+                    if align > 0.25 then
+                        local wd = prox * align * 0.90
+                        if wd > CTX_DNG[s] then
+                            CTX_DNG[s] = wd
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 3. Zero-ray Danger Projection from close same-floor teammates.
+    local player = bot and bot.player
+    local team = player and player.teamId
+    local selfId = (player and player.id) or 0
+    if team then
+        local snap = refreshTeamSnapshot(team)
+        local buckets = snap.buckets
+        local cx = math.floor(fx * INV_GRID_CELL)
+        local cz = math.floor(fz * INV_GRID_CELL)
+        for gx = cx - 1, cx + 1 do
+            local row = gx * GRID_STRIDE
+            for gz = cz - 1, cz + 1 do
+                local bucket = buckets[row + gz]
+                if bucket then
+                    for bi = 1, #bucket do
+                        local m = bucket[bi]
+                        if m.id ~= selfId and math.abs(m.y - fy) <= MAX_FLOOR_DY then
+                            local ox, oz = m.x - fx, m.z - fz
+                            local d2 = ox * ox + oz * oz
+                            if d2 > 1e-4 and d2 < 6.25 then -- within 2.5 m
+                                local d = math.sqrt(d2)
+                                local locFwd = (ox * dx + oz * dz) / d
+                                local locLeft = (ox * (-dz) + oz * dx) / d
+                                local prox = clamp((2.5 - d) / 2.5, 0.0, 1.0) * (nearDoor and 0.55 or 0.72)
+                                for s = 2, CTX_SLOTS do
+                                    local align = CTX_COS[s] * locFwd + CTX_SIN[s] * locLeft
+                                    if align > 0.30 then
+                                        local td = prox * align
+                                        if td > CTX_DNG[s] then
+                                            CTX_DNG[s] = td
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 4. Minimal staged ray probing: test primary (+/-30, +/-60 deg = 4 rays); expand to +/-90 or +/-120 if all blocked.
+    local anyOpen = false
+    for p = 1, #CTX_PROBE_PRIMARY do
+        local s = CTX_PROBE_PRIMARY[p]
+        local c, sn = CTX_COS[s], CTX_SIN[s]
+        local tx, tz = dx * c - dz * sn, dx * sn + dz * c
+        CTX_PROBED[s] = true
+        if probeFn(tx, tz, probeLen) then
+            CTX_DNG[s] = 1.0
+        else
+            anyOpen = true
+        end
+    end
+    if not anyOpen then
+        for p = 1, #CTX_PROBE_WIDE do
+            local s = CTX_PROBE_WIDE[p]
+            local c, sn = CTX_COS[s], CTX_SIN[s]
+            local tx, tz = dx * c - dz * sn, dx * sn + dz * c
+            CTX_PROBED[s] = true
+            if probeFn(tx, tz, probeLen) then
+                CTX_DNG[s] = 1.0
+            else
+                anyOpen = true
+            end
+        end
+    end
+    if not anyOpen then
+        for p = 1, #CTX_PROBE_ESCAPE do
+            local s = CTX_PROBE_ESCAPE[p]
+            local c, sn = CTX_COS[s], CTX_SIN[s]
+            local tx, tz = dx * c - dz * sn, dx * sn + dz * c
+            CTX_PROBED[s] = true
+            if probeFn(tx, tz, probeLen) then
+                CTX_DNG[s] = 1.0
+            else
+                anyOpen = true
+            end
+        end
+    end
+    if not anyOpen then
+        return dx, dz, 0.0, false
+    end
+
+    -- 5. Danger Masking and Winner Selection over probed open slots.
+    local bestIdx = 0
+    local bestScore = -1.0
+    for s = 2, CTX_SLOTS do
+        if CTX_PROBED[s] and CTX_DNG[s] < 0.85 then
+            local eff = CTX_INT[s] * (1.0 - 0.65 * CTX_DNG[s])
+            CTX_INT[s] = eff
+            if eff > bestScore then
+                bestScore = eff
+                bestIdx = s
+            end
+        else
+            CTX_INT[s] = 0.0
+        end
+    end
+    if bestIdx == 0 then
+        return dx, dz, 0.0, false
+    end
+
+    -- 6. Sub-Slot Parabolic Gradient Interpolation + wall-clearance margin (never interpolate into a blocked wall).
+    local leftIdx = (bestIdx == 1) and CTX_SLOTS or (bestIdx - 1)
+    local rightIdx = (bestIdx == CTX_SLOTS) and 1 or (bestIdx + 1)
+    local vC = CTX_INT[bestIdx]
+    local leftBlocked = CTX_PROBED[leftIdx] and CTX_DNG[leftIdx] >= 0.85
+    local rightBlocked = CTX_PROBED[rightIdx] and CTX_DNG[rightIdx] >= 0.85
+    local vL = (CTX_PROBED[leftIdx] and not leftBlocked) and CTX_INT[leftIdx] or 0.0
+    local vR = (CTX_PROBED[rightIdx] and not rightBlocked) and CTX_INT[rightIdx] or 0.0
+    local delta = 0.0
+    if vL > 0.0 or vR > 0.0 then
+        local denom = vL - 2.0 * vC + vR
+        if math.abs(denom) > 1e-4 then
+            delta = clamp(0.5 * (vL - vR) / denom, -0.42, 0.42)
+        end
+        if delta < 0.0 and vL <= 0.0 then
+            delta = 0.0
+        elseif delta > 0.0 and vR <= 0.0 then
+            delta = 0.0
+        end
+    end
+    -- Shoulder-clearance margin: when one adjacent slot is a solid wall and the other side is open, step >= 6.5 deg away.
+    if leftBlocked and vR > 0.0 and delta < 0.22 then
+        delta = 0.22
+    elseif rightBlocked and vL > 0.0 and delta > -0.22 then
+        delta = -0.22
+    end
+
+    local yaw = CTX_ANGLES[bestIdx] + delta * CTX_STEP
+    if yaw > math.pi then
+        yaw = yaw - 2.0 * math.pi
+    elseif yaw < -math.pi then
+        yaw = yaw + 2.0 * math.pi
+    end
+    if state then
+        state.lastDetourYaw = yaw
+        state.lastDetourAt = now
+    end
+    local c, sn = math.cos(yaw), math.sin(yaw)
+    Stats.Add("navContextDetours")
+    return dx * c - dz * sn, dx * sn + dz * c, yaw, true
 end
 
 -- 4. Floor-Locked Monotonic Waypoint Cursor, Stairwell Detection & Same-Floor Corner Lead.
@@ -852,8 +1334,24 @@ function LocalNav.AdvanceFloorLockedCursor(nav, feet, reachDist)
             end
         end
         local nextSameFloor = math.abs(nextPoint.y - feet.y) <= MAX_FLOOR_DY
-        local passed = allowPassed and nextSameFloor and toCurrent < 4.0
-            and flatDist(nextPoint.x, nextPoint.z, feet.x, feet.z) < flatDist(nextPoint.x, nextPoint.z, current.x, current.z)
+        local distNextFeet = flatDist(nextPoint.x, nextPoint.z, feet.x, feet.z)
+        local distNextCur = flatDist(nextPoint.x, nextPoint.z, current.x, current.z)
+        local passed = allowPassed and nextSameFloor and toCurrent < WAYPOINT_PASS_DIST
+            and distNextFeet < distNextCur
+        if not passed and allowPassed and nextSameFloor and toCurrent < WAYPOINT_BYPASS_DIST
+            and distNextFeet < distNextCur - WAYPOINT_BYPASS_MARGIN
+            and NavMesh and NavMesh.CanGoStraight then
+            local now = Clock.now
+            if nav.bypassCheckPath ~= path or nav.bypassCheckIdx ~= nav.index
+                or (now - (nav.bypassCheckAt or -1e9)) >= WAYPOINT_BYPASS_CHECK_TTL then
+                nav.bypassCheckPath = path
+                nav.bypassCheckIdx = nav.index
+                nav.bypassCheckAt = now
+                if NavMesh:CanGoStraight(feet, nextPoint) then
+                    passed = true
+                end
+            end
+        end
         if not reached and not passed then
             break
         end
