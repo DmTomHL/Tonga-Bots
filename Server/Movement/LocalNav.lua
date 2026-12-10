@@ -157,7 +157,7 @@ local function refreshTeamSnapshot(team)
         if players then
             for i = 1, #players do
                 local p = players[i]
-                local sol = p and p.soldier
+                local sol = p and not p.inVehicle and p.soldier
                 if sol and sol.isAlive then
                     local tf = sol.worldTransform
                     local tr = tf and tf.trans
@@ -177,6 +177,7 @@ local function refreshTeamSnapshot(team)
                             z = tr.z,
                             fx = fx,
                             fz = fz,
+                            isHuman = p.onlineId ~= 0,
                         }
                     end
                 end
@@ -403,7 +404,7 @@ function LocalNav.CorridorPressure(team, ax, az, bx, bz, bot, notFromFeet)
 end
 
 -- Decaying danger heat at (x, z) within `radius` metres for `team` (O(32) scalar loop, called only on flank picks).
-function LocalNav.DangerHeat(team, x, z, radius)
+local function dangerHeat(team, x, z, radius)
     local rec = team and dangerSpots[team]
     if not rec then
         return 0.0
@@ -514,22 +515,23 @@ function LocalNav.PickOnlineFlank(bot, feet, goalPos, team, avgFlagSpacing, allo
             local snapD = flatDist(onMesh.x, onMesh.z, qx, qz)
             local outside = Game and Game.IsOutsideCombatArea and Game:IsOutsideCombatArea(onMesh, team) or false
             local badFlank = BadGoals and BadGoals.Near and BadGoals.Near(onMesh) or false
-            if snapD < snapMax and not outside and not badFlank then
+            local deepWater = Water and Water.IsDeep and Water.IsDeep(onMesh) or false
+            if snapD < snapMax and not outside and not badFlank and not deepWater then
                 -- Geometric progress sanity: ensure snapped point stays between start and goal with real lateral offset.
                 local along = (onMesh.x - feet.x) * ux + (onMesh.z - feet.z) * uz
                 local latActual = math.abs((onMesh.x - feet.x) * (-uz) + (onMesh.z - feet.z) * ux)
                 if along > dist * 0.12 and along < dist * 0.88 and latActual >= 8.0 then
                     local dangerR = clamp(30.0 * mapScale, 26.0, 52.0)
-                    local midHeat = LocalNav.DangerHeat(team, (onMesh.x + goalPos.x) * 0.5, (onMesh.z + goalPos.z) * 0.5, dangerR)
-                    local heat = LocalNav.DangerHeat(team, onMesh.x, onMesh.z, dangerR) + midHeat * 0.65
+                    local midHeat = dangerHeat(team, (onMesh.x + goalPos.x) * 0.5, (onMesh.z + goalPos.z) * 0.5, dangerR)
+                    local heat = dangerHeat(team, onMesh.x, onMesh.z, dangerR) + midHeat * 0.65
                     local midCrowd = LocalNav.CrowdHeat(team, (feet.x + onMesh.x) * 0.5, (feet.z + onMesh.z) * 0.5, crowdR, myId)
                     local crowd = LocalNav.CrowdHeat(team, onMesh.x, onMesh.z, crowdR, myId) + midCrowd * 0.5
                     -- Add modular sparse influence layers (2 Hz friendly density + decaying threat + stuck chokes).
-                    local leg1P, _, leg1T, leg1K = LocalNav.CorridorPressure(team, feet.x, feet.z, onMesh.x, onMesh.z, bot)
-                    local leg2P, _, leg2T, leg2K = LocalNav.CorridorPressure(team, onMesh.x, onMesh.z, goalPos.x, goalPos.z, bot, true)
+                    local _, leg1Crowd, leg1T, leg1K = LocalNav.CorridorPressure(team, feet.x, feet.z, onMesh.x, onMesh.z, bot)
+                    local _, leg2Crowd, leg2T, leg2K = LocalNav.CorridorPressure(team, onMesh.x, onMesh.z, goalPos.x, goalPos.z, bot, true)
                     local chokePen = leg1K + leg2K
                     heat = heat + (leg1T + leg2T) * 0.55 + chokePen * 0.70
-                    crowd = crowd + (leg1P + leg2P) * 0.25
+                    crowd = crowd + (leg1Crowd + leg2Crowd) * 0.25
                     if probe == 1 then
                         probe1Heat = heat
                         probe1Crowd = crowd
@@ -726,14 +728,8 @@ function LocalNav.ComputeSeparationPush(bot, feet, space, alive)
     return pushX, pushZ, nearest, yieldAhead
 end
 
--- Allows unit tests or custom callers to inject a team snapshot directly.
-function LocalNav.SetTeamSnapshotForTest(team, entries, atTime)
-    local list = entries or {}
-    teamSnapshots[team] = { at = atTime or Clock.now, entries = list, buckets = buildBuckets(list) }
-end
-
 -- 1. 4-State Non-Polluting Stuck Classifier.
--- Returns: kind ("traffic" | "door_leaf" | "cliff" | "blocked"), yieldSide (-1 or +1 when kind == "traffic").
+-- Returns: kind ("traffic" | "door_leaf" | "cliff" | "blocked"), yieldSide (-1 or +1 when kind == "traffic"), blockerId, blockerIsHuman.
 function LocalNav.ClassifyStuck(bot, feet, dx, dz, goalDy)
     -- (a) Check for a friendly soldier directly ahead on the same floor (doorway/corridor traffic jam).
     local player = bot and bot.player
@@ -749,6 +745,7 @@ function LocalNav.ClassifyStuck(bot, feet, dx, dz, goalDy)
         local blockerCross = 0.0
         local blockerId = 0
         local blockerAlign = 0.0
+        local blockerIsHuman = false
         local found = false
         for gx = cx - 1, cx + 1 do
             local row = gx * GRID_STRIDE
@@ -769,6 +766,7 @@ function LocalNav.ClassifyStuck(bot, feet, dx, dz, goalDy)
                                     blockerCross = dx * rz - dz * rx
                                     blockerId = m.id
                                     blockerAlign = dx * m.fx + dz * m.fz
+                                    blockerIsHuman = m.isHuman == true
                                     found = true
                                 end
                             end
@@ -789,7 +787,7 @@ function LocalNav.ClassifyStuck(bot, feet, dx, dz, goalDy)
                 yieldSide = (selfId < blockerId) and 1 or -1
             end
             Stats.Add("navTrafficYields")
-            return "traffic", yieldSide, blockerId
+            return "traffic", yieldSide, blockerId, blockerIsHuman
         end
     end
 
@@ -1146,7 +1144,7 @@ function LocalNav.ContextDetour(state, feet, dx, dz, probeLen, probeFn, nearDoor
         CTX_PROBED[s] = true
         if probeFn(tx, tz, probeLen) then
             CTX_DNG[s] = 1.0
-        else
+        elseif CTX_DNG[s] < 0.85 then
             anyOpen = true
         end
     end
@@ -1158,7 +1156,7 @@ function LocalNav.ContextDetour(state, feet, dx, dz, probeLen, probeFn, nearDoor
             CTX_PROBED[s] = true
             if probeFn(tx, tz, probeLen) then
                 CTX_DNG[s] = 1.0
-            else
+            elseif CTX_DNG[s] < 0.85 then
                 anyOpen = true
             end
         end
@@ -1171,7 +1169,7 @@ function LocalNav.ContextDetour(state, feet, dx, dz, probeLen, probeFn, nearDoor
             CTX_PROBED[s] = true
             if probeFn(tx, tz, probeLen) then
                 CTX_DNG[s] = 1.0
-            else
+            elseif CTX_DNG[s] < 0.85 then
                 anyOpen = true
             end
         end
@@ -1336,19 +1334,32 @@ function LocalNav.AdvanceFloorLockedCursor(nav, feet, reachDist)
         local nextSameFloor = math.abs(nextPoint.y - feet.y) <= MAX_FLOOR_DY
         local distNextFeet = flatDist(nextPoint.x, nextPoint.z, feet.x, feet.z)
         local distNextCur = flatDist(nextPoint.x, nextPoint.z, current.x, current.z)
+        local canStraight = nil
         local passed = allowPassed and nextSameFloor and toCurrent < WAYPOINT_PASS_DIST
             and distNextFeet < distNextCur
+        if passed and NavMesh and NavMesh.CanGoStraight then
+            canStraight = NavMesh:CanGoStraight(feet, nextPoint)
+            if not canStraight then
+                passed = false
+            end
+        end
         if not passed and allowPassed and nextSameFloor and toCurrent < WAYPOINT_BYPASS_DIST
             and distNextFeet < distNextCur - WAYPOINT_BYPASS_MARGIN
             and NavMesh and NavMesh.CanGoStraight then
-            local now = Clock.now
-            if nav.bypassCheckPath ~= path or nav.bypassCheckIdx ~= nav.index
-                or (now - (nav.bypassCheckAt or -1e9)) >= WAYPOINT_BYPASS_CHECK_TTL then
-                nav.bypassCheckPath = path
-                nav.bypassCheckIdx = nav.index
-                nav.bypassCheckAt = now
-                if NavMesh:CanGoStraight(feet, nextPoint) then
+            if canStraight ~= nil then
+                if canStraight then
                     passed = true
+                end
+            else
+                local now = Clock.now
+                if nav.bypassCheckPath ~= path or nav.bypassCheckIdx ~= nav.index
+                    or (now - (nav.bypassCheckAt or -1e9)) >= WAYPOINT_BYPASS_CHECK_TTL then
+                    nav.bypassCheckPath = path
+                    nav.bypassCheckIdx = nav.index
+                    nav.bypassCheckAt = now
+                    if NavMesh:CanGoStraight(feet, nextPoint) then
+                        passed = true
+                    end
                 end
             end
         end
@@ -1388,14 +1399,29 @@ function LocalNav.CornerLeadTarget(nav, feet, target)
     if segLen < 1.5 then
         return target
     end
-    local alpha = clamp((2.6 - toCur) / 2.6, 0.0, 0.55)
-    local lx = target.x + (nxt.x - target.x) * alpha
-    local ly = target.y + (nxt.y - target.y) * alpha
-    local lz = target.z + (nxt.z - target.z) * alpha
-    if vector and vector.create then
-        return vector.create(lx, ly, lz)
+    local legLen = flatDist(nxt.x, nxt.z, target.x, target.z)
+    if legLen < 1e-3 then
+        return target
     end
-    return { x = lx, y = ly, z = lz }
+    local alpha = clamp((2.6 - toCur) / 2.6, 0.0, 0.55)
+    local leadDist = math.min(2.0, legLen * alpha)
+    local frac = leadDist / legLen
+    local lx = target.x + (nxt.x - target.x) * frac
+    local ly = target.y + (nxt.y - target.y) * frac
+    local lz = target.z + (nxt.z - target.z) * frac
+    local blended = (vector and vector.create) and vector.create(lx, ly, lz) or { x = lx, y = ly, z = lz }
+    -- (Checked once per path segment every WAYPOINT_BYPASS_CHECK_TTL, as the bypass above: this runs every Navigator
+    -- tick for every walking bot.)
+    if nav.cornerLeadPath ~= path or nav.cornerLeadIndex ~= nav.index
+        or Clock.now - (nav.cornerLeadAt or -1e9) >= WAYPOINT_BYPASS_CHECK_TTL then
+        nav.cornerLeadPath, nav.cornerLeadIndex, nav.cornerLeadAt = path, nav.index, Clock.now
+        nav.cornerLeadOk = not (NavMesh and NavMesh.CanGoStraight and not NavMesh:CanGoStraight(feet, blended))
+            and not (Water and Water.IsDeep and Water.IsDeep(blended))
+    end
+    if not nav.cornerLeadOk then
+        return target
+    end
+    return blended
 end
 
 -- 5. Squad-Shared Corridor Cache.
@@ -1560,7 +1586,7 @@ end
 -- probeFn(height, length) -> bool (true if vertical wall hit)
 -- hitFn(fromVec, toVec) -> bool (true if solid surface hit)
 -- headroomFn(posVec, height) -> bool (true if overhead clearance is free)
--- Returns vaultKind ("low" | "mid" | "high") or nil.
+-- Returns vaultKind ("low" | "mid" | "high" | nil).
 function LocalNav.AnalyzeVault(state, feet, dx, dz, steerGoalY, trustPath, probeFn, hitFn, headroomFn, nearDoor)
     -- Never vault into an openable door frame; let Doors open it cleanly.
     if nearDoor ~= false and Doors.Near(feet, 1.6) then
@@ -1580,19 +1606,22 @@ function LocalNav.AnalyzeVault(state, feet, dx, dz, steerGoalY, trustPath, probe
     -- directly with Steering's detour check 10 lines later (zero extra chest rays on open ground).
     local midHit = probeFn(1.2, 1.2)
     if not midHit then
-        -- Throttle open-road low-step/hollow-railing scan to ~4 Hz unless the bot moved >= 0.65 m,
+        -- Throttle open-road low-step/hollow-railing scan to ~4 Hz unless the bot moved or turned,
         -- cutting open-ground vault rays by ~65% while still catching every curb and 0.90 m railing.
         local lowAt = state._lowVaultAt
         if lowAt and (now - lowAt) < LOW_VAULT_INTERVAL
-            and math.abs(fx - (state._lowVaultX or 0)) + math.abs(fz - (state._lowVaultZ or 0)) < 0.28 then
+            and math.abs(fx - (state._lowVaultX or 0)) + math.abs(fz - (state._lowVaultZ or 0)) < 0.28
+            and (dx * (state._lowVaultDx or 0) + dz * (state._lowVaultDz or 0)) > 0.96 then
             return state._lowVaultRes
         end
         state._lowVaultAt = now
         state._lowVaultX = fx
         state._lowVaultZ = fz
+        state._lowVaultDx = dx
+        state._lowVaultDz = dz
 
-        local lowHit = probeFn(0.55, 0.95)
-        local railHit = (not lowHit) and probeFn(0.90, 0.95) or false
+        local lowHit = probeFn(0.55, 0.90)
+        local railHit = (not lowHit) and probeFn(0.90, 0.90) or false
         if lowHit or railHit then
             local aheadPos = vec3(fx + dx * 0.95, fy, fz + dz * 0.95)
             local lx, lz = fx + dx * 1.65, fz + dz * 1.65

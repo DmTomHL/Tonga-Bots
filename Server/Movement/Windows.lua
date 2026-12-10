@@ -142,8 +142,13 @@ function Windows.Update(deltaTime)
                 break
             end
         end
-        for _, box in ipairs(bigBoxes) do
-            blocked = blocked or insideBox(box, p)
+        if not blocked then
+            for _, box in ipairs(bigBoxes) do
+                if insideBox(box, p) then
+                    blocked = true
+                    break
+                end
+            end
         end
         if blocked then
             disabled += 1
@@ -173,7 +178,7 @@ function Windows.All()
 end
 
 -- A window on the line from `from` to `to` (feet heights), facing along it, 0.3-2.2 m up, not failed in the last 60 s.
--- Returns the opening point (at `from`'s height), the line direction dx, dz, the window's key and the window; or nil.
+-- Returns the opening point (at `from`'s height), the window's vault normal oriented toward `to`, the key and the window; or nil.
 function Windows.Across(from, to)
     local dx, dz = to.x - from.x, to.z - from.z
     local length = math.sqrt(dx * dx + dz * dz)
@@ -182,22 +187,25 @@ function Windows.Across(from, to)
     end
     dx, dz = dx / length, dz / length
     local now = Clock.now
-    local best, bestAlong = nil, math.huge
+    local best, bestAlong, bestDot = nil, math.huge, 0.0
     for _, window in ipairs(nearby((from.x + to.x) * 0.5, (from.z + to.z) * 0.5, length * 0.5 + 2)) do
         local p = window.position
         local ox, oz = p.x - from.x, p.z - from.z
         local along = ox * dx + oz * dz
         local aside = math.abs(ox * dz - oz * dx)
         local rise = p.y - from.y
+        local dot = window.fx * dx + window.fz * dz
+        local minCos = math.max(0.6, window.cosMax or 0.6)
         if along > 0.5 and along < length - 0.5 and aside < 1.2 and rise > 0.3 and rise < 2.2
-            and math.abs(window.fx * dx + window.fz * dz) > 0.6 and (failedUntil[keyOf(window)] or 0) < now and along < bestAlong then
-            best, bestAlong = window, along
+            and math.abs(dot) > minCos and (failedUntil[keyOf(window)] or 0) < now and along < bestAlong then
+            best, bestAlong, bestDot = window, along, dot
         end
     end
     if not best then
         return nil
     end
-    return vector.create(best.position.x, from.y, best.position.z), dx, dz, keyOf(best), best
+    local sign = bestDot >= 0 and 1.0 or -1.0
+    return vector.create(best.position.x, from.y, best.position.z), best.fx * sign, best.fz * sign, keyOf(best), best
 end
 
 -- For test logs: why Windows.Across found nothing, described for the window nearest the line's middle.

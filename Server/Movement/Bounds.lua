@@ -18,12 +18,12 @@ local PING_PONG_WINDOW = 15.0 -- s window for consecutive OOB returns to escalat
 local AHEAD_BLOCK_WINDOW = 4.0 -- s window for consecutive ahead-OOB blocks to escalate into an area bypass
 local BYPASS_ESCALATE_COUNT = 2 -- repeated blocks or returns before requesting an area bypass
 
-function Bounds.NewState()
+local function newState()
     return { timer = 0.0, lastInside = nil, outside = false, aheadBlocks = 0, lastAheadBlockAt = -1e9, pingPongCount = 0, lastReturnAt = -1e9 }
 end
 
 function Bounds.Reset(bot)
-    bot.bounds = Bounds.NewState()
+    bot.bounds = newState()
 end
 
 function Bounds.IsOutside(position, teamId)
@@ -54,32 +54,59 @@ function Bounds.FirstOutside(points, first, from, teamId, step, range)
     return nil
 end
 
--- Runs the check (every CHECK_PERIOD) and steers an outside bot back. Called after combat and movement, so its walk and
--- view replace theirs. Returns true while it is heading back.
-function Bounds.Update(bot, transform, deltaTime, inVehicle)
+local BOUNDS_STEER_OPTS = { boundsReturn = true }
+local DrivingModule = nil
+
+-- True when the bot is on foot outside the combat area with a known return spot.
+function Bounds.IsOutsideOnFoot(bot)
+    local state = bot and bot.bounds
+    if not state or not state.outside or not state.lastInside then
+        return false
+    end
+    if bot.player and bot.player.inVehicle then
+        return false
+    end
+    return true
+end
+
+-- Steers an out-of-bounds bot back inside once per tick, preserving combat aim only when actively engaging a visible target.
+function Bounds.SteerBack(bot, transform, deltaTime)
+    if not Bounds.IsOutsideOnFoot(bot) then
+        return false
+    end
     local state = bot.bounds
     local feet = transform.trans
-    local teamId = bot.player.teamId
-
-    -- The walk back first, on the last check's result; not in a vehicle (the check below still runs).
-    local returning = false
-    if state.outside and state.lastInside and not inVehicle then
-        Stats.Add("boundsReturnTicks")
-        local back = state.returnTo or state.lastInside
-        Steering.Steer(bot, transform, back, deltaTime, true, false)
-        returning = true
-        -- With a target the view stays on it, so "forward" would walk at it: move on the body's own axes instead.
+    local engaged = bot.combat ~= nil and bot.combat.targetVisible == true
+    if not engaged then
+        bot.move.prone = false
+        bot.wantCrouch = false
+        bot.action.interact = false
+    end
+    Stats.Add("boundsReturnTicks")
+    local back = state.returnTo or state.lastInside
+    Steering.Steer(bot, transform, back, deltaTime, true, false, BOUNDS_STEER_OPTS)
+    -- With a visible target the view stays on it, so "forward" would walk at it: move on the body's own axes instead.
+    if engaged then
         local f, r = transform.forward, transform.right
         local dx, dz = back.x - feet.x, back.z - feet.z
         local d = math.sqrt(dx * dx + dz * dz)
         local rowF, rowR = math.sqrt(f.x * f.x + f.z * f.z), math.sqrt(r.x * r.x + r.z * r.z)
-        if bot.combat and bot.combat.targetId and d > 0.35 and rowF > 1e-3 and rowR > 1e-3 then
+        if d > 0.35 and rowF > 1e-3 and rowR > 1e-3 then
             bot.move.forward = (dx * f.x + dz * f.z) / (d * rowF)
             bot.move.strafe = -(dx * r.x + dz * r.z) / (d * rowR)
             bot.move.sprint = false
             Stats.Add("boundsReturnOnRows")
         end
     end
+    return true
+end
+
+-- Runs the periodic combat-area check (every CHECK_PERIOD) and updates bounds state / ahead blocks / vehicle ejects.
+function Bounds.Update(bot, transform, deltaTime, inVehicle)
+    local state = bot.bounds
+    local feet = transform.trans
+    local teamId = bot.player.teamId
+
     state.timer -= deltaTime
     if state.timer <= 0 then
         state.timer = CHECK_PERIOD
@@ -142,9 +169,15 @@ function Bounds.Update(bot, transform, deltaTime, inVehicle)
                     end
                 end
                 if inside then
+                    if not state.outside and (not state.outsideSince or Clock.now - (state.lastOutsideAt or 0) > 10) then
+                        state.outsideSince, state.outsideAt = Clock.now, feet
+                    else
+                        state.outsideSince = state.outsideSince or Clock.now
+                        state.outsideAt = state.outsideAt or feet
+                    end
+                    state.lastOutsideAt = Clock.now
                     state.lastInside, state.returnTo = inside, inside
                     state.outside = true
-                    state.outsideAt = feet
                     Stats.Add("boundsMovedBackIn")
                     Log.Limited("bounds moved", string.format("%s outside the combat area at [%.1f, %.1f] and its last inside spot is outside too (the area moved) - back to the nearest inside spot [%.1f, %.1f], %.0f m",
                         bot.name, feet.x, feet.z, inside.x, inside.z, math.sqrt((inside.x - feet.x) ^ 2 + (inside.z - feet.z) ^ 2)))
@@ -163,6 +196,12 @@ function Bounds.Update(bot, transform, deltaTime, inVehicle)
                     Log.Limited("bounds vehicle exit", string.format("%s's vehicle stuck outside the combat area at [%.1f, %.1f] for %.0f s - getting out to walk back",
                         bot.name, feet.x, feet.z, Clock.now - state.outsideSince))
                     bot.player:ExitVehicle(true)
+                    if not DrivingModule then
+                        DrivingModule = require('Driving')
+                    end
+                    if DrivingModule and DrivingModule.Forget then
+                        DrivingModule.Forget(bot)
+                    end
                     state.outsideSince = Clock.now
                 end
                 -- (Out again within 10 s keeps the first exit's clock and spot: the game's timer doesn't reset either.)
@@ -197,7 +236,6 @@ function Bounds.Update(bot, transform, deltaTime, inVehicle)
         end
     end
 
-    return returning
 end
 
 return Bounds

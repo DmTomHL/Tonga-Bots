@@ -16,10 +16,14 @@ local Driving = require('Movement/Driving')
 local Vehicles = require('Vehicles')
 local Perf = require('Perf')
 local Clock = require('Clock')
+local GameMode = require('Objectives/GameMode')
+local Sectors = require('Objectives/Sectors')
 local Mcoms = require('Objectives/Mcoms')
 local Airborne = require('Objectives/Airborne')
+local Build = require('Objectives/Build')
 local Water = require('Movement/Water')
 local Flying = require('Movement/Flying')
+local TankDeploys = require('TankDeploys')
 
 local Bot = {}
 
@@ -31,6 +35,7 @@ Bot.__index = Bot
 function Bot.new(player)
     local self = setmetatable({}, Bot)
     self.player = player
+    self.id = player.id
     self.name = player.name
     self.input = EntryInput()
     self.input.flags = EntryInputFlags.AuthoritativeAiming
@@ -38,7 +43,7 @@ function Bot.new(player)
     self.kit = nil          -- the VeniceSoldierCustomizationAsset it spawns with
     self.deadTime = 0.0     -- seconds since its soldier died (or since it was created without one)
     self.downTime = 0.0     -- seconds its soldier has been downed (man-down), waiting for a revive
-    -- What it is told to do: objective (the mode's objectives) / roam / goto (position) / follow (player) / stop.
+    -- What it is told to do: objective (the mode's objectives) / roam / goto (position) / stop.
     self.order = { kind = Config.DefaultOrder }
     self.objective = nil    -- Objectives state (per life; a few draws are kept per bot)
     self:ResetLife()
@@ -49,7 +54,7 @@ end
 function Bot:ResetLife()
     self.lifeTime = 0.0
     -- turn: a vehicle's steering (EIAYaw, Movement/Driving.lua), 0 on foot; pitch / roll: a plane's (Movement/Flying.lua).
-    self.move = { forward = 0, strafe = 0, turn = 0, pitch = 0, roll = 0, sprint = false, jump = false, prone = false }
+    self.move = { forward = 0, strafe = 0, turn = 0, pitch = 0, roll = 0, sprint = false, jump = false, prone = false, parachute = false, crouch = false }
     -- Gun and hands this tick: fire / zoom (sights) / reload / melee / interact (use an MCOM) held, selectWeapon a
     -- one-tick press (1 primary, 2 sidearm, 0 none).
     -- toolbox: the fortification tool's key (EIAToolbox, a tap).
@@ -58,6 +63,14 @@ function Bot:ResetLife()
     self.wantCrouch = false
     self.poseTimer = 0.0
     self.fall = nil
+    self.build = nil
+    self.idle = nil
+    self.untrackedVehicle = nil
+    self.shipBorneFrom = nil
+    self.boatLandedAt = nil
+    self.reviveStandWindow = nil
+    self.planeGunner = nil
+    self.calm = false
     self.wantsVehicle = math.random() < 0.35 -- (drawn once per life - Movement/Driving.lua)
     self.avoidVehicleId = nil
     self.roamGoal = nil
@@ -65,9 +78,7 @@ function Bot:ResetLife()
     self.defenseLast = nil -- (Heat's DEFENSE report: a respawn is a new arrival, not a walker that went back)
     Steering.Reset(self)
     Navigator.Reset(self)
-    if not self.bounds then
-        Bounds.Reset(self) -- (otherwise kept across lives: the bounds timer and last inside spot carry over)
-    end
+    Bounds.Reset(self)
     Combat.Reset(self)
     Revive.Reset(self)
     Supplies.Reset(self)
@@ -80,9 +91,16 @@ end
 -- A new level: everything the bot carried from life to life is dropped, then a fresh start.
 function Bot:ForgetLevel()
     Navigator.Reset(self) -- (cancels a pending search)
+    TankDeploys.Forget(self)
     self.nav, self.steer, self.combat, self.cover, self.grenades, self.antiTank = nil, nil, nil, nil, nil, nil
     self.supplies, self.objective = nil, nil
     self.reviveIgnoreId, self.reviveIgnoreUntil = nil, nil
+    self.build, self.idle, self.untrackedVehicle, self.shipBorneFrom, self.shipBorneAt, self._pendingSpawnBoat = nil, nil, nil, nil, nil, nil
+    self.boatLandedAt, self.reviveStandWindow, self.planeGunner, self.loadoutNames = nil, nil, nil, nil
+    self.calm = false
+    -- (Clear any developer-test overrides so a mid-test map change never leaves a bot locked.)
+    self.passive, self.buildTest, self.vehicleTestDrive = nil, nil, nil
+    self.order = { kind = Config.DefaultOrder }
     -- (The old map's: its last inside spot, a deploy on a gone spawner, Final Stand / Outpost / squad / plane state.)
     self.bounds, self.tankDeploy, self.finalStand, self.outpostHold, self.squadLead, self.airborne = nil, nil, nil, nil, nil, nil
     self.spawnedOnLevel = nil
@@ -90,12 +108,15 @@ function Bot:ForgetLevel()
 end
 
 function Bot:IsValid()
-    return self.player.isValid
+    return self.player ~= nil and self.player.isValid
 end
 
 function Bot:Soldier()
+    if not self:IsValid() then
+        return nil
+    end
     local soldier = self.player.soldier
-    return soldier and soldier.isAlive and soldier or nil
+    return soldier and soldier.isValid and soldier.isAlive and soldier or nil
 end
 
 -- A random walk goal: a navmesh point 20-80 m from the bot, inside the team's combat area (the navmesh runs past the
@@ -145,15 +166,6 @@ function Bot:OrderGoal(transform, deltaTime)
         return Objectives.Think(self, transform, deltaTime)
     elseif order.kind == "goto" then
         return order.position
-    elseif order.kind == "follow" then
-        local leader = order.player
-        local soldier = leader and leader.isValid and leader.soldier
-        if soldier and soldier.isAlive then
-            local position = soldier.worldTransform.trans
-            -- Hold within 5 m of the leader.
-            return math.sqrt((position.x - feet.x) ^ 2 + (position.z - feet.z) ^ 2) > 5 and position or nil
-        end
-        return nil
     elseif order.kind == "roam" then
         return self:RoamGoal(feet)
     end
@@ -165,8 +177,8 @@ end
 function Bot:Update(deltaTime, soldier, alive)
     self.lifeTime += deltaTime
     local move, action = self.move, self.action
-    move.forward, move.strafe, move.turn, move.sprint, move.jump, move.prone = 0, 0, 0, false, false, false
-    move.parachute, move.crouch = false, false
+    move.forward, move.strafe, move.turn, move.pitch, move.roll = 0, 0, 0, 0, 0
+    move.sprint, move.jump, move.prone, move.parachute, move.crouch = false, false, false, false, false
     action.fire, action.zoom, action.reload, action.melee, action.interact, action.selectWeapon = false, false, false, false, false, 0
     action.throwGrenade, action.gadget1, action.gadget2, action.medPouch, action.selfRepair, action.countermeasure, action.toolbox = false, false, false, false, false, false, false
     self.wantCrouch = false
@@ -219,7 +231,7 @@ function Bot:Update(deltaTime, soldier, alive)
         local hull = self.drive and Vehicles.Find(self.drive.vehicleId)
         -- ("air" in a plane: they fly outside the soldiers' area - Bounds keeps its crews in their seats.)
         local air = hull and hull.type and hull.type:find("VEH_Airplane", 1, true) ~= nil
-        Bounds.Update(self, hull and { trans = hull.position, forward = transform.forward, right = transform.right } or transform,
+        Bounds.Update(self, hull and { trans = hull.position, forward = hull.forward or transform.forward, right = hull.right or transform.right } or transform,
             deltaTime, air and "air" or true)
         Perf.Stop("driving", start)
         self:ApplyInput()
@@ -235,6 +247,9 @@ function Bot:Update(deltaTime, soldier, alive)
     local owner = {
         -- A pouch / crate / own-pouch action, under way or new (UpdateGear): it has the bot for ~2 s.
         gear = function()
+            if self.bounds and self.bounds.outside then
+                return false
+            end
             local busy = Supplies.Update(self, soldier, transform, alive, self.combat.targetVisible == true, deltaTime)
             if busy and self.revive and not self.revive.started then
                 self.revive.stallSupplying = (self.revive.stallSupplying or 0) + deltaTime -- (Revive's stall reason)
@@ -244,6 +259,9 @@ function Bot:Update(deltaTime, soldier, alive)
         -- Close to a downed teammate (within 20 m) or already reviving: finish the job with an enemy in view - otherwise
         -- a reviver in a firefight never arrives and the teammate bleeds out.
         reviveUnderFire = function()
+            if self.bounds and self.bounds.outside then
+                return false
+            end
             local r = self.revive
             if not r then
                 return false
@@ -261,6 +279,9 @@ function Bot:Update(deltaTime, soldier, alive)
         end,
         -- No enemy in view: to the downed teammate before the armed objective, a throw, the cover hold or the watch.
         revive = function()
+            if self.bounds and self.bounds.outside then
+                return false
+            end
             if self.revive and Revive.Update(self, soldier, transform, deltaTime) then
                 Stats.Add("reviveFirstTicks")
                 return true
@@ -279,10 +300,21 @@ function Bot:Update(deltaTime, soldier, alive)
     end
     Perf.Stop("combat", start)
     start = Perf.Start()
-    -- Who has the bot this tick (the idle report). With nothing to fight: a vehicle, low ammo to a supplier, the
-    -- objective, the hunt, else it stands.
+    -- Who has the bot this tick (the idle report). Outside the combat area comes first (so Steering.Steer runs at most
+    -- once per tick); otherwise combat, a vehicle, low ammo to a supplier, the objective, the hunt, else it stands.
     local branch
-    if mode == "owned" then
+    if Bounds.IsOutsideOnFoot(self) and mode ~= "owned" then
+        if (mode == "order" or mode == nil) and objectiveOrder and not self.passive and GameMode.HasSectors()
+            and not GameMode.IsRushLike() and Sectors.UpdateRetreat(self, transform, deltaTime) then
+            branch = "retreat"
+        else
+            local boundsStart = Perf.Start()
+            Bounds.SteerBack(self, transform, deltaTime)
+            Perf.Stop("bounds", boundsStart)
+            branch = "back into the combat area"
+        end
+        Stats.Add("movingTicks")
+    elseif mode == "owned" then
         branch = combatGoal
         Stats.Add("movingTicks")
     elseif mode == "hold" then
@@ -320,11 +352,9 @@ function Bot:Update(deltaTime, soldier, alive)
     self:ApplySeparation(transform, alive)
     Perf.Stop("separation", separationStart)
     self:UpdateFall(transform, deltaTime)
-    -- Outside the combat area: back in (the game kills a soldier left outside), overriding everything above.
+    -- Periodic combat-area check (Bounds.SteerBack handled movement above when already outside).
     local boundsStart = Perf.Start()
-    if Bounds.Update(self, transform, deltaTime) then
-        branch = "back into the combat area"
-    end
+    Bounds.Update(self, transform, deltaTime, false)
     Perf.Stop("bounds", boundsStart)
     local tailStart = Perf.Start()
     Water.Sample(self, self.steer.water, transform.trans, deltaTime) -- (the 0.25 s swim sample, after bounds)
@@ -346,6 +376,11 @@ end
 -- Context-aware personal space (1.35 m doorways, 2.5 m streets, 3.2 m live fire lines) to stop urban clumping and
 -- teammate line-of-fire blocking without jamming narrow doors.
 function Bot:ApplySeparation(transform, alive)
+    if self.action.interact or (self.revive and self.revive.started) or Build.Busy(self)
+        or self.move.prone or (self.cover and self.cover.active and self.cover.stay > 0)
+        or self.order.kind == "stop" then
+        return
+    end
     local feet = transform.trans
     local space = LocalNav.SeparationRadius(self, feet)
     local pushX, pushZ, nearest, yieldAhead = LocalNav.ComputeSeparationPush(self, feet, space, alive)
@@ -365,9 +400,11 @@ function Bot:ApplySeparation(transform, alive)
     end
     self.separationYield = alongForward < 0 and yieldAhead and Clock.now or self.separationYield
     if alongForward < 0 and yieldAhead and nearest < 1.6 then
-        move.forward = math.max(move.forward + alongForward * 2.0, 0) -- someone right in front: ease off
+        if move.forward > 0 then
+            move.forward = math.max(move.forward + alongForward * 2.0, 0) -- someone right in front: ease off
+        end
         if nearest < 0.9 then
-            move.forward = -0.5 -- body to body: step back to make room (a sidestep alone does nothing in a doorway)
+            move.forward = math.min(move.forward, -0.5) -- body to body: step back to make room (a sidestep alone does nothing in a doorway)
         end
         Stats.Add("separationYields")
     end
@@ -449,19 +486,28 @@ end
 function Bot:IsCalm()
     local combat, steer = self.combat, self.steer
     return combat ~= nil and steer ~= nil and not combat.targetVisible and combat.lastSeenTimer <= 0 and combat.attackerTimer <= 0
-        and combat.suppression <= 0.1 and not (self.grenades and self.grenades.timer > 0) and not self.wireClear and not self.wireBackoff
+        and combat.suppression <= 0.1 and not (self.grenades and self.grenades.timer > 0) and not self.wireBackoff
         and not (self.supplies and self.supplies.action) and not (self.revive and self.revive.started)
+        and not (self.objective and self.objective.rush and (self.objective.rush.hold or 0) > 0 and Clock.now - (self.objective.rush.holdAt or -1e9) <= 0.5)
+        and not (self.bounds and self.bounds.outside)
         and not (self.antiTank and (self.antiTank.rocket or self.antiTank.lunge or self.antiTank.mine))
         and steer.windowTimer <= 0 and steer.dropVaultTimer <= 0 and (steer.vaultHoldTimer or 0) <= 0 and not steer.water.swimming and not self.passive
-        and not (self.drive and self.drive.phase == "driving")
+        and not self.flight and not self.player.inVehicle
+        and not (self.drive and (self.drive.phase == "driving" or self.drive.phase == "riding" or self.drive.phase == "manning"))
+        and not self.buildTest and not self.vehicleTestDrive
 end
 
 -- Lets go of every key (the view stays where it is): the round's end screen.
 function Bot:ReleaseInput()
     local move, action = self.move, self.action
-    move.forward, move.strafe, move.turn, move.sprint, move.jump, move.prone = 0, 0, 0, false, false, false
+    move.forward, move.strafe, move.turn, move.pitch, move.roll = 0, 0, 0, 0, 0
+    move.sprint, move.jump, move.prone, move.parachute, move.crouch = false, false, false, false, false
     for key, value in pairs(action) do
-        action[key] = type(value) == "boolean" and false or 0
+        if type(value) == "boolean" then
+            action[key] = false
+        else
+            action[key] = 0
+        end
     end
     self.wantCrouch = false
     self:ApplyInput()
@@ -485,6 +531,8 @@ function Bot:UpdateFall(transform, deltaTime)
     fall.prevY = feet.y
     if speed >= -5.0 then
         fall.time = 0.0
+        fall.press = 0.0
+        fall.retry = 0.0
         if speed > -1.0 then
             fall.tried = false -- landed (or floating on the parachute)
         end

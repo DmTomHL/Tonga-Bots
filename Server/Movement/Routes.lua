@@ -42,6 +42,19 @@ local levelRoutes = RoutePoints.Level
 local MAX_ON_ROUTE = 3
 local walkers = {}
 
+function Routes.Reset()
+    walkers = {}
+end
+
+local function clearWalker(bot, state)
+    if state and state.route then
+        local byRoute = walkers[state.route.name]
+        if byRoute then
+            byRoute[bot.name] = nil
+        end
+    end
+end
+
 local function onRoute(name)
     local count = 0
     for botName, at in pairs(walkers[name] or {}) do
@@ -66,13 +79,13 @@ function Routes.Want(bot, goal, why)
     nav.routeWant = { goal = goal, untilTime = Clock.now + WANT_SECONDS }
 end
 
--- The route point nearest feet (flat, within 2.5 m of its height) from first to last: its index and distance.
+-- The route point nearest feet (flat, within 3.5 m of its height) from first to last: its index and distance.
 local function nearestPoint(route, feet, first, last)
     local best, bestDistance = nil, math.huge
     for i = first, last do
         local p = route.points[i]
         local d = flat(p, feet)
-        if d < bestDistance and math.abs(p.y - feet.y) < 2.5 then
+        if d < bestDistance and math.abs(p.y - feet.y) < 3.5 then
             best, bestDistance = i, d
         end
     end
@@ -163,7 +176,7 @@ local function aheadPoint(state, feet)
 end
 
 -- The point to walk at this tick on a route to goal, or nil (no route, or off it). Moves nothing: callers steer at it.
-function Routes.Target(bot, transform, goal)
+local function routeTarget(bot, transform, goal)
     local routes = levelRoutes()
     if #routes == 0 then
         return nil
@@ -171,11 +184,16 @@ function Routes.Target(bot, transform, goal)
     local feet = transform.trans
     local nav = bot.nav
     if flat(feet, goal) < POINT_REACH and math.abs(feet.y - goal.y) < 2.5 then
-        nav.route = nil
+        if nav.route then
+            clearWalker(bot, nav.route)
+            nav.route = nil
+        end
         return nil -- there
     end
     local state = nav.route
     if state and (flat(state.goal, goal) > 1 or math.abs(state.goal.y - goal.y) > 1) then
+        clearWalker(bot, state)
+        nav.route = nil
         state = nil -- another goal
     end
     if not state then
@@ -233,6 +251,7 @@ function Routes.Target(bot, transform, goal)
         Log.Limited("route left", index
             and string.format("%s: %.1f m off the route \"%s\" - back to the navmesh", bot.name, distance, state.route.name)
             or string.format("%s: no point of the route \"%s\" ahead at its level (y %.1f) - back to the navmesh", bot.name, state.route.name, feet.y))
+        clearWalker(bot, state)
         nav.route = nil
         return nil
     end
@@ -266,6 +285,7 @@ function Routes.Target(bot, transform, goal)
             flat(feet, target), target.y - feet.y))
         nav.routeBans = nav.routeBans or {}
         nav.routeBans[state.route.name] = Clock.now + BAN_SECONDS -- (rejoined at once, it walked into the same spot again)
+        clearWalker(bot, state)
         nav.route = nil
         return nil
     end
@@ -274,19 +294,19 @@ end
 
 -- The route's point is JOIN_STEER m+ away on the bot's own floor: the navmesh takes it there, not a straight line
 -- (obstacles in between stall a straight walk).
-function Routes.NeedsPathTo(transform, target)
+local function needsPathTo(transform, target)
     local feet = transform.trans
     return flat(feet, target) > JOIN_STEER and math.abs(target.y - feet.y) < 1.5
 end
 
 -- Steers the bot along a route to goal this tick. True while it does (the caller leaves the movement alone); false
--- and the route's point when the navmesh should take it there first (Routes.NeedsPathTo).
+-- and the route's point when the navmesh should take it there first (needsPathTo).
 function Routes.Follow(bot, transform, goal, deltaTime, allowSprint)
-    local target = Routes.Target(bot, transform, goal)
+    local target = routeTarget(bot, transform, goal)
     if not target then
         return false
     end
-    if Routes.NeedsPathTo(transform, target) then
+    if needsPathTo(transform, target) then
         Stats.Add("routeJoinPathTicks")
         return false, target
     end

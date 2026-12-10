@@ -14,17 +14,31 @@ local ROOF_BELOW_MIN = 2.0 -- m below goal to classify as unreachable roof/ledge
 local ROOF_FINISH_FLAT_SQ = 36.0 -- m^2 (6 m horizontal radius from goal)
 local list = {} -- { x, y, z, untilTime, belowY }
 
+-- Bumped on every change of the list (Water.DryGoal's per-bot cache).
+BadGoals.version = 0
+
 function BadGoals.Reset()
     list = {}
+    BadGoals.version += 1
 end
 
 local function near(p)
-    for _, b in ipairs(list) do
-        if b.untilTime >= Clock.now and (b.x - p.x) ^ 2 + (b.z - p.z) ^ 2 < NEAR_FLAT_SQ and math.abs(b.y - p.y) < NEAR_DY then
-            return b
+    local now = Clock.now
+    local found = nil
+    local pruned = false
+    for i = #list, 1, -1 do
+        local b = list[i]
+        if b.untilTime < now then
+            table.remove(list, i)
+            pruned = true
+        elseif not found and (b.x - p.x) ^ 2 + (b.z - p.z) ^ 2 < NEAR_FLAT_SQ and math.abs(b.y - p.y) < NEAR_DY then
+            found = b
         end
     end
-    return nil
+    if pruned then
+        BadGoals.version += 1
+    end
+    return found
 end
 BadGoals.Near = function(p)
     return near(p) ~= nil
@@ -35,9 +49,6 @@ function BadGoals.BelowY(p)
     local b = near(p)
     return b and b.belowY or nil
 end
-
--- Bumped on every change of the list (Water.DryGoal's per-bot cache).
-BadGoals.version = 0
 
 local function note(goal, belowY)
     local before = #list

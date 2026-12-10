@@ -23,7 +23,6 @@ local TWO_PI = 2 * math.pi
 local CRUMBS = 12 -- breadcrumbs kept for backing out
 local STAIR_FLOOR_DY = 1.05 -- stair elevation mismatch threshold matching LocalNav.AdvanceFloorLockedCursor (m)
 local FLOOR_MISMATCH_DY = 1.85 -- multi-story floor mismatch threshold (m)
-local ELEV_STALL_TIME = 0.6 -- seconds inside <0.5 m gate before resolving elevation mismatch
 local MID_PATH_STALL_TIME = 0.85 -- seconds inside <0.5 m gate before resolving mid-path stall
 local CURSOR_ADVANCE_MAX_DY = 1.50 -- max |dy| to advance directly to the next waypoint on stall (m)
 local DETOUR_FAIL_COOLDOWN = 0.35 -- s backoff after all detour probes fail (avoids 30 Hz dead-end sweeps)
@@ -35,8 +34,12 @@ local CHOKE_LONG_STUCK_WEIGHT = 1.6 -- influence stamp weight on non-traffic lon
 local OBSTACLE_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll,
     RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
 
--- Spots any bot got long-stuck at: { x, z, at }, the newest 128.
+-- Spots any bot got long-stuck at: { x, y, z, at }, the newest 128.
 local longStuckSpots = {}
+
+function Steering.ResetLevel()
+    longStuckSpots = {}
+end
 
 local function flatDistance(a, b)
     return math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2)
@@ -126,7 +129,7 @@ local function hasHeadroom(feet, height)
 end
 
 -- Per-bot steering state.
-function Steering.NewState()
+local function newState()
     return {
         viewYaw = 0.0,
         viewPitch = 0.0,
@@ -150,6 +153,7 @@ function Steering.NewState()
         lastTrafficStuckAt = -1e9,
         backtrackTimer = 0.0,
         backtrackTo = nil,
+        backtrackWater = false,
         crumbs = {},
         turnSlowTime = 0.0,
         sprinting = false,
@@ -196,10 +200,11 @@ local function noteLongStuck(bot, feet, dx, dz)
     local repeated, recent = false, 0
     for _, spot in ipairs(longStuckSpots) do
         local near = math.sqrt((spot.x - feet.x) ^ 2 + (spot.z - feet.z) ^ 2) < 3
+            and math.abs((spot.y or feet.y) - feet.y) < 2.5
         repeated = repeated or (near and now - spot.at < 60)
         recent += (near and now - spot.at < 300) and 1 or 0
     end
-    table.insert(longStuckSpots, { x = feet.x, z = feet.z, at = now })
+    table.insert(longStuckSpots, { x = feet.x, y = feet.y, z = feet.z, at = now })
     if #longStuckSpots > 128 then
         table.remove(longStuckSpots, 1)
     end
@@ -209,9 +214,9 @@ local function noteLongStuck(bot, feet, dx, dz)
     -- Feed repeated long-stuck chokepoints into LocalNav's ephemeral danger memory so flanking squads route around them.
     LocalNav.NoteDangerSpot(bot.player.teamId, feet, 0.75)
     local chokepoint = recent >= 2
-    -- Within 8 m of the goal itself: the goal is the trouble - on the bad-goal list (it is moved toward the bot).
-    local goal = bot.nav.goal
-    if goal and math.sqrt((goal.x - feet.x) ^ 2 + (goal.z - feet.z) ^ 2) < 8 then
+    -- Within 8 m of a static goal itself: the goal is the trouble - on the bad-goal list (it is moved toward the bot).
+    local goal = bot.nav and bot.nav.goal
+    if goal and not bot.nav.requestMoving and math.sqrt((goal.x - feet.x) ^ 2 + (goal.z - feet.z) ^ 2) < 8 then
         BadGoals.Note(goal)
     end
     local at = feet + vector.create(dx * 2.5, 0, dz * 2.5)
@@ -324,7 +329,7 @@ end
 local function checkStuck(bot, state, feet, dx, dz, distance, trustPath)
     if state.progressMark and flatDistance(feet, state.progressMark) < STUCK_DISTANCE then
         local goalDy = state.steerGoalY and state.steerGoalY - feet.y or 0
-        local stuckKind, yieldSide, blockerId = LocalNav.ClassifyStuck(bot, feet, dx, dz, goalDy)
+        local stuckKind, yieldSide, blockerId, blockerIsHuman = LocalNav.ClassifyStuck(bot, feet, dx, dz, goalDy)
         if stuckKind == "traffic" then
             -- Friendly soldier ahead in a corridor or doorway: sidestep cleanly without poisoning the NavMesh,
             -- unless we stay pinned at the same spot (mutual traffic jam in a dead-end corner/pocket).
@@ -336,16 +341,17 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath)
                 state.trafficAnchor = feet
             end
             state.lastTrafficStuckAt = Clock.now
-            -- Of two bots jammed on each other only the higher id escalates; the other keeps yielding, so they don't
-            -- both detour and backtrack into each other again.
-            if state.trafficStuckStreak < 3 or (bot.player.id or 0) < (blockerId or 0) then
+            -- Of two bots jammed on each other the higher id escalates first (at streak 3), while the lower id keeps
+            -- yielding until streak 6 (or immediately at streak 3 if blocked by a human) so deadlocks always break.
+            if state.trafficStuckStreak < 3
+                or ((bot.player.id or 0) < (blockerId or 0) and not blockerIsHuman and state.trafficStuckStreak < 6) then
                 state.detourYaw = yieldSide * 0.95
                 state.detourTimer = 0.85
                 state.progressMark = feet
                 state.progressTimer = STUCK_PERIOD
                 return
             end
-            -- 3+ consecutive traffic stalls (~6 s) at the same spot: escalate to real recovery (detour/replan/
+            -- Consecutive traffic stalls at the same spot: escalate to real recovery (detour/replan/
             -- backtrack) while keeping stuckKind == "traffic", so nothing is marked blocked (see noteLongStuck below).
             Stats.Add("navTrafficDeadlockEscapes")
         else
@@ -381,7 +387,8 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath)
         -- reopens it the other way.
         state.doorStuck = true
 
-        local sameSpot = state.stuckStreak > 0 and Clock.now - state.lastStuckAt < 5 and flatDistance(feet, state.stuckAnchor) < 2.5
+        local sameSpot = state.stuckStreak > 0 and Clock.now - (state.lastStuckAt or -1e9) < 5
+            and state.stuckAnchor ~= nil and flatDistance(feet, state.stuckAnchor) < 2.5
         if not sameSpot then
             state.stuckStreak = 1
             state.stuckAnchor = feet
@@ -406,12 +413,12 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath)
                 if bestCrumb then
                     state.backtrackTo = bestCrumb
                     state.backtrackTimer = 2.2
+                    state.backtrackWater = false
                     state.detourTimer = 0
                 end
             end
-            if state.stuckStreak == 3 then
+            if state.stuckStreak >= 3 and state.stuckStreak % 3 == 0 then
                 Stats.Add("longStucks")
-                bot.nav.doorExitWanted = true -- Navigator: out through a door within 6 m, if there is one
                 -- Drop vault: next path point close and 0.6-3 m lower means the navmesh drops over what holds the bot (a
                 -- railing, a low wall) - vault straight at it for 3 s, no detour. (Not in water: swimmers climb out.)
                 local waypointDrop = state.steerGoalY and feet.y - state.steerGoalY or 0
@@ -432,7 +439,8 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath)
                     end
                 end
                 -- Indoors (a roof overhead) with somewhere to be outside: leave through a window instead of a jammed door.
-                if state.windowTimer <= 0 and distance > 6 and rayHits(feet + vector.create(0, 1, 0), feet + vector.create(0, 6, 0)) then
+                if state.dropVaultTimer <= 0 and state.windowTimer <= 0 and distance > 6
+                    and rayHits(feet + vector.create(0, 1, 0), feet + vector.create(0, 6, 0)) then
                     -- Ray search, 4 s to get through.
                     local wall, wx, wz = findWindow(feet, dx, dz, 4.0)
                     if wall then
@@ -448,26 +456,34 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath)
                 if Steering.OnLongStuck then
                     Steering.OnLongStuck(bot, feet, distance)
                 end
-                -- Not in a window escape: back out along its own breadcrumbs to the newest one 5-16 m away, then re-plan.
-                for k = state.windowTimer > 0 and 0 or #state.crumbs, 1, -1 do
-                    local back = flatDistance(state.crumbs[k], feet)
-                    if back >= 5 and back <= 16 then
-                        state.backtrackTo = state.crumbs[k]
-                        state.backtrackTimer = 5.0
-                        state.detourTimer = 0.0
-                        Stats.Add("backtracks")
-                        Log.Limited("backtrack", string.format("%s: long stuck at [%.1f, %.1f, %.1f], %.0f m from the point - backing out %.1f m along its own way",
-                            bot.name, feet.x, feet.y, feet.z, distance, back))
-                        break
+                -- Not in a window escape or drop vault: back out along own breadcrumbs to the newest one 5-16 m away, then re-plan.
+                if state.windowTimer <= 0 and state.dropVaultTimer <= 0 then
+                    for k = #state.crumbs, 1, -1 do
+                        local back = flatDistance(state.crumbs[k], feet)
+                        if back >= 5 and back <= 16 then
+                            state.backtrackTo = state.crumbs[k]
+                            state.backtrackTimer = 5.0
+                            state.backtrackWater = false
+                            state.detourTimer = 0.0
+                            Stats.Add("backtracks")
+                            Log.Limited("backtrack", string.format("%s: long stuck at [%.1f, %.1f, %.1f], %.0f m from the point - backing out %.1f m along its own way",
+                                bot.name, feet.x, feet.y, feet.z, distance, back))
+                            break
+                        end
                     end
+                end
+                -- Only request a door exit when no window, backtrack, or drop vault escape is already active.
+                if state.windowTimer <= 0 and state.backtrackTimer <= 0 and state.dropVaultTimer <= 0 then
+                    bot.nav.doorExitWanted = true -- Navigator: out through a door within 6 m, if there is one
                 end
             end
         end
         state.lastStuckAt = Clock.now
-    elseif state.stuckStreak >= 3 and flatDistance(feet, state.stuckAnchor) > 3.0 then
-        -- A long stuck ends once the bot is 3 m from its spot. Short streaks aren't reset here (sameSpot chains them), or a
-        -- bot sliding along a wall would never reach the long-stuck escapes.
+    elseif state.stuckStreak > 0 and (not state.stuckAnchor or flatDistance(feet, state.stuckAnchor) > 3.0
+        or Clock.now - (state.lastStuckAt or -1e9) >= 6.0) then
+        -- Stuck streak ends once the bot moves > 3 m from its stuck anchor or makes normal progress for 6 s.
         state.stuckStreak = 0
+        state.stuckAnchor = nil
         state.trafficStuckStreak = 0
     elseif state.progressMark then
         state.trafficStuckStreak = 0
@@ -566,6 +582,9 @@ function Steering.DoorStep(bot, transform, deltaTime)
             state.progressMark = nil
         end
     end
+    -- Runs after Bot:ApplySeparation on every on-foot tick, so clear the per-tick stair flag here rather than inside
+    -- Steering.Steer (where clearing early blinded LocalNav.SeparationRadius's 1.15 m stair spacing).
+    state.onStairs = false
 end
 
 -- Turns the view toward the flat direction (dx, dz) at the turn rate and levels the pitch, standing. Not a walk: Hold
@@ -596,11 +615,29 @@ function Steering.LookAround(bot, transform, rate, deltaTime)
     state.viewPitch += math.clamp(-state.viewPitch, -step, step)
 end
 
+-- Effective window vault normal: uses the window volume's own (fx, fz) oriented along windowDir when available.
+local function windowDir(state)
+    local wdx, wdz = state.windowDirX, state.windowDirZ
+    local info = state.windowInfo
+    if info and info.fx and info.fz then
+        local sign = (info.fx * wdx + info.fz * wdz) >= 0 and 1.0 or -1.0
+        return info.fx * sign, info.fz * sign
+    end
+    return wdx, wdz
+end
+
 -- Steers the bot toward (goal.x, goal.z) for this tick, writing bot.move (forward, strafe, sprint, jump) and the view.
 -- `transform` is the soldier's worldTransform. trustPath: the point is on a navmesh path (short probes, brief detours).
-function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
+-- `opts`: optional table ({ boundsReturn = true, keepView = true }) or boolean `true` for bounds return.
+function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath, opts)
     local state = bot.steer
     local feet = transform.trans
+    if not trustPath then
+        state.onStairs = false
+    end
+    local boundsReturn = opts == true or (type(opts) == "table" and opts.boundsReturn == true)
+    local keepView = (type(opts) == "table" and opts.keepView == true)
+        or (boundsReturn and bot.combat ~= nil and bot.combat.targetVisible == true)
 
     if state.stuckStreak == 0 and state.backtrackTimer <= 0 then
         dropCrumb(state, feet)
@@ -610,10 +647,12 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
     -- Leaving through a window (a long stuck indoors, or a shortcut the Navigator found - Windows.Across): walk straight
     -- at it and vault when close. A shortcut not through in time is marked failed for 60 s (glass that didn't break).
     local windowMode = false
-    if state.windowTimer > 0 then
+    local winDirX, winDirZ = state.windowDirX, state.windowDirZ
+    if not boundsReturn and state.windowTimer > 0 then
         state.windowTimer -= deltaTime
         local wall = state.windowWall
-        local past = (feet.x - wall.x) * state.windowDirX + (feet.z - wall.z) * state.windowDirZ
+        winDirX, winDirZ = windowDir(state)
+        local past = (feet.x - wall.x) * winDirX + (feet.z - wall.z) * winDirZ
         -- Through: 0.6 m past the opening, and the walk goes on. A Navigator shortcut (windowKey) counts 1 m past it and re-plans.
         if past > (state.windowKey and 1.0 or 0.6) then
             state.windowTimer = 0
@@ -638,28 +677,35 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
             end
             state.windowKey = nil
         else
-            -- Straight at a point 1.5 m past the opening (lining up on its axis first made bots hover and never press).
+            -- Straight at a point 1.5 m past the opening along the window's vault normal.
             windowMode = true
-            goalX, goalZ = wall.x + state.windowDirX * 1.5, wall.z + state.windowDirZ * 1.5
+            goalX, goalZ = wall.x + winDirX * 1.5, wall.z + winDirZ * 1.5
         end
     end
     -- Swimming: not along the path (it runs on the canal bed) but to the nearest land to climb out on, vaulting at the
-    -- ledge (Water.lua).
+    -- ledge (Water.lua). During boundsReturn, ignore swim exits that lie outside the combat area.
     local exit = not windowMode and Water.Steer(bot, state.water, feet, goal, deltaTime) or nil
+    if exit and boundsReturn and bot.player and Game:IsOutsideCombatArea(exit, bot.player.teamId) then
+        exit = nil
+    end
     if exit then
         goalX, goalZ = exit.x, exit.z
         state.detourTimer = 0
     end
     local backtracking = false
-    if not exit and not windowMode and state.backtrackTimer > 0 then
+    local allowBacktrack = not boundsReturn or state.backtrackWater == true
+    if allowBacktrack and not exit and not windowMode and state.backtrackTimer > 0 then
         state.backtrackTimer -= deltaTime
-        if flatDistance(feet, state.backtrackTo) < 1 then
+        if not state.backtrackTo or flatDistance(feet, state.backtrackTo) < 1 or state.backtrackTimer <= 0 then
             state.backtrackTimer = 0
+            state.backtrackWater = false
             bot.nav.stuck = true -- there: re-plan from open ground
         else
             backtracking = true
             goalX, goalZ = state.backtrackTo.x, state.backtrackTo.z
         end
+    elseif state.backtrackTimer <= 0 then
+        state.backtrackWater = false
     end
 
     local doorAlignActive, nearDoor = false, false
@@ -669,48 +715,33 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
 
     local dx, dz = goalX - feet.x, goalZ - feet.z
     local distance = math.sqrt(dx * dx + dz * dz)
-    if distance < 0.5 then
-        -- Only run floor-lock path reset when there is a real vertical mismatch (|dy| > 1.05 m on stairs, > 1.85 m
-        -- flat), matching LocalNav.AdvanceFloorLockedCursor and avoiding false repaths on same-floor lane, corner-lead,
-        -- or doorway-centreline targets. Same-floor mid-path stalls may advance the cursor when straight-walkable, and
-        -- otherwise keep normal checkStuck running so stuck detection is never silently disabled.
+    activeSlopeRise = (trustPath and state.steerGoalY and distance > 0.6)
+        and math.clamp((state.steerGoalY - feet.y) / math.max(distance, 1.5), -0.25, 0.55) or 0.0
+    if distance < 0.5 and not exit and state.dropVaultTimer <= 0 then
+        -- Navigator owns floor-lock path resets (single unified floorLockCount/floorLockTimer on bot.nav).
+        -- Here we only advance same-floor mid-path stalls when straight-walkable, and keep checkStuck running
+        -- whenever not awaiting a Navigator floor-lock repath so stuck detection is never silently disabled.
         local dy = state.steerGoalY and math.abs(state.steerGoalY - feet.y) or 0.0
         local dyLimit = state.onStairs and STAIR_FLOOR_DY or FLOOR_MISMATCH_DY
         local elevMismatch = trustPath and bot.nav ~= nil and state.steerGoalY ~= nil and dy > dyLimit
         local midPath = trustPath and bot.nav ~= nil and bot.nav.path ~= nil and (bot.nav.index or 1) < #bot.nav.path
         if elevMismatch or midPath then
-            local stallLimit = elevMismatch and ELEV_STALL_TIME or MID_PATH_STALL_TIME
-            state.floorLockStall = (state.floorLockStall or 0) + deltaTime
-            if state.floorLockStall >= stallLimit then
-                state.floorLockStall = 0
-                local nextWp = midPath and bot.nav.path[bot.nav.index + 1] or nil
-                if nextWp and dy <= CURSOR_ADVANCE_MAX_DY and math.abs(nextWp.y - feet.y) <= FLOOR_MISMATCH_DY
-                    and flatDistance(nextWp, feet) >= 0.5
-                    and (not NavMesh or not NavMesh.CanGoStraight or NavMesh:CanGoStraight(feet, nextWp)) then
-                    bot.nav.index = bot.nav.index + 1
-                    Stats.Add("navStallCursorAdvances")
-                elseif elevMismatch then
-                    local sameSpot = state.floorLockStallAnchor and Clock.now - (state.floorLockStallAt or -1e9) < 15.0
-                        and flatDistance(state.floorLockStallAnchor, feet) < 2.5
-                    state.floorLockStallCount = sameSpot and ((state.floorLockStallCount or 0) + 1) or 1
-                    state.floorLockStallAnchor = feet
-                    state.floorLockStallAt = Clock.now
-                    if state.floorLockStallCount <= 2 then
-                        if bot.nav.request and bot.nav.request ~= 0 and NavMesh and NavMesh.CancelPath then
-                            NavMesh:CancelPath(bot.nav.request)
-                            bot.nav.request = 0
-                        end
-                        bot.nav.path = {}
-                        bot.nav.index = 1
-                        bot.nav.onStairs = false
-                        bot.nav.failed = (bot.nav.failed or 0) + 1
-                        bot.nav.stuck = true
-                        bot.nav.requestCooldown = state.floorLockStallCount >= 2 and 2.5 or 0
-                        Stats.Add("navFloorLockRepaths")
+            if midPath and not elevMismatch then
+                state.floorLockStall = (state.floorLockStall or 0) + deltaTime
+                if state.floorLockStall >= MID_PATH_STALL_TIME then
+                    state.floorLockStall = 0
+                    local nextWp = bot.nav.path[bot.nav.index + 1]
+                    if nextWp and dy <= CURSOR_ADVANCE_MAX_DY and math.abs(nextWp.y - feet.y) <= FLOOR_MISMATCH_DY
+                        and flatDistance(nextWp, feet) >= 0.5
+                        and (not NavMesh or not NavMesh.CanGoStraight or NavMesh:CanGoStraight(feet, nextWp)) then
+                        bot.nav.index = bot.nav.index + 1
+                        Stats.Add("navStallCursorAdvances")
                     end
                 end
+            else
+                state.floorLockStall = 0
             end
-            if (not elevMismatch) or (state.floorLockStallCount or 0) > 2 then
+            if (not elevMismatch) or (bot.nav.floorLockCount or 0) > 2 then
                 state.progressTimer -= deltaTime
                 if state.progressTimer <= 0 then
                     local fdx, fdz = transform.forward.x, transform.forward.z
@@ -721,20 +752,25 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
                         fdx, fdz = 0.0, 1.0
                     end
                     checkStuck(bot, state, feet, fdx, fdz, distance, trustPath)
-                    state.progressMark, state.progressTimer = feet, STUCK_PERIOD
                 end
             end
         else
             state.floorLockStall = 0
         end
+        LocalNav.TickVaultState(state, feet, deltaTime)
+        state.jumpCooldown -= deltaTime
         state.steerGoalY = nil
-        state.onStairs = false
+        state.sprintRunDistance = -1.0
         return
     end
     state.floorLockStall = 0
-    dx, dz = dx / distance, dz / distance
-    activeSlopeRise = (trustPath and state.steerGoalY and distance > 0.6)
-        and math.clamp((state.steerGoalY - feet.y) / math.max(distance, 1.5), -0.25, 0.55) or 0.0
+    if distance > 1e-3 then
+        dx, dz = dx / distance, dz / distance
+    else
+        local fwd = transform.forward
+        local fl = math.sqrt(fwd.x * fwd.x + fwd.z * fwd.z)
+        dx, dz = fl > 1e-3 and fwd.x / fl or 0.0, fl > 1e-3 and fwd.z / fl or 1.0
+    end
 
     -- Not into the game's water unless already in it: stop and re-plan (a goal out in the water isn't reached on foot).
     local waterGoal = (not exit and not backtracking and not doorAlignActive) and goal or vector.create(goalX, 0, goalZ)
@@ -784,8 +820,11 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
             if escape then
                 state.backtrackTo = escape
                 state.backtrackTimer = trustPath and 1.6 or 2.5
+                state.backtrackWater = true
                 state.water.holdTime = 0
                 state.water.replanTimer = 1.5
+                state.steerGoalY = nil
+                state.sprintRunDistance = -1.0
                 Stats.Add(trustPath and "waterHoldsOnPath" or "waterHolds")
                 return
             end
@@ -802,6 +841,8 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
         Log.Limited("water hold", string.format("%s held back from stepping into water at [%.1f, %.1f, %.1f] (%s, goal y %s, surface %.2f, %.1f m deep) - re-planning",
             bot.name, ahead.x, ahead.y, ahead.z, trustPath and "on a path" or "no path", state.steerGoalY and string.format("%.1f", state.steerGoalY) or "?",
             surface or 0, depth))
+        state.steerGoalY = nil
+        state.sprintRunDistance = -1.0
         return
     end
 
@@ -817,10 +858,11 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
     -- Multi-band smart vault check runs BEFORE CHEST_HEIGHT detour so 1.2-1.6 m sandbags/fences and 1.6-2.05 m
     -- high mantles are squared up and vaulted instead of triggering a sideways detour. Only disabled on steep
     -- indoor stair flights (kept active on mild outdoor slopes/hills so trenches and low cover are vaulted cleanly).
-    local smartVaultKind = nil
+    local smartVaultKind, smartVaultChecked = nil, false
     local steepStair = onStairs and state.steerGoalY ~= nil and math.abs(state.steerGoalY - feet.y) >= 1.15 and distance < 3.5
     if not steepStair and not exit and not windowMode and not backtracking and state.dropVaultTimer <= 0 and state.detourTimer <= 0
         and (state.vaultHoldTimer or 0) <= 0 and state.jumpCooldown <= 0 then
+        smartVaultChecked = true
         vaultProbeState, vaultProbeFeet, vaultProbeDx, vaultProbeDz = state, feet, dx, dz
         smartVaultKind = LocalNav.AnalyzeVault(
             state, feet, dx, dz, state.steerGoalY, trustPath,
@@ -846,33 +888,16 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
         state.detourTimer -= deltaTime
         dx, dz = rotate(dx, dz, state.detourYaw)
     elseif state.detourFailTimer <= 0 and cachedProbe(state, feet, dx, dz, CHEST_HEIGHT, probeLength) then
-        if LocalNav.ContextDetour then
-            detourProbeFeet = feet
-            local ctxDx, ctxDz, ctxYaw, ctxOk = LocalNav.ContextDetour(
-                state, feet, dx, dz, probeLength, detourChestProbe, doorAlignActive or nearDoor, bot
-            )
-            if ctxOk then
-                state.detourYaw = ctxYaw
-                state.detourTimer = trustPath and 0.50 or 0.80
-                dx, dz = ctxDx, ctxDz
-            else
-                state.detourFailTimer = DETOUR_FAIL_COOLDOWN
-            end
+        detourProbeFeet = feet
+        local ctxDx, ctxDz, ctxYaw, ctxOk = LocalNav.ContextDetour(
+            state, feet, dx, dz, probeLength, detourChestProbe, doorAlignActive or nearDoor, bot
+        )
+        if ctxOk then
+            state.detourYaw = ctxYaw
+            state.detourTimer = trustPath and 0.50 or 0.80
+            dx, dz = ctxDx, ctxDz
         else
-            local found = false
-            for _, offset in ipairs({ 0.6, -0.6, 1.2, -1.2, 1.8, -1.8 }) do
-                local tx, tz = rotate(dx, dz, offset)
-                if not probeBlocked(feet, tx, tz, CHEST_HEIGHT, probeLength) then
-                    state.detourYaw = offset
-                    state.detourTimer = trustPath and 0.5 or 0.8
-                    dx, dz = tx, tz
-                    found = true
-                    break
-                end
-            end
-            if not found then
-                state.detourFailTimer = DETOUR_FAIL_COOLDOWN
-            end
+            state.detourFailTimer = DETOUR_FAIL_COOLDOWN
         end
     end
 
@@ -902,21 +927,25 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
     end
     -- The next point's height is this tick's only: set again by the next caller that knows it (a direct Steer with no
     -- height - a revive walk, the way back into the combat area - must not reuse the last waypoint's).
+    -- state.onStairs stays set until Steering.DoorStep (after Bot:ApplySeparation reads it) or the next non-path Steer.
     local steerGoalY = state.steerGoalY
     state.steerGoalY = nil
-    state.onStairs = false
     state.jumpCooldown -= deltaTime
 
     -- Face the travel direction (closed loop on the body's real forward), level pitch.
+    -- When keepView is set (e.g. boundsReturn while engaging a combat target), preserve the combat aim.
     local fx, fz = Steering.EnsureView(bot, transform)
     if not fx then
+        state.sprintRunDistance = -1.0
         return
     end
     local facing = fx * dx + fz * dz
-    local cross = fx * dz - fz * dx
-    local step = TURN_RATE * deltaTime
-    state.viewYaw = wrapTwoPi(state.viewYaw + math.clamp(math.atan2(cross, facing), -step, step))
-    state.viewPitch += math.clamp(-state.viewPitch, -step, step)
+    if not keepView then
+        local cross = fx * dz - fz * dx
+        local step = TURN_RATE * deltaTime
+        state.viewYaw = wrapTwoPi(state.viewYaw + math.clamp(math.atan2(cross, facing), -step, step))
+        state.viewPitch += math.clamp(-state.viewPitch, -step, step)
+    end
 
     local move = bot.move
     -- (Swim exit, window, drop vault, low-obstacle vault: the shared jump cooldown keeps it to one press.)
@@ -931,7 +960,7 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
         local ox, oz = wall.x - feet.x, wall.z - feet.z
         local ahead = ox * fx + oz * fz
         local offLine = math.abs(ox * fz - oz * fx)
-        local along = fx * state.windowDirX + fz * state.windowDirZ
+        local along = fx * winDirX + fz * winDirZ
         local allowed = (info and info.width or 0.4) - (1 - math.abs(along)) * (info and info.depth or 1.0) * 0.5
         local cosMax = info and info.cosMax or math.cos(math.rad(45))
         if not info then
@@ -975,8 +1004,9 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
             Stats.Add("vaults")
             bot.vaults = (bot.vaults or 0) + 1
         end
-    -- (Through cachedProbe: every tick for every walking bot is costly.)
-    elseif not onStairs and state.jumpCooldown <= 0 and facing >= 0.72 and cachedProbe(state, feet, dx, dz, 0.9, 0.9) and not cachedProbe(state, feet, dx, dz, 1.6, 1.0) then
+    -- (Legacy fallback only when LocalNav.AnalyzeVault was not invoked, e.g. mid-detour; nearDoor already covers <= 2.2 m.)
+    elseif not smartVaultChecked and not onStairs and not windowMode and not exit and not backtracking and not nearDoor
+        and state.jumpCooldown <= 0 and facing >= 0.72 and cachedProbe(state, feet, dx, dz, 0.9, 0.9) and not cachedProbe(state, feet, dx, dz, 1.6, 1.0) then
         -- Vault a low obstacle (blocked at 0.9 m, clear at 1.6 m) with ground 1.8 m past it and headroom. On a path whose
         -- next point is lower, the landing may go down to that point's height (+0.6 m, at most 6 m).
         local pathDrop = trustPath and steerGoalY and feet.y - steerGoalY or 0
@@ -999,11 +1029,11 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
     if vaultHolding then
         move.forward = 1.0
     elseif smartVaultKind and facing < LocalNav.VaultAlignCos() then
-        move.forward = 0.45
+        move.forward = math.min(move.forward, 0.45)
     end
-    -- Close to the point and not lined up: turn first, at no less than half speed and for at most 0.8 s.
-    if distance < 3.5 and facing < 0.78 and state.turnSlowTime < 0.6 then
-        move.forward = math.max(0.55, facing)
+    -- Close to the point and not lined up: turn first, without overriding lower yield/vault alignment speeds.
+    if not vaultHolding and distance < 3.5 and facing < 0.78 and state.turnSlowTime < 0.6 then
+        move.forward = math.min(move.forward, math.max(0.55, facing))
         state.turnSlowTime += deltaTime
     elseif facing >= 0.78 or distance >= 3.5 then
         state.turnSlowTime = 0
@@ -1011,8 +1041,8 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath)
 
     -- Sprint with responsive hysteresis: keep bots moving energetically through streets & objectives instead of
     -- jogging slowly every time an objective script passes allowSprint=false at 15-30 m or after a mild corner.
-    local runDistance = math.max(distance, state.sprintRunDistance)
-    state.sprintRunDistance = -1
+    local runDistance = math.max(distance, state.sprintRunDistance or -1.0)
+    state.sprintRunDistance = -1.0
     local engagedVisible = bot.combat ~= nil and bot.combat.targetVisible == true
     local wantSprint = allowSprint or (not engagedVisible and runDistance > 5.5 and not backtracking)
     if onStairs then
@@ -1047,27 +1077,60 @@ function Steering.TakeWindow(bot, wall, dx, dz, key, window)
     state.windowInfo = window
     state.detourTimer = 0
     state.backtrackTimer = 0
+    state.backtrackWater = false
 end
 
--- A new soldier: steering state survives death except the drop vault; breadcrumbs clear once the bot is 30 m away.
--- The view is read from the new body.
+-- A new soldier: clear all per-life movement overrides, stuck counters, and water state; view is read from the new body.
 function Steering.Reset(bot)
     local state = bot.steer
     if not state then
-        bot.steer = Steering.NewState()
+        bot.steer = newState()
         return
     end
     state.dropVaultTimer = 0.0
     state.vaultHoldTimer = 0.0
     state.vaultCommit = nil
     state.viewYawKnown = false
+    state.windowTimer = 0.0
+    state.windowWall = nil
+    state.windowKey = nil
+    state.windowInfo = nil
+    state.backtrackTimer = 0.0
+    state.backtrackTo = nil
+    state.backtrackWater = false
+    state.detourTimer = 0.0
+    state.lowCeilingHold = 0.0
+    state.stuckStreak = 0
+    state.stuckAnchor = nil
+    state.lastStuckAt = -1e9
+    state.progressMark = nil
+    state.progressTimer = STUCK_PERIOD
+    state.sprintRunDistance = -1.0
+    state.turnSlowTime = 0.0
+    state.sprinting = false
+    state.steerGoalY = nil
+    state.onStairs = false
+    state.doorStuck = false
     state.floorLockStall = 0.0
-    state.floorLockStallCount = 0
-    state.floorLockStallAnchor = nil
-    state.floorLockStallAt = nil
     state.trafficStuckStreak = 0
     state.trafficAnchor = nil
-    state.lastTrafficStuckAt = nil
+    state.lastTrafficStuckAt = -1e9
+    local water = state.water
+    if water then
+        water.swimming = false
+        water.swimTime = 0.0
+        water.lastSwimAt = -1e9
+        water.exit = nil
+        water.exitTime = 0.0
+        water.exitJumps = 0
+        water.exitSearch = 0.0
+        water.badExits = nil
+        water.badExitIdx = 0
+        water.holdTime = 0.0
+        water.dryGoal = nil
+    else
+        state.water = Water.NewState()
+    end
 end
 
 -- Timed for TEST PERF ("steer": the probes, detours, stuck checks and vaults - also counted in "navigator" when the
