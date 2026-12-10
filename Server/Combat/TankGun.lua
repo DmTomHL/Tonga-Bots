@@ -770,7 +770,11 @@ local function hasGroundAttacker(v, g, alive, me, mainGun, fixedMount, mMaxYaw, 
         end
         pos = other.position
     end
-    if flat(me, pos) > AA_GROUND_DEFEND_RANGE then
+    -- (A gun post's ground pick only reaches soldiers within STATIONARY_MG_RANGE: past it, dropping the plane would leave
+    -- the gun with no target at all.)
+    local range = (fixedMount and not entry.inVehicle) and math.min(AA_GROUND_DEFEND_RANGE, STATIONARY_MG_RANGE)
+        or AA_GROUND_DEFEND_RANGE
+    if flat(me, pos) > range then
         return false
     end
     return not fixedMount or withinMountArc(v, me, pos, mMaxYaw, mMinPitch, mMaxPitch)

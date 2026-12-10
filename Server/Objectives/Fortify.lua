@@ -336,7 +336,7 @@ local function assign(alive, botsById)
                 local dy = d < FORTIFY_FLOOR_RANGE and math.abs(entry.position.y - at.y) or 0.0
                 local old = previous[entry.id]
                 local keeping = old and old.station.entity.uniqueId == id
-                local floorOk = keeping or not s.fort or dy <= FORTIFY_MAX_DY
+                local floorOk = keeping or not (s.fort or s.emplacement) or dy <= FORTIFY_MAX_DY
                 local cost = keeping and (d - 1e6) or d
                 if not keeping and dy > FORTIFY_FLOOR_DY then
                     cost += FORTIFY_FLOOR_PENALTY
