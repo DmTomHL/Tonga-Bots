@@ -202,7 +202,9 @@ local function findAreaBypass(nav, feet, goal, cutAt, team)
     local prefSide = nav.areaBypassSide or ((math.random() < 0.5) and 1 or -1)
     local midY = (feet.y + goal.y) * 0.5 + 1.0
     local snaps = 0
-    local bestPos, bestSide, bestScore = nil, prefSide, -1e9
+    -- (A point whose first leg leaves the area is no bypass: only such a candidate is returned, or the bot walks
+    -- toward it for up to 18 s and burns a retry.)
+    local bestPos, bestSide, bestScore, bestLeg1In = nil, prefSide, -1e9, false
 
     for sideTry = 1, 2 do
         local side = (sideTry == 1) and prefSide or -prefSide
@@ -210,7 +212,7 @@ local function findAreaBypass(nav, feet, goal, cutAt, team)
             local lat = AREA_BYPASS_OFFSETS[oi] * side
             for fi = 1, #AREA_BYPASS_FRACS do
                 if snaps >= AREA_BYPASS_MAX_SNAPS then
-                    return bestPos, bestSide
+                    return bestLeg1In and bestPos or nil, bestSide
                 end
                 local frac = AREA_BYPASS_FRACS[fi]
                 local qx = feet.x + ux * (dist * frac) + lx * lat
@@ -232,7 +234,7 @@ local function findAreaBypass(nav, feet, goal, cutAt, team)
                                 + math.min(cutClear, 60.0) * 0.5 - math.abs(lat) * 0.25
                                 - flatDistance(onMesh, probe) * 1.2
                             if score > bestScore then
-                                bestScore, bestPos, bestSide = score, onMesh, side
+                                bestScore, bestPos, bestSide, bestLeg1In = score, onMesh, side, leg1In
                             end
                             if leg1In and leg2In then
                                 return bestPos, bestSide
@@ -243,7 +245,7 @@ local function findAreaBypass(nav, feet, goal, cutAt, team)
             end
         end
     end
-    return bestPos, bestSide
+    return bestLeg1In and bestPos or nil, bestSide
 end
 
 local function checkArea(bot, nav, feet)
@@ -908,9 +910,15 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
             if goalChanged then
                 nav.areaBypassRetries = 0
                 nav.areaBypassGoal = nil
-            elseif arrivedBypass or pastBypass then
+            elseif pastBypass then
                 nav.areaBypassRetries = 0
                 nav.areaBypassGoal = nil
+                nav.areaReplans = 0
+                Stats.Add("navAreaBypassDone")
+            elseif arrivedBypass then
+                -- (Reaching the bypass point says nothing about progress to the goal: keep the retry count, or the
+                -- bypass -> cross the line -> replan -> bypass loop never caps out for the same goal.)
+                nav.areaBypassGoal = realGoal
                 nav.areaReplans = 0
                 Stats.Add("navAreaBypassDone")
             else

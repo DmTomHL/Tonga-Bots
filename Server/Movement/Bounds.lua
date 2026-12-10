@@ -90,7 +90,8 @@ function Bounds.Update(bot, transform, deltaTime, inVehicle)
                 local recentReturn = Clock.now - (state.lastReturnAt or -1e9) < PING_PONG_WINDOW
                 state.pingPongCount = recentReturn and ((state.pingPongCount or 0) + 1) or 1
                 state.lastReturnAt = Clock.now
-                if state.pingPongCount >= BYPASS_ESCALATE_COUNT and bot.nav then
+                -- (Not from a vehicle: the request would wait for the next walk on foot with a stale cut point.)
+                if state.pingPongCount >= BYPASS_ESCALATE_COUNT and bot.nav and not bot.player.inVehicle then
                     bot.nav.areaBypassWanted = true
                     bot.nav.areaCutAt = state.outsideAt or feet
                 end
@@ -111,7 +112,8 @@ function Bounds.Update(bot, transform, deltaTime, inVehicle)
                     local recentBlock = Clock.now - (state.lastAheadBlockAt or -1e9) < AHEAD_BLOCK_WINDOW
                     state.aheadBlocks = recentBlock and ((state.aheadBlocks or 0) + 1) or 1
                     state.lastAheadBlockAt = Clock.now
-                    if state.aheadBlocks >= BYPASS_ESCALATE_COUNT and bot.nav and bot.nav.goal and not Bounds.IsOutside(bot.nav.goal, teamId) then
+                    if state.aheadBlocks >= BYPASS_ESCALATE_COUNT and bot.nav and bot.nav.goal and not bot.player.inVehicle
+                        and not Bounds.IsOutside(bot.nav.goal, teamId) then
                         bot.nav.areaBypassWanted = true
                         bot.nav.areaCutAt = ahead
                     end

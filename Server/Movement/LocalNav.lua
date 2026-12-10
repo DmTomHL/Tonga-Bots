@@ -378,13 +378,14 @@ function LocalNav.NoteChokeSpot(team, pos, weight)
 end
 
 -- Samples combined tactical pressure (friendly crowd excluding self/own squad + enemy threat + stuck chokes) along 3 points of a corridor (O(3)).
-function LocalNav.CorridorPressure(team, ax, az, bx, bz, bot)
+-- notFromFeet: the corridor doesn't start at the bot (a second leg), so a squadless bot's own stamp isn't taken off at a.
+function LocalNav.CorridorPressure(team, ax, az, bx, bz, bot, notFromFeet)
     if not team then
         return 0.0, 0.0, 0.0, 0.0
     end
     local squadId = (bot and bot.player and bot.player.squadId) or 0
-    local selfCx = (bot and squadId == 0) and math.floor(ax * INV_INF_CELL) or nil
-    local selfCz = (bot and squadId == 0) and math.floor(az * INV_INF_CELL) or nil
+    local selfCx = (bot and squadId == 0 and not notFromFeet) and math.floor(ax * INV_INF_CELL) or nil
+    local selfCz = (bot and squadId == 0 and not notFromFeet) and math.floor(az * INV_INF_CELL) or nil
     local crowdSum, threatSum, chokeSum = 0.0, 0.0, 0.0
     for k = 1, 3 do
         local t = k * 0.25
@@ -525,7 +526,7 @@ function LocalNav.PickOnlineFlank(bot, feet, goalPos, team, avgFlagSpacing, allo
                     local crowd = LocalNav.CrowdHeat(team, onMesh.x, onMesh.z, crowdR, myId) + midCrowd * 0.5
                     -- Add modular sparse influence layers (2 Hz friendly density + decaying threat + stuck chokes).
                     local leg1P, _, leg1T, leg1K = LocalNav.CorridorPressure(team, feet.x, feet.z, onMesh.x, onMesh.z, bot)
-                    local leg2P, _, leg2T, leg2K = LocalNav.CorridorPressure(team, onMesh.x, onMesh.z, goalPos.x, goalPos.z, bot)
+                    local leg2P, _, leg2T, leg2K = LocalNav.CorridorPressure(team, onMesh.x, onMesh.z, goalPos.x, goalPos.z, bot, true)
                     local chokePen = leg1K + leg2K
                     heat = heat + (leg1T + leg2T) * 0.55 + chokePen * 0.70
                     crowd = crowd + (leg1P + leg2P) * 0.25
