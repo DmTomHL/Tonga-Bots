@@ -178,7 +178,6 @@ function Bounds.Update(bot, transform, deltaTime, inVehicle)
                     state.lastOutsideAt = Clock.now
                     state.lastInside, state.returnTo = inside, inside
                     state.outside = true
-                    state.outsideAt = feet
                     Stats.Add("boundsMovedBackIn")
                     Log.Limited("bounds moved", string.format("%s outside the combat area at [%.1f, %.1f] and its last inside spot is outside too (the area moved) - back to the nearest inside spot [%.1f, %.1f], %.0f m",
                         bot.name, feet.x, feet.z, inside.x, inside.z, math.sqrt((inside.x - feet.x) ^ 2 + (inside.z - feet.z) ^ 2)))

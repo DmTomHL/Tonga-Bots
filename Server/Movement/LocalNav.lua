@@ -1410,10 +1410,15 @@ function LocalNav.CornerLeadTarget(nav, feet, target)
     local ly = target.y + (nxt.y - target.y) * frac
     local lz = target.z + (nxt.z - target.z) * frac
     local blended = (vector and vector.create) and vector.create(lx, ly, lz) or { x = lx, y = ly, z = lz }
-    if NavMesh and NavMesh.CanGoStraight and not NavMesh:CanGoStraight(feet, blended) then
-        return target
+    -- (Checked once per path segment every WAYPOINT_BYPASS_CHECK_TTL, as the bypass above: this runs every Navigator
+    -- tick for every walking bot.)
+    if nav.cornerLeadPath ~= path or nav.cornerLeadIndex ~= nav.index
+        or Clock.now - (nav.cornerLeadAt or -1e9) >= WAYPOINT_BYPASS_CHECK_TTL then
+        nav.cornerLeadPath, nav.cornerLeadIndex, nav.cornerLeadAt = path, nav.index, Clock.now
+        nav.cornerLeadOk = not (NavMesh and NavMesh.CanGoStraight and not NavMesh:CanGoStraight(feet, blended))
+            and not (Water and Water.IsDeep and Water.IsDeep(blended))
     end
-    if Water and Water.IsDeep and Water.IsDeep(blended) then
+    if not nav.cornerLeadOk then
         return target
     end
     return blended
