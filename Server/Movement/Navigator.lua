@@ -374,8 +374,8 @@ local SHORTCUTS = false
 
 -- A path that detours round (via a door or street) where a window or vaultable wall/fence is straight ahead.
 local function considerWindow(bot, nav, feet)
+    local allowWindow = SHORTCUTS or bot.passive
     local calmShortcut = LocalNav.IsCalmForShortcut(bot)
-    local allowWindow = SHORTCUTS or bot.passive or calmShortcut
     if (not allowWindow and not calmShortcut) or bot.steer.windowTimer > 0 or bot.steer.water.swimming then
         return
     end
@@ -463,8 +463,12 @@ end
 -- squadmates onto a teammate currently pinned in a NavMesh dead-end pocket or repeated long-stuck loop.
 local trappedUntil = {}
 
+local function botPlayerId(bot)
+    return bot and (bot.id or (bot.player and bot.player.isValid and bot.player.id)) or nil
+end
+
 local function markTrapped(bot, duration)
-    local pid = bot and bot.player and bot.player.id
+    local pid = botPlayerId(bot)
     if pid then
         local untilT = Clock.now + (duration or 15.0)
         if untilT > (trappedUntil[pid] or 0) then
@@ -474,7 +478,7 @@ local function markTrapped(bot, duration)
 end
 
 local function clearTrapped(bot)
-    local pid = bot and bot.player and bot.player.id
+    local pid = botPlayerId(bot)
     if pid then
         trappedUntil[pid] = nil
     end
@@ -498,7 +502,7 @@ local PATH_END_RETRY = 0.45 -- s retry cooldown when reaching end of a partial p
 local levelGen = 0
 
 -- Per-bot navigation state.
-function Navigator.NewState()
+local function newState()
     return {
         request = 0,
         requestFrom = nil,
@@ -524,6 +528,7 @@ end
 
 local function clearLevelState(nav)
     nav.failedDoors = nil
+    nav.routeBans = nil
     nav.floorLockTimer = 0
     nav.floorLockCount = 0
     nav.floorLockAnchor = nil
@@ -560,17 +565,18 @@ function Navigator.Reset(bot)
         NavMesh:CancelPath(nav.request)
     end
     if not nav then
-        bot.nav = Navigator.NewState()
+        bot.nav = newState()
         bot.nav.levelGen = levelGen
         return
     end
-    -- The request, path, goal and door exit go; the lane, failed count and bad goals stay with the bot.
+    -- The request, path, goal, route and door exit go; the lane, failed count and bad goals stay with the bot.
     nav.request, nav.requestFrom = 0, nil
     nav.path, nav.index = {}, 1
     nav.goal = nil
     nav.deadEndGoal = nil
     nav.stuck = false
     nav.doorExit, nav.doorExitWanted = nil, false
+    nav.route, nav.routeWant = nil, nil
     clearLevelState(nav)
 end
 
@@ -597,6 +603,7 @@ local function startEscapeMove(bot, feet)
         if bestCrumb then
             st.backtrackTo = bestCrumb
             st.backtrackTimer = 3.5
+            st.backtrackWater = false
             st.detourTimer = 0
             return true, "crumb"
         end
@@ -630,6 +637,7 @@ local function startEscapeMove(bot, feet)
         markTrapped(bot, 15.0)
         st.backtrackTo = bestSpot
         st.backtrackTimer = 3.5
+        st.backtrackWater = false
         st.detourTimer = 0
         Stats.Add("navEscapeProbeBacktracks")
         return true, "probe"
@@ -753,6 +761,7 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints)
                 local dest = (deep and not Water.IsDeep(deep) and math.abs(deep.y - onMesh.y) < 1.5) and deep or onMesh
                 bot.steer.backtrackTo = dest
                 bot.steer.backtrackTimer = 2.5
+                bot.steer.backtrackWater = false
                 nav.meshRecoverCooldown = 5.0
             elseif nav.failed >= 2 and startEscapeMove(bot, feet) then
                 -- On a disconnected NavMesh island or dead-end pocket: pull back out along breadcrumbs or open corridor.
@@ -767,7 +776,7 @@ end
 
 -- This bot's own lane: the waypoint shifted sideways by its lane offset (up to +-3 m) where that is navmesh and open, so
 -- bots on the same path don't walk it in single file.
-local function updateLane(nav, waypoint)
+local function updateLane(nav, waypoint, team)
     if nav.onStairs then
         nav.laneTarget = nil
         return
@@ -788,9 +797,11 @@ local function updateLane(nav, waypoint)
     sx, sz = sx / length, sz / length
     local query = vector.create(waypoint.x - sz * nav.laneOffset, waypoint.y + 0.5, waypoint.z + sx * nav.laneOffset)
     local onMesh = NavMesh:Snap(query)
-    -- ...and only where it's walkable straight from both the leg's start and the waypoint: the chest ray alone passes
-    -- over slopes the navmesh leaves out.
+    -- ...and only where it's walkable straight from both the leg's start and the waypoint, dry, and inside combat area:
+    -- the chest ray alone passes over slopes the navmesh leaves out.
     if onMesh and math.abs(onMesh.y - waypoint.y) < 1.5 and flatDistance(onMesh, query) < 1
+        and not Water.IsDeep(onMesh)
+        and not (team and Game:IsOutsideCombatArea(onMesh, team))
         and not RaycastManager:Raycast(waypoint + vector.create(0, 1.2, 0), onMesh + vector.create(0, 1.2, 0), OBSTACLE_FLAGS, 0.98)
         and NavMesh:CanGoStraight(waypoint, onMesh) and NavMesh:CanGoStraight(from, onMesh) then
         nav.laneTarget = onMesh
@@ -939,6 +950,8 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
             and flatDistance(feet, realGoal) > AREA_BYPASS_MIN_GOAL_DIST and Clock.now >= (nav.areaBypassCooldown or 0) then
             nav.areaBypassCooldown = Clock.now + AREA_BYPASS_COOLDOWN
             nav.areaBypassSide = -(nav.areaBypassSide or 1)
+            nav.areaBypassRetries = retries + 1
+            nav.areaBypassGoal = realGoal
             local bypass, chosenSide = findAreaBypass(nav, feet, realGoal, nav.areaCutAt, team)
             if bypass then
                 if nav.request ~= 0 then
@@ -972,8 +985,10 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     if nav.request ~= 0 then
         local state, waypoints = NavMesh:TakePath(nav.request)
         if state ~= "pending" then
-            BadGoals.OnPathResult(bot, nav, feet, nav.goal or goal, state, waypoints or {}, nav.requestMoving)
-            takeFinished(bot, nav, feet, goal, state, waypoints)
+            local requestGoal = nav.goal or goal
+            BadGoals.OnPathResult(bot, nav, feet, requestGoal, state, waypoints or {}, nav.requestMoving)
+            takeFinished(bot, nav, feet, requestGoal, state, waypoints)
+            goal = nav.areaBypass or realGoal
         end
     end
 
@@ -1028,6 +1043,8 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
 
     local steerGoal
     if #nav.path == 0 then
+        nav.onStairs = false
+        bot.steer.onStairs = false
         -- Walking straight at a near goal with no path yet: take a window on the straight line, once per goal.
         if (SHORTCUTS or bot.passive) and goalDistance < 14 and nav.windowCheckedGoal ~= nav.goal and bot.steer.windowTimer <= 0
             and not bot.steer.water.swimming then
@@ -1119,14 +1136,16 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     LocalNav.AdvanceFloorLockedCursor(nav, feet, WAYPOINT_REACH)
     nav.onStairs = LocalNav.IsOnStairs(nav, feet)
 
-    -- Escape wrong-floor / roof-over-waypoint deadlocks: if the bot is horizontally right over/under the active
-    -- waypoint on a different floor (|dy| > 1.85 m) and not walking a real stair leg onto it, drop the stale path
-    -- after 0.75 s and replan from the bot's real level. Capped per spot (<= 2) with failure count so it never loops.
+    -- Unified wrong-floor / roof-over-waypoint deadlock escape (single floorLock counter/timer owned here):
+    -- if the bot is horizontally over/under the active waypoint on a different floor (|dy| > 1.85 m flat within 2.2 m,
+    -- or |dy| > 1.05 m on stairs within 0.5 m), drop the stale path after 0.75 s and replan from the bot's real level.
     local activeWp = nav.path[nav.index]
-    if activeWp and not nav.onStairs then
+    if activeWp then
         local wpFlat = flatDistance(activeWp, feet)
         local wpDy = math.abs(activeWp.y - feet.y)
-        if wpFlat < 2.2 and wpDy > 1.85 then
+        local flatLimit = nav.onStairs and 0.5 or 2.2
+        local dyLimit = nav.onStairs and 1.05 or 1.85
+        if wpFlat < flatLimit and wpDy > dyLimit then
             nav.floorLockTimer = (nav.floorLockTimer or 0) + deltaTime
             if nav.floorLockTimer >= 0.75 then
                 nav.floorLockTimer = 0
@@ -1136,6 +1155,10 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
                 nav.floorLockAnchor = feet
                 nav.floorLockAt = Clock.now
                 if nav.floorLockCount <= 2 then
+                    if nav.request ~= 0 then
+                        NavMesh:CancelPath(nav.request)
+                        nav.request = 0
+                    end
                     nav.path = {}
                     nav.index = 1
                     nav.onStairs = false
@@ -1195,11 +1218,11 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         remaining += flatDistance(nav.path[k], nav.path[k - 1])
     end
     bot.steer.sprintRunDistance = remaining
-    bot.steer.steerGoalY = waypoint.y
     bot.steer.onStairs = nav.onStairs
 
-    updateLane(nav, waypoint)
+    updateLane(nav, waypoint, team)
     steerGoal = LocalNav.CornerLeadTarget(nav, feet, nav.laneTarget or waypoint)
+    bot.steer.steerGoalY = steerGoal.y
     Steering.Steer(bot, transform, steerGoal, deltaTime, allowSprint, NavMesh:IsAvailable())
 end
 

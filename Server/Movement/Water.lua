@@ -21,13 +21,16 @@ local EXIT_DISTANCES = { 1.2, 2.0, 3.0, 4.5, 6.0, 8.0, 10.0, 12.5, 15.0, 17.5, 2
 local EXIT_FAR_DISTANCES = { 25.0, 32.0 }
 
 -- The ground under the water at (x, z): cell (0.5 m) -> ground y, per level. Water doesn't move.
+local GROUND_CACHE_MAX = 20000
 local groundCache = {}
+local groundCacheCount = 0
 -- Shared relocation cache for BadGoals entries, invalidated on BadGoals.version so all bots share one snap search.
 local relocatedBad = {}
 local relocatedBadVersion = -1
 
 function Water.Reset()
     groundCache = {}
+    groundCacheCount = 0
     relocatedBad = {}
     relocatedBadVersion = -1
 end
@@ -61,7 +64,12 @@ local function groundUnder(x, fromY, z, surface)
             ground = under.position.y
         end
     end
+    if groundCacheCount >= GROUND_CACHE_MAX then
+        groundCache = {}
+        groundCacheCount = 0
+    end
     groundCache[key] = ground
+    groundCacheCount += 1
     return ground
 end
 
@@ -115,8 +123,7 @@ local function isBadExit(state, x, landY, z)
             end
         end
     end
-    local bad = state.badExit
-    return bad ~= nil and math.sqrt((x - bad.x) ^ 2 + (z - bad.z) ^ 2) < 2.8 and math.abs(landY - bad.y) < 1.0
+    return false
 end
 
 local function scanExits(feet, state, gdx, gdz, distances)
@@ -385,7 +392,7 @@ end
 -- Per-bot water state, kept in the steering state.
 function Water.NewState()
     return { swimming = false, swimTime = 0.0, sampleTimer = 0.0, lastSwimAt = -1e9, exit = nil, exitTime = 0.0, exitJumps = 0,
-        exitSearch = 0.0, badExit = nil }
+        exitSearch = 0.0, badExits = nil, badExitIdx = 0 }
 end
 
 -- Every 0.25 s (not in a vehicle): the game's swim state. A swim counts at once (swimTime 1 s+); a dry sample ends it.
@@ -428,15 +435,16 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
         local climbedOut = not inWater or onExitLedge or aboveExitLedge
         if climbedOut then
             water.exit = nil
-            if not inWater then
+            water.lastSwimAt = -1e9
+            if not Water.InWater(feet.x, feet.y, feet.z) then
                 water.badExits = nil
-                water.badExit = nil
+                water.badExitIdx = 0
             end
             bot.nav.stuck = true -- re-plan from the land
             Stats.Add("swimExitsOut")
             Log.Limited("swim out", string.format("%s climbed out of the water at [%.1f, %.1f, %.1f] after %.1f s (%d jumps, %s)", bot.name,
                 feet.x, feet.y, feet.z, water.exitTime, water.exitJumps, not inWater and "out elsewhere" or "up on the exit's height"))
-            -- (no return: still in the water by the 5 s rule, the search below runs this same tick)
+            return nil
         elseif water.exitTime > 8 then
             water.exit = nil
             water.exitSearch = 0
@@ -444,7 +452,6 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
             if not isSwimming and flatToExit <= 1.6 and feet.y >= exit.y - 0.30 then
                 bot.nav.stuck = true
             else
-                water.badExit = exit
                 water.badExits = water.badExits or {}
                 local bidx = ((water.badExitIdx or 0) % 4) + 1
                 water.badExits[bidx] = exit
