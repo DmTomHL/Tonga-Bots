@@ -304,15 +304,21 @@ local function classifyItems(items)
     return byRole
 end
 
+local function isEnabledItem(item)
+    return item ~= nil and item.state ~= STATE_DISABLED
+end
+
 local function pickInitialGoal(squadId, byRole)
     local list = INITIAL_GOAL_ORDERS[(squadId % #INITIAL_GOAL_ORDERS) + 1]
     for _, role in ipairs(list) do
-        if byRole[role] then
+        if isEnabledItem(byRole[role]) then
             return role
         end
     end
-    for role, _ in pairs(byRole) do
-        return role
+    for role, item in pairs(byRole) do
+        if isEnabledItem(item) then
+            return role
+        end
     end
     return nil
 end
@@ -614,7 +620,7 @@ local function squadHasHuman(teamId, squadId)
 end
 
 -- Executes a reinforcement call for `botLeader` and records stats, logs, and optional debug notice.
-local function executeCall(botLeader, role, item, target, reasonLabel)
+local function executeCall(botLeader, role, item, target, reasonLabel, byRole)
     local teamId, squadId = botLeader.teamId, botLeader.squadId
     local ptsBefore = SquadManager:GetRequisitionPoints(teamId, squadId) or 0
     local ok, why = SquadManager:CallReinforcement(botLeader, item.id, target)
@@ -625,9 +631,17 @@ local function executeCall(botLeader, role, item, target, reasonLabel)
         Stats.Add("reinforcements_" .. role)
         squadNextTry[key] = Clock.now + SQUAD_COOLDOWN
         local nextRole = ROLE_CYCLE[role]
-        if nextRole then
-            squadGoals[key] = nextRole
+        if nextRole and byRole then
+            local seen = { [role] = true }
+            while nextRole and not isEnabledItem(byRole[nextRole]) and not seen[nextRole] do
+                seen[nextRole] = true
+                nextRole = ROLE_CYCLE[nextRole]
+            end
+            if nextRole and not isEnabledItem(byRole[nextRole]) then
+                nextRole = nil
+            end
         end
+        squadGoals[key] = nextRole
         local line = string.format(
             "T%d S%d (%s) called %s (id=%d, cost=%d, pts %d->%d) at [%.0f, %.0f, %.0f] (%s) -> %s",
             teamId, squadId, tostring(botLeader.name), role, item.id, item.cost or 0, ptsBefore, ptsAfter,
@@ -676,9 +690,21 @@ function Reinforcements.Update(bots, deltaTime, alive)
     local batchSize = math.max(1, math.ceil(nLeaders * STEP_PERIOD / CHECK_PERIOD))
     timer = math.min(CHECK_PERIOD, math.max(STEP_PERIOD, CHECK_PERIOD * batchSize / nLeaders))
 
+    local function finishSweep()
+        lastCatalogSeen = sweepCatalogSeen
+        lastTopPts = sweepTopPts
+        lastTopInfo = sweepTopInfo
+        sweepCatalogSeen = 0
+        sweepTopPts = -1
+        sweepTopInfo = "none"
+    end
+
     local evaluated = 0
     while evaluated < batchSize and evaluated < nLeaders do
         if leaderCursor > nLeaders then
+            if sweepTopPts >= 0 or sweepCatalogSeen > 0 then
+                finishSweep()
+            end
             leaderCursor = 1
         end
         local player = leaders[leaderCursor]
@@ -707,7 +733,7 @@ function Reinforcements.Update(bots, deltaTime, alive)
             if Clock.now >= (squadNextTry[key] or 0) then
                 local byRole = classifyItems(items)
                 local goal = squadGoals[key]
-                if not goal or not byRole[goal] then
+                if not goal or not isEnabledItem(byRole[goal]) then
                     goal = pickInitialGoal(squadId, byRole)
                     squadGoals[key] = goal
                 end
@@ -736,7 +762,7 @@ function Reinforcements.Update(bots, deltaTime, alive)
                     if tf and tf.trans and tf.forward then
                         local target, whyTarget = pickTarget(goal, player, tf, alive)
                         if target then
-                            executeCall(player, goal, item, target, whyTarget)
+                            executeCall(player, goal, item, target, whyTarget, byRole)
                         else
                             -- (No target: back off instead of repeating the sky search every sweep.)
                             squadNextTry[key] = Clock.now + FAIL_COOLDOWN
@@ -746,12 +772,8 @@ function Reinforcements.Update(bots, deltaTime, alive)
             end
         end
         if leaderCursor > nLeaders then
-            lastCatalogSeen = sweepCatalogSeen
-            lastTopPts = sweepTopPts
-            lastTopInfo = sweepTopInfo
-            sweepCatalogSeen = 0
-            sweepTopPts = -1
-            sweepTopInfo = "none"
+            finishSweep()
+            leaderCursor = 1
         end
     end
     if statusLogTimer <= 0 then
@@ -858,6 +880,12 @@ function Reinforcements.Command(requester, args)
                     roleToCall, item = "vehicle_heavy", byRole.vehicle_heavy
                 elseif byRole.vehicle_light and byRole.vehicle_light.ready then
                     roleToCall, item = "vehicle_light", byRole.vehicle_light
+                elseif useSelf then
+                    if isEnabledItem(byRole.vehicle_heavy) then
+                        roleToCall, item = "vehicle_heavy", byRole.vehicle_heavy
+                    elseif isEnabledItem(byRole.vehicle_light) then
+                        roleToCall, item = "vehicle_light", byRole.vehicle_light
+                    end
                 end
             end
             if item and (item.ready or useSelf) then
@@ -874,7 +902,7 @@ function Reinforcements.Command(requester, args)
                 if not target then
                     return "no valid target found for '" .. roleToCall .. "' while dead/unspawned."
                 end
-                local ok, why = executeCall(p, roleToCall, item, target, whyTarget)
+                local ok, why = executeCall(p, roleToCall, item, target, whyTarget, byRole)
                 return string.format(
                     "%s T%d S%d (%s) at [%.0f, %.0f, %.0f] -> %s (%s)",
                     roleToCall, p.teamId, p.squadId, tostring(p.name), target.x, target.y, target.z,

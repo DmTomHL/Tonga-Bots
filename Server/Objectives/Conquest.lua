@@ -131,7 +131,7 @@ local function sameSpot(a, b)
 end
 
 -- A long stuck on the way (Steering): when patrolling, or within 12 m of the goal.
-function Conquest.LongStuck(bot, feet, distance)
+local function longStuck(bot, feet, distance)
     local o = bot.objective
     local flag = o and o.flag
     if not flag or not flag.goal or not (flag.patrolling or distance < 12) then
@@ -149,7 +149,7 @@ end
 -- A goal just went on the bad-goal list from this bot's own paths (BadGoals): its flag spot is picked again.
 -- When paths ended below an unreachable roof/ledge (belowY), demote the flag's cached topY to that reachable floor so
 -- other bots stop targeting the same roof.
-function Conquest.GoalUnreachable(bot, feet, goal, belowY)
+local function goalUnreachable(bot, feet, goal, belowY)
     local o = bot.objective
     local flag = o and o.flag
     local dry = bot.steer.water.dryGoal
@@ -194,8 +194,8 @@ function Conquest.GoalUnreachable(bot, feet, goal, belowY)
     end
     Stats.Add("unreachableRepicks")
 end
-BadGoals.OnBadGoal = Conquest.GoalUnreachable
-Steering.OnLongStuck = Conquest.LongStuck
+BadGoals.OnBadGoal = goalUnreachable
+Steering.OnLongStuck = longStuck
 
 -- Spreads a resolved flag surface so bots never stack onto 1 millimetre point on narrow viaducts/platforms.
 local function spreadOnSurface(p, surface, offsetX, offsetZ, radius)
@@ -347,9 +347,9 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
     end
     flag.timer -= deltaTime
 
-    -- Rescue a threatened flag nearby, unless the bot is capturing one now.
+    -- Rescue a threatened flag nearby, unless the bot is capturing one now or following an explicit human squad order.
     local holdingPoint = current ~= nil and flat(current.position, feet) < Points.Radius(current) * 1.5 and not Points.Secured(current, team)
-    if not holdingPoint then
+    if not holdingPoint and not o.squadLeadFlag then
         local rescue, rescueDistance = nil, 150.0
         for _, p in ipairs(points) do
             if Points.Threatened(p, team) and p ~= current then
@@ -394,8 +394,8 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
     if current then
         local onPoint = flat(current.position, feet) < Points.Radius(current) * 1.5
         if not Points.Secured(current, team) then
-            -- Still capturing (or contested): stay on it until it is fully ours, whatever the timer says.
-            if onPoint or flag.timer > 0 then
+            -- Still capturing (or contested): stay on it until it is fully ours, whatever the timer says (unless a new squad order arrived).
+            if (onPoint and (not o.squadLeadFlag or current.key == o.squadLeadFlag)) or flag.timer > 0 then
                 if onPoint then
                     flag.timer = math.max(flag.timer, 2.0)
                 end
@@ -524,7 +524,8 @@ end
 -- Where the bot heads this tick, for Targeting's "gunfire toward the objective" (its spot, else the flag).
 function Conquest.Hint(bot, p)
     local flag = bot.objective.flag
-    local center = (flag.goalFor == p.key and flag.goal) or p.position
+    local resolvedGoal = (flag.goalFor == p.key and flag.goal) or nil
+    local center = resolvedGoal or p.position
     -- Spread bots across the capture zone instead of stacking on its centre (Breakthrough funnels every attacker onto
     -- one objective, so they pile up). A stable per-bot offset inside the radius, snapped to the navmesh and cached per
     -- objective; still well within the zone so they capture. Tiny zones keep the centre.
@@ -533,12 +534,14 @@ function Conquest.Hint(bot, p)
         return center
     end
     local o = bot.objective
-    if o.captureKey ~= p.key or not o.captureSpot then
+    if o.captureKey ~= p.key or not o.captureSpot or (resolvedGoal ~= nil and o.captureGoal ~= resolvedGoal) then
         local id = bot.player.id
         local angle = (id * 2.39996) % (2 * math.pi)
         local dist = spread * (0.35 + (id * 0.618 % 1) * 0.65)
         local spot = vector.create(center.x + math.cos(angle) * dist, center.y, center.z + math.sin(angle) * dist)
-        o.captureSpot, o.captureKey = NavMesh:Snap(spot) or center, p.key
+        o.captureSpot = NavMesh:Snap(spot) or center
+        o.captureKey = p.key
+        o.captureGoal = resolvedGoal
     end
     return o.captureSpot
 end
@@ -662,7 +665,7 @@ local function pickPatrolSpot(bot, flag, p, feet, inside, defensive)
             local cover, windowSpot = false, false
             if defensive then
                 local change
-                spot, change, cover, windowSpot = defenseScore(spot, flag.threat, score >= 10) -- indoors
+                spot, change, cover, windowSpot = defenseScore(spot, flag.threat, indoors)
                 score += change
             end
             score += math.random() * 0.5

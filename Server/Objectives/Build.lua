@@ -68,8 +68,12 @@ function Build.Step(bot, soldier, transform, piece, deltaTime)
     b.inHandAt = b.inHandAt or Clock.now
     bot.action.fire = true
     local health = piece.currentHealth or 0
+    if health < b.best - 0.01 then
+        b.best = health
+    end
     if health > b.lastHealth + 0.01 then
         b.hits += 1
+        b.aimAt = Clock.now
         Stats.Add("buildHits")
     end
     b.lastHealth = health
@@ -89,15 +93,15 @@ local SIGHT_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontChe
     RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
 
 local PIECE_SELF = 0.9 -- (Build.EyeLineClear) a solid hit this near the piece's base is the piece itself
-Build.MIN_DISTANCE = 0.9 -- a builder this near a small piece's base stands in its build box: it backs off to its stand spot
+local MIN_DISTANCE = 0.9 -- a builder this near a small piece's base stands in its build box: it backs off to its stand spot
 -- ... and no further than this (further out the eye is near the tool's 3 m ray length).
-Build.MAX_DISTANCE = 1.8
-Build.MAX_HEIGHT = 2.0  -- ... and within this of its height (not a floor away)
+local MAX_DISTANCE = 1.8
+local MAX_HEIGHT = 2.0  -- ... and within this of its height (not a floor away)
 
 -- Whether a builder at `feet` is where it builds a small piece from (flat distance `fromBase`): MIN_DISTANCE to
 -- MAX_DISTANCE out, on the piece's own level.
 function Build.InReach(feet, base, fromBase)
-    return fromBase >= Build.MIN_DISTANCE and fromBase <= Build.MAX_DISTANCE and math.abs(feet.y - base.y) <= Build.MAX_HEIGHT
+    return fromBase >= MIN_DISTANCE and fromBase <= MAX_DISTANCE and math.abs(feet.y - base.y) <= MAX_HEIGHT
 end
 
 -- Ammo / health stations and vehicle repair stations (their ReconstructionCategorization), lower first.

@@ -72,6 +72,11 @@ function Outpost.Reset()
     refreshTimer, scanTimer, stateTimer = 0.0, 0.0, 0.0
 end
 
+function Outpost.IsHoldingInteract(bot)
+    local job = bot and bot.player and jobs[bot.player.id]
+    return job ~= nil and job.holdingAt ~= nil and (Clock.now - job.holdingAt) < 0.5
+end
+
 local function flat(a, b)
     return math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2)
 end
@@ -81,7 +86,7 @@ end
 local function towerPoints()
     local list = {}
     for _, p in ipairs(Points.List()) do
-        if not Points.IsBase(p) and p.position and (p.position.x ^ 2 + p.position.z ^ 2) > 2500 then
+        if not Points.IsBase(p) and p.position and (p.position.x ^ 2 + p.position.z ^ 2) > 1 then
             table.insert(list, p)
         end
     end
@@ -271,6 +276,8 @@ function noteProgress(piece)
     local p = progress[id]
     if not p or health > p.health + 0.01 then
         progress[id] = { health = health, at = Clock.now, skipUntil = p and p.skipUntil or 0 }
+    elseif health < p.health - 0.01 then
+        p.health = health
     end
 end
 
@@ -320,8 +327,8 @@ local function fortPieces(t, team)
         local piece = f.entity
         local isSupply = SUPPLY_PRIORITY[f.category] ~= nil
         local list = isSupply and supply or other
-        -- (No window boards: they sit too high in a wall opening for the 3 m build tool to reach.)
-        if f.category ~= "StatsUnlockWindow" and #list < (isSupply and SUPPLY_JOBS or FORT_JOBS) and (f.restriction == 0 or f.restriction == team)
+        -- (No window boards or ladders: they sit too high up a wall for the 3 m build tool to reach.)
+        if f.category ~= "StatsUnlockWindow" and f.category ~= "StatsUnlockLadder" and #list < (isSupply and SUPPLY_JOBS or FORT_JOBS) and (f.restriction == 0 or f.restriction == team)
             and piece.isEnabled and not piece.isConstructed and (piece.reconstructionType or 0) == 0
             and not ((piece.currentHealth or 0) > 0 and (piece.team or 0) ~= 0 and piece.team ~= team) and toolCanBuild(piece, team) then
             noteProgress(piece)
@@ -398,10 +405,47 @@ local function jobsFor(team)
     return list
 end
 
+local function pieceId(job)
+    return job and job.piece and job.piece.isValid and job.piece.uniqueId or nil
+end
+
+local function sameJob(old, job)
+    if not old or old.kind ~= job.kind or old.tower.key ~= job.tower.key then
+        return false
+    end
+    if job.kind == "build" then
+        local oid, nid = pieceId(old), pieceId(job)
+        return oid ~= nil and oid == nid
+    end
+    return true
+end
+
+local function clearOrphanBuiltOn(activeJobs, aliveSet)
+    local assignedIds = {}
+    for playerId, job in pairs(activeJobs) do
+        if not aliveSet or aliveSet[playerId] then
+            local id = pieceId(job)
+            if id then
+                assignedIds[id] = true
+            end
+        end
+    end
+    for id, p in pairs(progress) do
+        if p.builtOn and not assignedIds[id] then
+            p.builtOn = nil
+        end
+    end
+end
+
 local function assign(alive)
     local previous = jobs
     jobs = {}
     plantTargets = { {}, {} }
+    local aliveSet = {}
+    for _, entry in ipairs(alive) do
+        aliveSet[entry.id] = true
+    end
+    clearOrphanBuiltOn(previous, aliveSet)
     for team = 1, 2 do
         local free = {}
         for _, entry in ipairs(alive) do
@@ -416,28 +460,26 @@ local function assign(alive)
             end
             -- (The bots already on it first - a job doesn't hop between bots each refresh - then the nearest.)
             table.sort(free, function(a, b)
-                local pa, pb = previous[a.id], previous[b.id]
-                local sa = (pa and pa.kind == job.kind and pa.tower.key == job.tower.key) and -1e6 or 0
-                local sb = (pb and pb.kind == job.kind and pb.tower.key == job.tower.key) and -1e6 or 0
+                local sa = sameJob(previous[a.id], job) and -1e6 or 0
+                local sb = sameJob(previous[b.id], job) and -1e6 or 0
                 return sa + flat(a.position, job.at) < sb + flat(b.position, job.at)
             end)
             for _ = 1, math.min(job.slots, #free) do
                 local entry = table.remove(free, 1)
                 local old = previous[entry.id]
                 -- (The same job as last refresh keeps its timers, or the glance and hold release would never come.)
-                local same = old and old.kind == job.kind and old.tower.key == job.tower.key
-                local samePiece = same and old.piece == job.piece
+                local same = sameJob(old, job)
+                local samePiece = same and job.kind == "build"
                 jobs[entry.id] = { kind = job.kind, fort = job.fort, supply = job.supply, tower = job.tower, piece = job.piece, interaction = job.interaction, at = job.at,
                     stand = samePiece and old.stand or nil,
-                    since = same and old.since or Clock.now,
                     glanceAt = samePiece and old.glanceAt or nil,
                     gainAt = samePiece and old.gainAt or nil,
                     lastHealth = samePiece and old.lastHealth or nil,
                     sides = samePiece and old.sides or nil,
                     holdStart = same and old.holdStart or nil,
-                    probed = samePiece and old.probed or nil,
-                    finishedLogged = samePiece and old.finishedLogged or nil }
-                if not old or old.kind ~= job.kind or old.tower.key ~= job.tower.key or old.fort ~= job.fort then
+                    holdingAt = same and old.holdingAt or nil,
+                    probed = samePiece and old.probed or nil }
+                if not same then
                     local kind = job.supply and "supply" or job.fort and "fortify" or job.kind
                     Stats.Add("outpostJobs_" .. kind)
                     Log.Limited("outpost job", string.format("outpost: %s (team %d) -> %s at tower %s, %.0f m away", tostring(entry.player.name),
@@ -446,6 +488,7 @@ local function assign(alive)
             end
         end
     end
+    clearOrphanBuiltOn(jobs, nil)
 end
 
 -- Once a simulation tick (Outpost only).
@@ -495,12 +538,13 @@ end
 local function useInteraction(bot, transform, job, deltaTime)
     local i = job.interaction
     local feet = transform.trans
-    local reach = math.min(i.radius - 0.75, 3.0)
+    local reach = math.max(0.25, math.min(i.radius - 0.75, 3.0))
     local d = flat(feet, i.position)
     if d > reach then
         bot.objective.activity = string.format("to the %s at tower %s (%.0f m)", job.kind, job.tower.name, d)
         Navigator.NavigateTo(bot, transform, i.position, deltaTime, d > 15)
         job.holdStart = nil
+        job.holdingAt = nil
         return true
     end
     Steering.Face(bot, transform, i.position.x - feet.x, i.position.z - feet.z, deltaTime)
@@ -509,11 +553,15 @@ local function useInteraction(bot, transform, job, deltaTime)
     local need = math.max(i.hold, 0.3) + 0.5
     if held < need then
         bot.action.interact = true
+        job.holdingAt = Clock.now
         Stats.Add("outpostInteractTicks")
     elseif held > need + 1.0 then
         job.holdStart = nil -- (again, if the job is still there)
+        job.holdingAt = nil
         Log.Limited("outpost use", string.format("outpost: %s held the %s at tower %s for %.1f s (hint %s)", bot.name, job.kind,
             job.tower.name, need, i.hint))
+    else
+        job.holdingAt = nil
     end
     bot.objective.activity = string.format("%s at tower %s (%.1f s held)", job.kind, job.tower.name, held)
     return true
@@ -611,7 +659,7 @@ function holdOrPush(bot, transform, deltaTime)
 end
 
 -- Nothing to fight: the bot's Outpost job. False when it has none (the caller holds at a tower).
-function Outpost.Move(bot, transform, deltaTime, alive)
+function Outpost.Move(bot, transform, deltaTime)
     local job = jobs[bot.player.id]
     local o = bot.objective
     local soldier = bot:Soldier()
@@ -627,6 +675,8 @@ function Outpost.Move(bot, transform, deltaTime, alive)
     local piece = job.piece
     local base = piece.isValid and piece.transform and piece.transform.trans
     if not base then
+        jobs[bot.player.id] = nil
+        Build.Stop(bot)
         return false
     end
     local feet = transform.trans
@@ -634,7 +684,7 @@ function Outpost.Move(bot, transform, deltaTime, alive)
     -- A small piece that gained nothing in FORT_STAND_RETRY s from here: try the next side (the tool's ray is only 3 m).
     if job.fort and job.stand and job.gainAt and Clock.now - job.gainAt > FORT_STAND_RETRY then
         job.sides = (job.sides or 0) + 1
-        job.stand = standSpot(base, feet, standDistance, job.sides * 2.1)
+        job.stand = standSpot(base, feet, standDistance, job.sides * 2.1) or job.stand
         job.gainAt = Clock.now
         Stats.Add("outpostFortSideMoves")
     end
@@ -725,12 +775,15 @@ function Outpost.Move(bot, transform, deltaTime, alive)
     end
     o.activity = string.format("building tower %s: %.0f / %.0f (%s, %s)", job.tower.name, piece.currentHealth or 0, piece.maxHealth or 0,
         state, Build.Describe(bot))
-    if state == "done" and not job.finishedLogged then
-        job.finishedLogged = true -- (the job stays on the piece until the next refresh: once)
+    if state == "done" then
         Stats.Add(job.supply and "outpostSupplyFinished" or job.fort and "outpostFortsFinished" or "outpostPiecesFinished")
         Log.Limited(job.supply and "outpost supply built" or job.fort and "outpost fort built" or "outpost built",
             string.format("outpost: %s finished a %.0f-health %s tower %s", bot.name, piece.maxHealth or 0,
             job.supply and "supply / repair station by" or job.fort and "fortification round" or "piece of", job.tower.name))
+    end
+    if state == "done" or state == "gone" then
+        jobs[bot.player.id] = nil
+        return false
     end
     return true
 end

@@ -37,8 +37,59 @@ function Sectors.NoteRetreat(bot, deltaTime)
     return retreating
 end
 
--- On the retreat list or outside the combat area (the game drops bots from the list too early): head 8 m inside the
--- area, toward the nearest capture point inside. True while it drives the bot.
+local function snapPoint(p)
+    local snapped = NavMesh:Snap(p)
+    if snapped then
+        return snapped
+    end
+    for drop = 4, 12, 4 do
+        snapped = NavMesh:Snap(vector.create(p.x, p.y - drop, p.z))
+        if snapped then
+            return snapped
+        end
+    end
+    return p
+end
+
+-- Pick a valid retreat destination inside `team`'s combat area: prefer active capturable/staging flags (own team first),
+-- then own HQ base, then any enabled flag as a last resort — never fallen/disabled sector flags when next-sector flags exist.
+local function pickRetreatFlag(feet, team)
+    local bestOwn, bestOwnD = nil, math.huge
+    local bestActive, bestActiveD = nil, math.huge
+    local bestBase, bestBaseD = nil, math.huge
+    local bestAny, bestAnyD = nil, math.huge
+    for _, p in ipairs(Points.List()) do
+        if p.position and not Game:IsOutsideCombatArea(p.position, team) then
+            local d = flat(p.position, feet)
+            if (Points.IsCapturable(p) or Points.IsStaging(p)) and not Points.IsBase(p) then
+                if p.team == team and d < bestOwnD then
+                    bestOwn, bestOwnD = p.position, d
+                end
+                if d < bestActiveD then
+                    bestActive, bestActiveD = p.position, d
+                end
+            elseif Points.IsBase(p) and p.team == team then
+                if d < bestBaseD then
+                    bestBase, bestBaseD = p.position, d
+                end
+            elseif p.enabled and d < bestAnyD then
+                bestAny, bestAnyD = p.position, d
+            end
+        end
+    end
+    if bestOwn then
+        return bestOwn, bestOwnD
+    elseif bestActive then
+        return bestActive, bestActiveD
+    elseif bestBase then
+        return bestBase, bestBaseD
+    end
+    return bestAny, bestAnyD
+end
+
+-- On the retreat list or outside the combat area (the game drops bots from the list too early): during the fall-back
+-- grace period head straight to the next sector's flag; when simply outside bounds head 8 m inside toward a valid flag.
+-- True while it drives the bot.
 function Sectors.UpdateRetreat(bot, transform, deltaTime)
     local o = bot.objective
     local feet = transform.trans
@@ -56,27 +107,27 @@ function Sectors.UpdateRetreat(bot, transform, deltaTime)
     if o.retreatPickTimer <= 0 or not o.retreatTo then
         o.retreatPickTimer = 3.0
         o.retreatTo = nil
-        local best, flag = math.huge, nil
-        for _, p in ipairs(Points.List()) do
-            if not Game:IsOutsideCombatArea(p.position, team) then
-                local d = flat(p.position, feet)
-                if d < best then
-                    best, flag = d, p.position
+        local flag, best = pickRetreatFlag(feet, team)
+        if flag then
+            if o.retreating then
+                -- Fall-back order (often while old sector is still in bounds): run all the way to the next-sector flag.
+                o.retreatTo = snapPoint(flag)
+            elseif best > 1 then
+                -- Outside combat area without an active fall-back order: step 8 m back inside toward the picked flag.
+                o.retreatTo = snapPoint(flag)
+                local dx, dz = (flag.x - feet.x) / best, (flag.z - feet.z) / best
+                for t = 5, best, 5 do
+                    local at = vector.create(feet.x + dx * t, feet.y, feet.z + dz * t)
+                    if not Game:IsOutsideCombatArea(at, team) then
+                        local inside = math.min(t + 8, best)
+                        local spot = vector.create(feet.x + dx * inside, feet.y, feet.z + dz * inside)
+                        o.retreatTo = NavMesh:Snap(spot) or spot -- (the ground there, not the flag's height)
+                        best = inside
+                        break
+                    end
                 end
-            end
-        end
-        o.retreatTo = flag
-        if flag and best > 1 then
-            local dx, dz = (flag.x - feet.x) / best, (flag.z - feet.z) / best
-            for t = 5, best, 5 do
-                local at = vector.create(feet.x + dx * t, feet.y, feet.z + dz * t)
-                if not Game:IsOutsideCombatArea(at, team) then
-                    local inside = math.min(t + 8, best)
-                    local spot = vector.create(feet.x + dx * inside, feet.y, feet.z + dz * inside)
-                    o.retreatTo = NavMesh:Snap(spot) or spot -- (the ground there, not the flag's height)
-                    best = inside
-                    break
-                end
+            else
+                o.retreatTo = snapPoint(flag)
             end
         end
         if o.retreatTo then
@@ -92,7 +143,9 @@ function Sectors.UpdateRetreat(bot, transform, deltaTime)
     end
     local d = flat(o.retreatTo, feet)
     if d <= 8 then
-        return false -- there: the flag logic takes over
+        -- There (or still outside bounds: Bounds.SteerBack / flag logic take over). retreatTo is kept: clearing it
+        -- re-picked the flag (area checks, staging loop, navmesh snaps) every tick for every bot standing there.
+        return false
     end
     o.why = "the game's fall-back order"
     o.activity = string.format("retreating (%.0f m to go)", d)
