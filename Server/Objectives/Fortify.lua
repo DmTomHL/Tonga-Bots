@@ -20,8 +20,9 @@ local REFRESH = 1.0
 local SCAN_EVERY = 15.0       -- the walk over every fortification of the level (hundreds)
 local STATION_RANGE = 60.0    -- a station belongs to the nearest non-HQ flag within this
 local TEAM_JOBS = 3           -- stations built at once per team
--- Other fortifications (sandbags, wire, foxholes ...) within FORT_RANGE of a held flag. Not window boards or ladders
--- (up a wall, out of the tool's reach), nor tower-sized pieces.
+-- Other fortifications (foxholes, bridges, gun nests ...) within FORT_RANGE of a held flag. Not window boards or ladders
+-- (up a wall, out of the tool's reach), nor tower-sized pieces, nor walls: the navmesh doesn't know a built sandbag wall
+-- or tank blocker, and bots walled their own flags in (Rotterdam A and E, issue #32).
 local FORT_RANGE = 30.0
 local TEAM_FORT_JOBS = 4
 local FLAG_FORT_JOBS = 1
@@ -32,7 +33,8 @@ local EMPLACEMENT_CATEGORIES = { StatsUnlockLargeStationary = true, StatsUnlockS
 local EMPLACEMENT_PRIORITY = 10
 local TEAM_EMPLACEMENT_JOBS = 2
 local FLAG_EMPLACEMENT_JOBS = 1
-local FORT_SKIP = { StatsUnlockWindow = true, StatsUnlockLadder = true, StatsUnlockBarbedWire = true, StatsUnlockWire = true }
+local FORT_SKIP = { StatsUnlockWindow = true, StatsUnlockLadder = true, StatsUnlockBarbedWire = true, StatsUnlockWire = true,
+    StatsUnlockSmallBarricade = true, StatsUnlockLargeBarricade = true, StatsUnlockTankblocker = true }
 local SUPPORT_BONUS = 30.0    -- metres a support counts nearer when builders are picked (BFV's builder class)
 local ASSIGN_RANGE = 150.0    -- a builder comes from no further than this
 local STAND_DISTANCE = 1.4    -- from the station's base (the build tool reaches 3 m)
