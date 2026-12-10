@@ -55,8 +55,9 @@ function ShotTracer.Record(bot, target, distance, rounds, firstOfBurst, gun, spe
     local earlyCount = (early and Clock.now - early.at <= 0.25) and math.min(early.count, rounds) or 0
     earlyHits[id] = nil
     table.insert(list, {
-        targetId = target.id, targetAt = target.position, rounds = rounds, hits = earlyCount, distance = distance, firedAt = Clock.now,
-        flight = distance / math.max(speed, 1), muzzle = gun and gun.muzzle, speed = speed, gravity = gravity,
+        targetId = target.id, targetAt = target.position, targetPose = target.pose or 0, rounds = rounds, hits = earlyCount,
+        distance = distance, firedAt = Clock.now, flight = distance / math.max(speed, 1), muzzle = gun and gun.muzzle,
+        speed = speed, gravity = gravity,
         forward = length > 1e-3 and vector.create(f.x / length, f.y / length, f.z / length) or nil,
         firstOfBurst = firstOfBurst, addedError = addedError, shooterMoving = shooterMoving, resolved = false,
     })
@@ -66,23 +67,23 @@ end
 -- widens with the flight time), else nothing (it landed in the tick it left - the next recorded round takes it).
 function ShotTracer.OnHit(shooterId)
     local list = shots[shooterId]
-    if not list then
-        return
-    end
-    local best, bestGap, bestWindow = nil, math.huge, 0
-    for _, shot in ipairs(list) do
-        if shot.hits < shot.rounds then
-            local gap = math.abs(Clock.now - (shot.firedAt + shot.flight))
-            if gap < bestGap then
-                best, bestGap, bestWindow = shot, gap, 0.1 + shot.flight * 0.5
+    if list then
+        local best, bestGap, bestWindow = nil, math.huge, 0
+        for _, shot in ipairs(list) do
+            if shot.hits < shot.rounds then
+                local gap = math.abs(Clock.now - (shot.firedAt + shot.flight))
+                if gap < bestGap then
+                    best, bestGap, bestWindow = shot, gap, 0.1 + shot.flight * 0.5
+                end
             end
         end
+        if best and bestGap < bestWindow then
+            best.hits += 1
+            return
+        end
     end
-    if best and bestGap < bestWindow then
-        best.hits += 1
-        return
-    end
-    -- No round due now: at close range the hit can land before the round is recorded, so the next recorded round takes it.
+    -- No round due now (or no shots recorded yet): at close range the hit can land before the round is recorded,
+    -- so the next recorded round takes it.
     local early = earlyHits[shooterId]
     if not early or Clock.now - early.at > 0.25 then
         early = { count = 0, at = Clock.now }
@@ -93,19 +94,24 @@ function ShotTracer.OnHit(shooterId)
 end
 
 -- Where the round was when it reached the target (by the target's snapshot position then). False if the target is gone.
+-- Keeps newly downed targets whose position is still valid so lethal hits aren't discarded as targetGone.
 local function resolve(shot)
     local entry = Perception.Last(shot.targetId)
-    if not entry or entry.manDown or not shot.muzzle or not shot.forward then
+    if not entry or not entry.position or not shot.muzzle or not shot.forward then
         return false
     end
     local now = entry.position
     local elapsed = math.max(Clock.now - shot.firedAt, 1e-3)
+    if vector.magnitude(now - shot.targetAt) > 20 * math.max(elapsed, 0.1) + 2 then
+        return false
+    end
     local vel = (now - shot.targetAt) / elapsed
     shot.targetMoving = math.sqrt(vel.x * vel.x + vel.z * vel.z) > 1
     local horizontalSpeed = shot.speed * math.max(math.sqrt(shot.forward.x ^ 2 + shot.forward.z ^ 2), 0.05)
+    local pose = entry.manDown and (shot.targetPose or 0) or entry.pose
     local t, chest = shot.flight, nil
     for _ = 1, 2 do
-        chest = shot.targetAt + vel * t + vector.create(0, Perception.ChestHeight(entry.pose), 0)
+        chest = shot.targetAt + vel * t + vector.create(0, Perception.ChestHeight(pose), 0)
         t = math.sqrt((chest.x - shot.muzzle.x) ^ 2 + (chest.z - shot.muzzle.z) ^ 2) / horizontalSpeed
     end
     local bullet = shot.muzzle + shot.forward * (shot.speed * t) - vector.create(0, 0.5 * shot.gravity * t * t, 0)
@@ -219,13 +225,13 @@ function ShotTracer.Report()
         local b = buckets[name]
         local line = string.format("%s: %d/%d hit (%.1f%%), %d traced", RANGE_NAMES[name], b.hits, b.rounds, pct(b.hits, b.rounds), b.traced)
         if b.traced > 0 then
-            line ..= string.format(" | high/low median %s m: first round %s, follow-ups %s | right/left median %s m",
+            line = line .. string.format(" | high/low median %s m: first round %s, follow-ups %s | right/left median %s m",
                 quartiles(b.vertical), quartiles(b.verticalFirst), quartiles(b.verticalLater), quartiles(b.lateral))
         end
         if b.leadN > 0 then
-            line ..= string.format(" | crossing targets (%d): %.2f m ahead", b.leadN, b.leadSum / b.leadN)
+            line = line .. string.format(" | crossing targets (%d): %.2f m ahead", b.leadN, b.leadSum / b.leadN)
         end
-        line ..= string.format(" | first round %.1f%% (%d), follow-ups %.1f%% | target still %.1f%% (%d), moving %.1f%% | shooter moving %.1f%% (%d) | our added error %.2f m | target gone %d, untraced %d",
+        line = line .. string.format(" | first round %.1f%% (%d), follow-ups %.1f%% | target still %.1f%% (%d), moving %.1f%% | shooter moving %.1f%% (%d) | our added error %.2f m | target gone %d, untraced %d",
             pct(b.firstHits, b.firstRounds), b.firstRounds, pct(b.laterHits, b.laterRounds), pct(b.stillHits, b.stillRounds), b.stillRounds,
             pct(b.movingHits, b.movingRounds), pct(b.walkingHits, b.walkingRounds), b.walkingRounds,
             b.addedN > 0 and b.addedSum / b.addedN or 0, b.targetGone, b.untraced)

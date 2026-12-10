@@ -12,7 +12,7 @@ local ArmourHits = {}
 local SHOT_WINDOW = 8.0 -- rocket flight to 150 m with room to spare
 local MINE_RADIUS = 6.0
 
-local shots = {}      -- player id -> { kind, at, confirmed, damage, target }
+local shots = {}      -- player id -> { kind, at, confirmed, name }
 local getBot = nil
 
 function ArmourHits.Install(botOf)
@@ -23,9 +23,9 @@ function ArmourHits.Reset()
     shots = {}
 end
 
--- A bot sent kind ("rocket", "AT grenade", "lunge mine", "tank shell") at a vehicle (its type, for the log).
-function ArmourHits.NoteShot(bot, kind, target)
-    shots[bot.player.id] = { kind = kind, at = Clock.now, confirmed = false, damage = 0, target = target, name = bot.name }
+-- A bot sent kind ("rocket", "AT grenade", "lunge mine", "tank shell") at a vehicle.
+function ArmourHits.NoteShot(bot, kind)
+    shots[bot.player.id] = { kind = kind, at = Clock.now, confirmed = false, name = bot.name }
 end
 
 local function shortType(vehicle)
@@ -43,7 +43,6 @@ function ArmourHits.OnVehicleDamage(vehicle, damage, giver, isBullet, position)
     end
     local shot = shots[giver.id]
     if shot and Clock.now - shot.at < SHOT_WINDOW then
-        shot.damage += damage
         Stats.Add("armourDamage", damage)
         if not shot.confirmed then
             shot.confirmed = true

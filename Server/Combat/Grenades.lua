@@ -14,7 +14,7 @@ local Grenades = {}
 local GRENADE_SLOT = 6
 local LAUNCHER_SLOT = 5      -- the medic's smoke rifle-grenade launcher (U_Launcher_AntiPersonnel_Rifle_Smoke)
 local THROW_WINDOW = 0.8
-local LAUNCHER_WINDOW = 2.2  -- take it out 0-0.15 s, sights 0.6-1.3, fire 1.1-1.25, the gun back at 1.9
+local LAUNCHER_WINDOW = 2.95 -- take it out (retries up to 1.65 s), deploy + sights, fire up to 2.15 s, gun back 0.65 s after fire
 local GRAVITY = 9.81
 
 function Grenades.NewState()
@@ -27,6 +27,8 @@ function Grenades.NewState()
         launcher = false,    -- this throw is the smoke launcher (slot 5), not the grenade key
         point = nil,         -- where to
         pressed = false,
+        inHandAt = nil,      -- elapsed time when the smoke launcher entered hand
+        firedAt = nil,       -- elapsed time when fire was pressed on the smoke launcher
         countBefore = -1,    -- the game's grenade count when the throw started
         checkAt = nil,       -- Clock.now to check it left the hand
     }
@@ -173,7 +175,7 @@ end
 
 -- Starts an attack throw at `point` (a world position on the ground) when the bot has a frag or fire grenade left, the
 -- cooldown is over, it isn't reviving and no teammate is within 7 m of the point. True when it started.
-function Grenades.TryAttack(bot, soldier, point, reason, alive)
+local function tryAttack(bot, soldier, point, reason, alive)
     local state = bot.grenades
     if state.timer > 0 or state.cooldown > 0 or (bot.revive and bot.revive.started) then
         return false
@@ -303,14 +305,35 @@ function Grenades.Update(bot, soldier, me, deltaTime)
     steer.viewPitch += math.clamp(pitch - steer.viewPitch, -step, step)
     local action = bot.action
     if state.launcher then
-        -- The smoke launcher: out with the slot-5 key, sights up, fire on the aim, gun back.
+        -- The smoke launcher: out with the slot-5 key (retried if not drawn yet), sights up, fire only once deployed, gun back.
         local elapsed = LAUNCHER_WINDOW - state.timer
-        action.gadget2 = elapsed < 0.15
-        action.zoom = elapsed > 0.6 and elapsed < 1.3
-        local fire = elapsed > 1.1 and elapsed < 1.25 and facing > 0.97
+        local weapons = soldier.weaponsComponent
+        local inHand = weapons ~= nil and weapons.currentWeaponSlot == LAUNCHER_SLOT
+        if inHand then
+            state.inHandAt = state.inHandAt or elapsed
+        elseif not state.firedAt then
+            state.inHandAt = nil
+        end
+        if not inHand and not state.firedAt and elapsed < 1.65 then
+            action.gadget2 = math.fmod(elapsed, 0.5) < 0.15
+        end
+        local launcherWeapon = inHand and (weapons.currentWeapon or (weapons.weapons and weapons.weapons[LAUNCHER_SLOT + 1]))
+        local weaponState = launcherWeapon and launcherWeapon.weaponState
+        local ready = inHand and state.inHandAt ~= nil and (elapsed - state.inHandAt) >= 0.45
+            and (weaponState == nil or weaponState > Weapon.STATE_ALT_DEPLOY)
+        action.zoom = inHand and elapsed > 0.6 and elapsed < 2.15 and (not state.firedAt or elapsed < state.firedAt + 0.15)
+        if ready and not state.firedAt and elapsed > 1.1 and elapsed < 2.15 and facing > 0.97 then
+            state.firedAt = elapsed
+        end
+        local fire = inHand and state.firedAt ~= nil and elapsed < state.firedAt + 0.15
         action.fire = fire
         state.pressed = state.pressed or fire
-        action.selectWeapon = (elapsed > 1.9 and elapsed < 2.05) and 1 or action.selectWeapon
+        local backSlot = (bot.combat and bot.combat.onSidearm) and 2 or 1
+        local backAt = state.firedAt and (state.firedAt + 0.65) or 2.50
+        action.selectWeapon = (elapsed >= backAt and elapsed < backAt + 0.15) and backSlot or action.selectWeapon
+        if elapsed >= backAt + 0.15 then
+            state.timer = 0
+        end
         return true
     end
     -- Press once facing the point, in the first ~0.35 s of the window.
@@ -338,9 +361,9 @@ local function startSmoke(bot, soldier, point, source)
     local state = bot.grenades
     local launcher = source == "launcher"
     state.timer = launcher and LAUNCHER_WINDOW or THROW_WINDOW
-    state.launcher, state.smoke, state.point, state.pressed = launcher, true, point, false
+    state.launcher, state.smoke, state.point, state.pressed, state.inHandAt, state.firedAt = launcher, true, point, false, nil, nil
     state.countBefore = Weapon.SlotRounds(soldier, launcher and LAUNCHER_SLOT or GRENADE_SLOT)
-    state.checkAt = Clock.now + 2.5
+    state.checkAt = Clock.now + (launcher and 3.2 or 2.5)
     if not launcher then
         state.cooldown = 15 + math.random() * 10
     end
@@ -369,7 +392,7 @@ end
 
 -- Smoke cover: an enemy seen lately and pinned down (suppression over 0.7) or reviving within 20 m - smoke half way
 -- toward the enemy (8 m at most). 30 s between smokes. True when one started.
-function Grenades.TrySmoke(bot, soldier, combat, me, deltaTime)
+function Grenades.TrySmoke(bot, soldier, combat, me)
     local state = bot.grenades
     if state.timer > 0 or state.smokeCooldown > 0 or not combat.lastSeen or combat.lastSeenTimer <= 0 then
         return false
@@ -409,7 +432,7 @@ function Grenades.Consider(bot, soldier, combat, me, alive, deltaTime)
             local d = math.sqrt((p.x - me.feet.x) ^ 2 + (p.z - me.feet.z) ^ 2)
             if d > 10 and d < 32 and math.random() < 1.5 * deltaTime then
                 local point = vector.create(p.x + Aiming.Normal(2.0), p.y, p.z + Aiming.Normal(2.0))
-                if Grenades.TryAttack(bot, soldier, point, "unseen attacker in cover", alive) then
+                if tryAttack(bot, soldier, point, "unseen attacker in cover", alive) then
                     return true
                 end
             end
@@ -423,7 +446,7 @@ function Grenades.Flush(bot, soldier, combat, me, alive, deltaTime)
     local p = combat.lastSeen
     local d = math.sqrt((p.x - me.feet.x) ^ 2 + (p.z - me.feet.z) ^ 2)
     return d > 10 and d < 32 and combat.lastSeenTimer < 2.0 and math.random() < 0.9 * deltaTime
-        and Grenades.TryAttack(bot, soldier, p, "enemy in cover, at its last known position", alive)
+        and tryAttack(bot, soldier, p, "enemy in cover, at its last known position", alive)
 end
 
 return Grenades
