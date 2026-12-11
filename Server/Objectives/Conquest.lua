@@ -8,6 +8,7 @@ local Stats = require('../Stats')
 local Steering = require('../Movement/Steering')
 local LocalNav = require('../Movement/LocalNav')
 local Navigator = require('../Movement/Navigator')
+local Water = require('../Movement/Water')
 local BadGoals = require('../Movement/BadGoals')
 local Vehicles = require('../Vehicles')
 local Perception = require('../Combat/Perception')
@@ -111,10 +112,11 @@ local function rayHits(from, to)
     return RaycastManager:Raycast(from, to, OBSTACLE_FLAGS, 0.98) ~= nil
 end
 
--- Navmesh right at (x, y, z): within 1.6 m up or down and 2 m sideways, else nil. Skips surfaces on the bad-goal list.
+-- Navmesh right at (x, y, z): within 1.6 m up or down and 2 m sideways, else nil. Skips bad-goal and deep-water spots.
 local function snapAt(x, y, z)
     local onMesh = NavMesh:Snap(vector.create(x, y, z))
-    if not onMesh or math.abs(onMesh.y - y) > 1.6 or math.sqrt((onMesh.x - x) ^ 2 + (onMesh.z - z) ^ 2) > 2.0 or BadGoals.Near(onMesh) then
+    if not onMesh or math.abs(onMesh.y - y) > 1.6 or math.sqrt((onMesh.x - x) ^ 2 + (onMesh.z - z) ^ 2) > 2.0
+        or BadGoals.Near(onMesh) or Water.IsDeep(onMesh) then
         return nil
     end
     return onMesh
@@ -539,7 +541,8 @@ function Conquest.Hint(bot, p)
         local angle = (id * 2.39996) % (2 * math.pi)
         local dist = spread * (0.35 + (id * 0.618 % 1) * 0.65)
         local spot = vector.create(center.x + math.cos(angle) * dist, center.y, center.z + math.sin(angle) * dist)
-        o.captureSpot = NavMesh:Snap(spot) or center
+        local snapped = NavMesh:Snap(spot)
+        o.captureSpot = (snapped and not Water.IsDeep(snapped)) and snapped or center
         o.captureKey = p.key
         o.captureGoal = resolvedGoal
     end
@@ -555,7 +558,7 @@ local function pickSupportSpot(flag, p, feet)
         local fraction = 1.25 + 0.35 * math.random()
         local onMesh = NavMesh:Snap(vector.create(p.position.x + math.cos(angle) * fraction * radius, feet.y + 1.0,
             p.position.z + math.sin(angle) * fraction * radius))
-        if onMesh and math.abs(onMesh.y - feet.y) <= 4.0 then
+        if onMesh and math.abs(onMesh.y - feet.y) <= 4.0 and not Water.IsDeep(onMesh) then
             local taken = false
             for _, other in ipairs(patrolSpots) do
                 taken = taken or (other.at + 15 > Clock.now and math.sqrt((other.x - onMesh.x) ^ 2 + (other.z - onMesh.z) ^ 2) < 4.0)
@@ -630,18 +633,19 @@ local function pickPatrolSpot(bot, flag, p, feet, inside, defensive)
         local fraction = 0.7 * math.sqrt(math.random())
         local offsetX, offsetZ = math.cos(angle) * fraction, math.sin(angle) * fraction
         local spot = resolveGoal(p, offsetX, offsetZ)
-        local usable = true
+        local usable = not Water.IsDeep(spot)
         local dy = math.abs(spot.y - feet.y)
         local horiz = flat(spot, feet)
         local otherFloor = (botIndoors and dy > 2.0) or (not botIndoors and dy > math.max(2.2, horiz * 0.35))
         if inside and otherFloor then
             -- A spot on another floor: that spot on the bot's own level instead (or skip it).
             local onMesh = NavMesh:Snap(vector.create(p.position.x + offsetX * radius, feet.y + 0.5, p.position.z + offsetZ * radius))
-            if not onMesh or math.abs(onMesh.y - feet.y) > 1.6 then
+            if not onMesh or math.abs(onMesh.y - feet.y) > 1.6 or Water.IsDeep(onMesh) then
                 skips += 1
                 usable = false
             else
                 spot = onMesh
+                usable = true
             end
         end
         if usable then
@@ -729,9 +733,11 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
         Log.Limited("flag goal", string.format("%s flag %s at y %.1f -> goal [%.1f, %.1f, %.1f] (%.1f m below the flag marker)", bot.name,
             p.name, p.position.y, flag.goal.x, flag.goal.y, flag.goal.z, p.position.y - flag.goal.y))
     end
-    -- Online two-floor learning: if a bot is verified INSIDE the capture zone on a lower level >= 3 m below topY,
+    -- Online two-floor learning: if a bot is verified INSIDE the capture zone on a dry lower level >= 3 m below topY,
     -- record that lower floor so subsequent squads can split across both floors without choking a single staircase.
-    if inside and p.key then
+    local inWater = (bot.steer and bot.steer.water and bot.steer.water.swimming == true)
+        or Water.InWater(feet.x, feet.y, feet.z)
+    if inside and not inWater and not Water.IsDeep(feet) and p.key then
         local fc = floorCache[p.key]
         if fc and fc.topY and flat(fc, p.position) < 2.0 and feet.y <= fc.topY - 3.0 and feet.y >= fc.topY - 11.0 then
             if not fc.lowerY then
@@ -746,8 +752,8 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
     local centreDistance = flat(p.position, feet)
 
     -- Enough teammates inside an unsecured flag (MaxCaptureMultiplier): only park close extra bots briefly on a wider
-    -- perimeter (never trap bots outside an already-owned flag or 3 radii away getting farmed from elevated bridges).
-    if not inside and not Points.Secured(p, team) then
+    -- perimeter (never trap bots in water, outside an already-owned flag, or 3 radii away).
+    if not inWater and not inside and not Points.Secured(p, team) then
         local mates = tick.insideByTeam[p.key] and tick.insideByTeam[p.key][team] or 0
         if mates >= p.maxCapture and centreDistance < radius * 1.8 then
             flag.supportTimer -= deltaTime
@@ -777,26 +783,38 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
     end
     flag.supportFor = nil
 
-    -- Under or over the goal on another level: give bots 8 s to find stairs up onto elevated bridges (e.g. elevated
-    -- railways) before resolving the mismatch; widen horizontal match zone so bots under a multi-floor flag never stall.
+    -- Under or over the goal on another level: flatten to feet.y only when actually capturing on dry ground (inside);
+    -- when not inside (e.g. under a high bridge or in a river below a flag), never pretend the bot arrived below it —
+    -- repick a fresh bridge/approach spot after 8 s on dry land, and keep swimming out when in water.
     local sameLevel = math.abs(feet.y - goal.y) < 3
     local mismatchRange = math.max(5.0, radius * 0.40)
-    if not sameLevel and distance < mismatchRange then
+    if not sameLevel and distance < mismatchRange and not inWater then
         local stuckBoost = (bot.nav and bot.nav.stuck) and 2.0 or 1.0
         flag.levelMismatchTimer += deltaTime * stuckBoost
-        if flag.levelMismatchTimer > (inside and 2.5 or 8.0) then
+        if inside and not Water.IsDeep(feet) and flag.levelMismatchTimer > 2.5 then
             flag.goal = vector.create(goal.x, feet.y, goal.z)
             goal = flag.goal
             flag.levelMismatchTimer = 0
             sameLevel = true
+        elseif not inside and flag.levelMismatchTimer > 8.0 then
+            local angle = math.random() * TWO_PI
+            local fraction = 0.4 * math.sqrt(math.random())
+            flag.offsetX = math.cos(angle) * fraction
+            flag.offsetZ = math.sin(angle) * fraction
+            flag.goalFor = nil
+            flag.levelMismatchTimer = 0
+            if bot.nav then
+                bot.nav.stuck = true
+            end
+            Stats.Add("flagLevelRepicks")
         end
     else
         flag.levelMismatchTimer = 0
     end
     -- Before arriving the centre region counts too; while patrolling the bot walks to each spot.
     local arrived = distance <= 2.5 or (not flag.patrolling and centreDistance <= radius * 0.3)
-    -- Inside the capture area, a patrol spot on another floor isn't worth the stairs: stay on this level.
-    if inside and not flag.patrolling then
+    -- Inside the capture area on dry ground, a patrol spot on another floor isn't worth the stairs: stay on this level.
+    if inside and not inWater and not flag.patrolling then
         flag.patrolling = true
         flag.patrolTimer = 0
         flag.goal = feet
@@ -877,7 +895,7 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
             return
         end
     end
-    if (not sameLevel and not inside) or (sameLevel and not arrived) then
+    if inWater or (not sameLevel and not inside) or (sameLevel and not arrived) then
         flag.holdTimer = 0
         bot.objective.activity = string.format("%s %s (%.0f m)", Points.Secured(p, team) and "to defend" or "to capture", p.name, centreDistance)
         -- Sprint on the way in; walk while moving round inside the zone.
