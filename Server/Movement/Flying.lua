@@ -86,9 +86,12 @@ local BFM_BREAK_HOLD = 0.85      -- s: brief anti-ramming offset before immediat
 local BFM_MERGE_TTC = 0.90       -- s: head-on anti-ramming lead time when closing fast
 local BFM_MERGE_BREAK_MAX = 145.0 -- m: cap on closing-scaled head-on break distance
 local BFM_THREAT_PERIOD = 0.25   -- s: interval for rear-hemisphere air threat scan (matches 4 Hz Vehicles.List)
+local BFM_THREAT_MAX_CHECKS = 3  -- max nearest rear-hemisphere threats checked with heightOverGround per scan
 local ZERO_VEC = vector.create(0, 0, 0)
 local AHEAD_SIDES = { 0, -0.6, 0.6 }
 local airplaneTypeCache = {} -- controllableType -> bool (avoids per-tick :lower():find())
+local threatCandidates = {} -- reusable scratch array for findAirThreat
+local threatDists = {}      -- reusable scratch distances parallel to threatCandidates
 -- Hit by an enemy plane's guns: preferred target for REVENGE_TIME s when above EVADE_MIN_AGL.
 local EVADE_MIN_AGL = 80.0 -- m: lower, terrain pull-up takes priority
 local REVENGE_TIME = 30.0  -- s the attacker stays the preferred target
@@ -166,6 +169,8 @@ function Flying.Reset()
     lastTrace = {}
     flights = {}
     airplaneTypeCache = {}
+    threatCandidates = {}
+    threatDists = {}
     traced = { n = 0, near = 0, idx = 0, up = {}, side = {} }
 end
 
@@ -879,15 +884,16 @@ local function openSky(position)
     return RaycastManager:Raycast(from, from + vector.create(0, SKY_CHECK, 0), GROUND_FLAGS) == nil
 end
 
+local function inPlaneArea(q, middle)
+    return not middle or (q.x - middle.x) ^ 2 + (q.z - middle.z) ^ 2 < PLANE_AREA_RADIUS * PLANE_AREA_RADIUS
+end
+
 -- An enemy plane worth a chase: minAgl m+ over the ground and, with this plane, inside PLANE_AREA_RADIUS of the middle
 -- (low chases met terrain; chases out of the area flew into mountains). Pass onGround=true so planes skimming <= 8 m
 -- above terrain/runways hit the near-ground fallback ray instead of falling back to 1000 m.
 local function airInReach(position, p, minAgl)
     local middle = mapMiddle()
-    local function inside(q)
-        return not middle or (q.x - middle.x) ^ 2 + (q.z - middle.z) ^ 2 < PLANE_AREA_RADIUS * PLANE_AREA_RADIUS
-    end
-    return inside(position) and inside(p) and heightOverGround(position, true) > minAgl
+    return inPlaneArea(position, middle) and inPlaneArea(p, middle) and heightOverGround(position, true) > minAgl
 end
 
 function attackTarget(bot, f, p, heading)
@@ -1130,21 +1136,26 @@ local function arcPoint(p, flatSpeed, w, track, vy, s)
         flatSpeed / w * (math.sin(track + w * s) - math.sin(track)))
 end
 
--- Proactive 6-o'clock threat radar: returns the closest enemy plane within BFM_THREAT_RANGE
+-- Proactive 6-o'clock threat radar: returns the closest reachable enemy plane within BFM_THREAT_RANGE
 -- behind/abeam our 3-9 line whose nose points within BFM_THREAT_CONE of us, or nil.
-local function findAirThreat(bot, f, p, fwd)
-    local bestEntry, bestDist = nil, BFM_THREAT_RANGE
+local function findAirThreat(bot, f, p, fwd, minAgl)
+    local middle = mapMiddle()
+    if not inPlaneArea(p, middle) then
+        return nil
+    end
     local myId = f.vehicle.uniqueId
     local myTeam = bot.player.teamId
     local cosCone = math.cos(BFM_THREAT_CONE)
+    local count = 0
     for _, plane in ipairs(Vehicles.List()) do
         local ent = plane.entity
         if ent and ent.isValid and ent.uniqueId ~= myId and isAirplaneEntry(plane) then
             local entry = airEntry(ent, myTeam)
-            if entry then
+            if entry and inPlaneArea(entry.position, middle) then
                 local rx, ry, rz = entry.position.x - p.x, entry.position.y - p.y, entry.position.z - p.z
                 local dist = math.sqrt(rx * rx + ry * ry + rz * rz)
-                if dist > 10.0 and dist < bestDist then
+                if dist > 10.0 and dist < BFM_THREAT_RANGE
+                    and (count < BFM_THREAT_MAX_CHECKS or dist < threatDists[count]) then
                     local invD = 1.0 / dist
                     local lx, ly, lz = rx * invD, ry * invD, rz * invD
                     local ownDot = lx * fwd.x + ly * fwd.y + lz * fwd.z
@@ -1152,12 +1163,29 @@ local function findAirThreat(bot, f, p, fwd)
                     local enemyAimDot = -(lx * ef.x + ly * ef.y + lz * ef.z)
                     -- Rear hemisphere (behind 3-9 line) with enemy nose pointing at us.
                     if ownDot < -0.18 and enemyAimDot > cosCone then
-                        bestDist = dist
-                        bestEntry = entry
+                        local pos = count < BFM_THREAT_MAX_CHECKS and (count + 1) or count
+                        if count < BFM_THREAT_MAX_CHECKS then
+                            count = pos
+                        end
+                        while pos > 1 and dist < threatDists[pos - 1] do
+                            threatCandidates[pos] = threatCandidates[pos - 1]
+                            threatDists[pos] = threatDists[pos - 1]
+                            pos -= 1
+                        end
+                        threatCandidates[pos] = entry
+                        threatDists[pos] = dist
                     end
                 end
             end
         end
+    end
+    local bestEntry = nil
+    for i = 1, count do
+        if not bestEntry and heightOverGround(threatCandidates[i].position, true) > minAgl then
+            bestEntry = threatCandidates[i]
+        end
+        threatCandidates[i] = nil
+        threatDists[i] = nil
     end
     return bestEntry
 end
@@ -1727,12 +1755,14 @@ function Flying.Update(bot, deltaTime)
             if newHit then
                 f.threatHitSeen = f.planeHitAt
             end
-            local threat = scanDue and findAirThreat(bot, f, p, t.forward) or nil
+            local threat = scanDue and findAirThreat(bot, f, p, t.forward, AIR_TARGET_AGL * 0.50) or nil
             if not threat and f.planeHitAt and Clock.now - f.planeHitAt < BFM_DEF_HOLD and f.planeHitBy and f.planeHitBy.isValid then
-                threat = airEntry(f.planeHitBy, bot.player.teamId)
+                local hitThreat = airEntry(f.planeHitBy, bot.player.teamId)
+                if hitThreat and airInReach(hitThreat.position, p, AIR_TARGET_AGL * 0.50) then
+                    threat = hitThreat
+                end
             end
-            if threat and (not f.targetAir or f.targetAir.uniqueId ~= threat.vehicle.uniqueId)
-                and airInReach(threat.position, p, AIR_TARGET_AGL * 0.50) then
+            if threat and (not f.targetAir or f.targetAir.uniqueId ~= threat.vehicle.uniqueId) then
                 f.target = threat.id
                 f.targetAir = threat.vehicle
                 f.targetGround = nil
