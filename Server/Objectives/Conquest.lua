@@ -45,6 +45,7 @@ local FLANK_HIGH_THREAT = 0.75 -- threat influence threshold for elevated flank 
 local FLANK_HIGH_PROB = 0.78 -- flank probability under high corridor pressure
 local FLANK_BASE_PROB = 0.50 -- baseline flank probability
 local NO_SURFACE_RETRY = 15.0 -- s shared negative-cache TTL when a flag has no dry navmesh
+local FLOOR_CACHE_TTL = 300.0 -- s cache lifetime for flag floor resolution and roof demotion
 local OUTER_RING_MARGIN = 1.5 -- m inward inset from capture radius when probing an outer dry shore
 local OUTER_RING_MAX = 13.5 -- m max outer-ring radius probed inside large water-centered flags
 
@@ -177,6 +178,7 @@ local function goalUnreachable(bot, feet, goal, belowY)
         local fc = floorCache[flag.key]
         if fc and fc.topY and math.abs(goal.y - fc.topY) <= ROOF_DEMOTE_DY then
             fc.roofBadY = goal.y
+            fc.roofBadUntil = Clock.now + FLOOR_CACHE_TTL
             fc.topY = belowY
             fc.lowerY = belowY
             fc.anchor = nil
@@ -249,20 +251,27 @@ local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
     end
     local fc = p.key and floorCache[p.key] or nil
     local fcSame = fc ~= nil and flat(fc, p.position) < 2.0
-    local roofBadY = (fcSame and (Clock.now - fc.at) < 300.0) and fc.roofBadY or nil
+    local roofExpired = fcSame and fc.roofBadY ~= nil and Clock.now >= (fc.roofBadUntil or 0)
+    if roofExpired then
+        fc.roofBadY = nil
+        fc.roofBadUntil = nil
+    end
+    local roofBadY = (fcSame and fc.roofBadY ~= nil and Clock.now < (fc.roofBadUntil or 0)) and fc.roofBadY or nil
+    local roofBadUntil = roofBadY and fc.roofBadUntil or nil
     if fcSame and fc.failed then
-        if fc.badVersion == BadGoals.version and (Clock.now - fc.at) < NO_SURFACE_RETRY then
+        if not roofExpired and fc.badVersion == BadGoals.version and (Clock.now - fc.at) < NO_SURFACE_RETRY then
             local personal = NavMesh:Snap(vector.create(spot.x, p.position.y + 0.5, spot.z))
             if personal and not Water.IsDeep(personal) and not BadGoals.Near(personal)
                 and math.abs(personal.y - p.position.y) <= 2.5
                 and (not roofBadY or personal.y < roofBadY - ROOF_SKIP_DY) then
                 floorCache[p.key] = { x = p.position.x, z = p.position.z, topY = personal.y, anchor = personal,
-                    lowerY = nil, roofBadY = roofBadY, failed = false, badVersion = BadGoals.version, at = Clock.now }
+                    lowerY = nil, roofBadY = roofBadY, roofBadUntil = roofBadUntil, failed = false,
+                    badVersion = BadGoals.version, at = Clock.now }
                 return personal
             end
             return nil
         end
-    elseif fcSame and (Clock.now - fc.at) < 300.0 then
+    elseif fcSame and (Clock.now - fc.at) < FLOOR_CACHE_TTL then
         if fc.lowerY then
             local wantLower = (botId and (botId % 3 == 0)) or (feetY ~= nil and feetY < fc.lowerY + 1.8)
             if wantLower then
@@ -278,7 +287,7 @@ local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
             local topSpot = snapAt(spot.x, fc.topY + 0.5, spot.z)
                 or snapAt(p.position.x, fc.topY + 0.5, p.position.z)
             if not topSpot and fc.anchor and math.abs(fc.anchor.y - fc.topY) <= 1.6
-                and (not fc.roofBadY or fc.anchor.y < fc.roofBadY - ROOF_SKIP_DY)
+                and (not roofBadY or fc.anchor.y < roofBadY - ROOF_SKIP_DY)
                 and not BadGoals.Near(fc.anchor) and not Water.IsDeep(fc.anchor) then
                 topSpot = fc.anchor
             end
@@ -316,16 +325,20 @@ local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
             if surface and (not roofBadY or surface.y < roofBadY - ROOF_SKIP_DY) then
                 if p.key then
                     local rec = floorCache[p.key]
-                    if not rec or rec.failed or (Clock.now - rec.at) >= 300.0 or flat(rec, p.position) > 2.0 then
+                    if not rec or rec.failed or (Clock.now - rec.at) >= FLOOR_CACHE_TTL or flat(rec, p.position) > 2.0 then
                         floorCache[p.key] = { x = p.position.x, z = p.position.z, topY = surface.y, anchor = surface,
-                            lowerY = nil, roofBadY = nil, failed = false, badVersion = BadGoals.version, at = Clock.now }
-                    elseif not rec.roofBadY and surface.y > rec.topY then
+                            lowerY = nil, roofBadY = roofBadY, roofBadUntil = roofBadUntil, failed = false,
+                            badVersion = BadGoals.version, at = Clock.now }
+                    elseif not roofBadY and surface.y > rec.topY then
                         rec.topY = surface.y
                         rec.anchor = surface
                     elseif not rec.anchor or math.abs(rec.anchor.y - rec.topY) > 1.6
-                        or (rec.roofBadY and rec.anchor.y >= rec.roofBadY - ROOF_SKIP_DY)
+                        or (roofBadY and rec.anchor.y >= roofBadY - ROOF_SKIP_DY)
                         or BadGoals.Near(rec.anchor) or Water.IsDeep(rec.anchor) then
                         rec.anchor = surface
+                        if not rec.lowerY and not roofBadY then
+                            rec.topY = surface.y
+                        end
                     end
                 end
                 return spreadOnSurface(p, surface, offsetX, offsetZ, radius)
@@ -346,13 +359,14 @@ local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
         and (not roofBadY or snapped.y < roofBadY - ROOF_SKIP_DY) then
         if p.key then
             floorCache[p.key] = { x = p.position.x, z = p.position.z, topY = snapped.y, anchor = snapped,
-                lowerY = nil, roofBadY = roofBadY, failed = false, badVersion = BadGoals.version, at = Clock.now }
+                lowerY = nil, roofBadY = roofBadY, roofBadUntil = roofBadUntil, failed = false,
+                badVersion = BadGoals.version, at = Clock.now }
         end
         return snapped
     end
     if p.key then
-        floorCache[p.key] = { x = p.position.x, z = p.position.z, roofBadY = roofBadY, failed = true,
-            badVersion = BadGoals.version, at = Clock.now }
+        floorCache[p.key] = { x = p.position.x, z = p.position.z, roofBadY = roofBadY, roofBadUntil = roofBadUntil,
+            failed = true, badVersion = BadGoals.version, at = Clock.now }
     end
     return nil
 end
@@ -777,8 +791,9 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
     local inside = Points.IsInside(p, bot.player)
     local radius = Points.Radius(p)
     local fc = p.key and floorCache[p.key] or nil
-    local fcFresh = fc and (Clock.now - fc.at) < 300.0 and flat(fc, p.position) < 2.0
-    local staleRoofGoal = fcFresh and fc.roofBadY and flag.goal and flag.goal.y >= fc.roofBadY - ROOF_SKIP_DY
+    local roofBadActive = fc ~= nil and flat(fc, p.position) < 2.0
+        and fc.roofBadY ~= nil and Clock.now < (fc.roofBadUntil or 0)
+    local staleRoofGoal = roofBadActive and flag.goal and flag.goal.y >= fc.roofBadY - ROOF_SKIP_DY
     local goalBad = false
     if flag.goalFor == p.key and flag.goal and Clock.now >= (flag.badGoalRepickAt or 0)
         and flag.badGoalVersion ~= BadGoals.version then
