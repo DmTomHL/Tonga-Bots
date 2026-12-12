@@ -576,6 +576,7 @@ function Navigator.Reset(bot)
     nav.request, nav.requestFrom = 0, nil
     nav.path, nav.index = {}, 1
     nav.goal = nil
+    nav.liveGoal = nil
     nav.deadEndGoal = nil
     nav.stuck = false
     nav.doorExit, nav.doorExitWanted = nil, false
@@ -889,6 +890,7 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     goal = Water.DryGoal(bot, feet, goal)
     local team = bot.player and bot.player.teamId
     local realGoal = goal
+    nav.liveGoal = realGoal
     nav.retryTimer -= deltaTime
     nav.requestCooldown -= deltaTime
     nav.meshRecoverCooldown = math.max(0, (nav.meshRecoverCooldown or 0) - deltaTime)

@@ -179,6 +179,7 @@ local function goalUnreachable(bot, feet, goal, belowY)
             fc.roofBadY = goal.y
             fc.topY = belowY
             fc.lowerY = belowY
+            fc.anchor = nil
             fc.at = Clock.now
             Stats.Add("flagRoofDemoted")
         end
@@ -248,8 +249,17 @@ local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
     end
     local fc = p.key and floorCache[p.key] or nil
     local fcSame = fc ~= nil and flat(fc, p.position) < 2.0
+    local roofBadY = (fcSame and (Clock.now - fc.at) < 300.0) and fc.roofBadY or nil
     if fcSame and fc.failed then
         if fc.badVersion == BadGoals.version and (Clock.now - fc.at) < NO_SURFACE_RETRY then
+            local personal = NavMesh:Snap(vector.create(spot.x, p.position.y + 0.5, spot.z))
+            if personal and not Water.IsDeep(personal) and not BadGoals.Near(personal)
+                and math.abs(personal.y - p.position.y) <= 2.5
+                and (not roofBadY or personal.y < roofBadY - ROOF_SKIP_DY) then
+                floorCache[p.key] = { x = p.position.x, z = p.position.z, topY = personal.y, anchor = personal,
+                    lowerY = nil, roofBadY = roofBadY, failed = false, badVersion = BadGoals.version, at = Clock.now }
+                return personal
+            end
             return nil
         end
     elseif fcSame and (Clock.now - fc.at) < 300.0 then
@@ -267,7 +277,9 @@ local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
         if fc.topY then
             local topSpot = snapAt(spot.x, fc.topY + 0.5, spot.z)
                 or snapAt(p.position.x, fc.topY + 0.5, p.position.z)
-            if not topSpot and fc.anchor and not BadGoals.Near(fc.anchor) and not Water.IsDeep(fc.anchor) then
+            if not topSpot and fc.anchor and math.abs(fc.anchor.y - fc.topY) <= 1.6
+                and (not fc.roofBadY or fc.anchor.y < fc.roofBadY - ROOF_SKIP_DY)
+                and not BadGoals.Near(fc.anchor) and not Water.IsDeep(fc.anchor) then
                 topSpot = fc.anchor
             end
             if topSpot then
@@ -275,7 +287,6 @@ local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
             end
         end
     end
-    local roofBadY = (fcSame and (Clock.now - fc.at) < 300.0) and fc.roofBadY or nil
     local outerRing = radius > 9.0 and math.min(radius - OUTER_RING_MARGIN, OUTER_RING_MAX) or nil
     local drop = -0.5
     while drop <= 13.0 do
@@ -311,7 +322,9 @@ local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
                     elseif not rec.roofBadY and surface.y > rec.topY then
                         rec.topY = surface.y
                         rec.anchor = surface
-                    elseif not rec.anchor then
+                    elseif not rec.anchor or math.abs(rec.anchor.y - rec.topY) > 1.6
+                        or (rec.roofBadY and rec.anchor.y >= rec.roofBadY - ROOF_SKIP_DY)
+                        or BadGoals.Near(rec.anchor) or Water.IsDeep(rec.anchor) then
                         rec.anchor = surface
                     end
                 end
@@ -329,11 +342,17 @@ local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
                 return lower
             end
         end
-    elseif snapped and not Water.IsDeep(snapped) and math.abs(snapped.y - p.position.y) <= 2.5 then
+    elseif snapped and not Water.IsDeep(snapped) and math.abs(snapped.y - p.position.y) <= 2.5
+        and (not roofBadY or snapped.y < roofBadY - ROOF_SKIP_DY) then
+        if p.key then
+            floorCache[p.key] = { x = p.position.x, z = p.position.z, topY = snapped.y, anchor = snapped,
+                lowerY = nil, roofBadY = roofBadY, failed = false, badVersion = BadGoals.version, at = Clock.now }
+        end
         return snapped
     end
     if p.key then
-        floorCache[p.key] = { x = p.position.x, z = p.position.z, failed = true, badVersion = BadGoals.version, at = Clock.now }
+        floorCache[p.key] = { x = p.position.x, z = p.position.z, roofBadY = roofBadY, failed = true,
+            badVersion = BadGoals.version, at = Clock.now }
     end
     return nil
 end
