@@ -880,13 +880,14 @@ local function openSky(position)
 end
 
 -- An enemy plane worth a chase: minAgl m+ over the ground and, with this plane, inside PLANE_AREA_RADIUS of the middle
--- (low chases met terrain; chases out of the area flew into mountains).
+-- (low chases met terrain; chases out of the area flew into mountains). Pass onGround=true so planes skimming <= 8 m
+-- above terrain/runways hit the near-ground fallback ray instead of falling back to 1000 m.
 local function airInReach(position, p, minAgl)
     local middle = mapMiddle()
     local function inside(q)
         return not middle or (q.x - middle.x) ^ 2 + (q.z - middle.z) ^ 2 < PLANE_AREA_RADIUS * PLANE_AREA_RADIUS
     end
-    return inside(position) and inside(p) and heightOverGround(position, false) > minAgl
+    return inside(position) and inside(p) and heightOverGround(position, true) > minAgl
 end
 
 function attackTarget(bot, f, p, heading)
@@ -1717,28 +1718,34 @@ function Flying.Update(bot, deltaTime)
     local bfmActive = false
     local bfmDesX, bfmDesY, bfmDesZ, bfmWantSpd, bfmMode = 0.0, 0.0, 1.0, BFM_CORNER_SPEED, nil
     if l.pitch and l.roll and not f.pullingUp and agl > EVADE_MIN_AGL then
-        local threat = nil
-        if not f.threatCheckAt or Clock.now - f.threatCheckAt >= BFM_THREAT_PERIOD then
-            f.threatCheckAt = Clock.now
-            threat = findAirThreat(bot, f, p, t.forward)
-        end
-        if not threat and f.planeHitAt and Clock.now - f.planeHitAt < BFM_DEF_HOLD and f.planeHitBy and f.planeHitBy.isValid then
-            threat = airEntry(f.planeHitBy, bot.player.teamId)
-        end
-        if threat and (not f.targetAir or f.targetAir.uniqueId ~= threat.vehicle.uniqueId)
-            and airInReach(threat.position, p, AIR_TARGET_AGL * 0.50) then
-            f.target = threat.id
-            f.targetAir = threat.vehicle
-            f.targetGround = nil
-            f.diving = false
-            f.runKind = "guns"
-            f.prevAlong = nil
-            f.extendUntil = 0
-            f.revengeId = threat.vehicle.uniqueId
-            f.revengeUntil = Clock.now + REVENGE_TIME
-            cancelPress(bot, f)
-            bombDetaching = false
-            attackPitch = nil
+        local newHit = f.planeHitAt ~= nil and f.planeHitAt ~= f.threatHitSeen
+        local scanDue = not f.threatCheckAt or Clock.now - f.threatCheckAt >= BFM_THREAT_PERIOD
+        if scanDue or newHit then
+            if scanDue then
+                f.threatCheckAt = Clock.now
+            end
+            if newHit then
+                f.threatHitSeen = f.planeHitAt
+            end
+            local threat = scanDue and findAirThreat(bot, f, p, t.forward) or nil
+            if not threat and f.planeHitAt and Clock.now - f.planeHitAt < BFM_DEF_HOLD and f.planeHitBy and f.planeHitBy.isValid then
+                threat = airEntry(f.planeHitBy, bot.player.teamId)
+            end
+            if threat and (not f.targetAir or f.targetAir.uniqueId ~= threat.vehicle.uniqueId)
+                and airInReach(threat.position, p, AIR_TARGET_AGL * 0.50) then
+                f.target = threat.id
+                f.targetAir = threat.vehicle
+                f.targetGround = nil
+                f.diving = false
+                f.runKind = "guns"
+                f.prevAlong = nil
+                f.extendUntil = 0
+                f.revengeId = threat.vehicle.uniqueId
+                f.revengeUntil = Clock.now + REVENGE_TIME
+                cancelPress(bot, f)
+                bombDetaching = false
+                attackPitch = nil
+            end
         end
     end
     local activeTargetPos = nil
