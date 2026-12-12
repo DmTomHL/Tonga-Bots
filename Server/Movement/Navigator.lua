@@ -902,14 +902,23 @@ local function followDoorExit(bot, nav, transform, feet, goal, deltaTime)
     else
         exit.noProgressTimer = (exit.noProgressTimer or 0.0) + deltaTime
     end
-    local stalled = exit.noProgressTimer >= 4.5 and toExit >= 1.5
-    if toExit < 1 or exit.timer <= 0 or stalled then
-        if toExit < 1 then
+    local crossed = (feet.x - exit.door.x) * (exit.point.x - exit.door.x)
+        + (feet.z - exit.door.z) * (exit.point.z - exit.door.z) > 0
+    local reached = crossed and toExit < 1
+    local stalled = exit.noProgressTimer >= 4.5 and (toExit >= 1.5 or not crossed)
+    if reached or exit.timer <= 0 or stalled then
+        if reached then
             Stats.Add(exit.fromStuck and "stuckDoorExitsDone" or "doorExitsDone")
             if exit.id and (not exit.goal or flatDistance(goal, exit.goal) <= DOOR_USED_GOAL_CHANGE) then
-                nav.usedDoors = nav.usedDoors or {}
-                nav.usedDoors[exit.id] = Clock.now + DOOR_USED_COOLDOWN
-                nav.usedDoorsGoal = nav.usedDoorsGoal or goal
+                local now = Clock.now
+                nav.usedDoors = pruneDoors(nav.usedDoors, now)
+                if not nav.usedDoors then
+                    nav.usedDoors = {}
+                    nav.usedDoorsGoal = goal
+                elseif not nav.usedDoorsGoal then
+                    nav.usedDoorsGoal = goal
+                end
+                nav.usedDoors[exit.id] = now + DOOR_USED_COOLDOWN
             end
         else
             if exit.id then
@@ -921,7 +930,7 @@ local function followDoorExit(bot, nav, transform, feet, goal, deltaTime)
             startEscapeMove(bot, feet)
         end
         Log.Limited("door exit end", string.format("%s: door exit at [%.1f, %.1f] %s, %.1f m from the point past it", bot.name,
-            exit.door.x, exit.door.z, toExit < 1 and "done - through it" or (stalled and "stalled after 4.5 s" or "given up after 12 s"), toExit))
+            exit.door.x, exit.door.z, reached and "done - through it" or (stalled and "stalled after 4.5 s" or "given up after 12 s"), toExit))
         nav.doorExit = nil
         nav.retryTimer = 0 -- a new path from the navmesh, now
         nav.stuck = true
@@ -950,6 +959,7 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         clearLevelState(nav)
     end
     local feet = transform.trans
+    local callerGoal = goal
     -- A goal in or by the game's water, or one bots couldn't reach, onto ground toward the bot (Water.DryGoal).
     goal = Water.DryGoal(bot, feet, goal)
     local team = bot.player and bot.player.teamId
@@ -966,7 +976,8 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         nav.areaBypassCooldown = 0
     end
     -- Clear same-goal completed-door cooldowns on an objective change (keep nav.failedDoors for 60 s).
-    if nav.usedDoorsGoal and flatDistance(realGoal, nav.usedDoorsGoal) > DOOR_USED_GOAL_CHANGE then
+    -- Compare against callerGoal (before Water.DryGoal / BadGoals relocation) so incremental dry-goal shifts do not clear it.
+    if nav.usedDoorsGoal and flatDistance(callerGoal, nav.usedDoorsGoal) > DOOR_USED_GOAL_CHANGE then
         nav.usedDoors = nil
         nav.usedDoorsGoal = nil
     end
@@ -1154,17 +1165,17 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         if nav.doorExitWanted and not nav.doorExit and not wetMove then
             nav.doorExitWanted = false
             markTrapped(bot, 15.0)
-            startDoorExit(bot, nav, feet, realGoal, 6.0, true)
+            startDoorExit(bot, nav, feet, callerGoal, 6.0, true)
         end
         if not wetMove and not nav.doorExit and nav.doorExitCheck <= 0 and goalDistance > 10 then
             nav.doorExitCheck = 2.0
             local onMesh = NavMesh:Snap(feet)
             local offMesh = not onMesh or math.abs(onMesh.y - feet.y) > 1.5 or flatDistance(onMesh, feet) > 1.0
             if offMesh or nav.failed >= 1 then
-                startDoorExit(bot, nav, feet, realGoal, 8.0, false)
+                startDoorExit(bot, nav, feet, callerGoal, 8.0, false)
             end
         end
-        if followDoorExit(bot, nav, transform, feet, realGoal, deltaTime) then
+        if followDoorExit(bot, nav, transform, feet, callerGoal, deltaTime) then
             return
         end
         -- An empty path can aim straight back across the border, even after the swim crossing was cancelled.
@@ -1216,10 +1227,10 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     -- Long-stuck with a path: out through a door within 6 m with navmesh past it; that exit overrides the path.
     if nav.doorExitWanted and not nav.doorExit then
         nav.doorExitWanted = false
-        startDoorExit(bot, nav, feet, realGoal, 6.0, true)
+        startDoorExit(bot, nav, feet, callerGoal, 6.0, true)
     end
     if nav.doorExit and nav.doorExit.fromStuck then
-        if followDoorExit(bot, nav, transform, feet, realGoal, deltaTime) then
+        if followDoorExit(bot, nav, transform, feet, callerGoal, deltaTime) then
             return
         end
     else
