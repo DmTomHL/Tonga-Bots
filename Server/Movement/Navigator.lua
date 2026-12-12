@@ -560,6 +560,9 @@ end
 
 function Navigator.Reset(bot)
     clearTrapped(bot)
+    if bot and bot.steer and bot.steer.water and Water.CancelCrossing then
+        Water.CancelCrossing(bot.steer.water)
+    end
     local nav = bot.nav
     if nav and nav.request ~= 0 then
         NavMesh:CancelPath(nav.request)

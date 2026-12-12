@@ -27,6 +27,7 @@ local CROSSING_FORWARD_DOT = 0.35    -- min cos(angle) toward destination for fo
 local CROSSING_STALL_TIME = 10.0     -- s without CROSSING_MIN_PROGRESS before aborting crossing to climb out anywhere
 local CROSSING_MIN_PROGRESS = 4.0    -- m required progress toward destination to keep crossing active
 local CROSSING_COOLDOWN = 15.0       -- s before retrying an aborted crossing
+local CROSSING_GOAL_CHANGE = 8.0     -- m destination shift that invalidates an active crossing and its exit
 local EXIT_SWIM_SPEED = 1.4          -- m/s conservative swim speed for distance-scaled exit timeout
 
 -- The ground under the water at (x, z): cell (0.5 m) -> ground y, per level. Water doesn't move.
@@ -406,16 +407,28 @@ end
 function Water.NewState()
     return { swimming = false, swimTime = 0.0, sampleTimer = 0.0, lastSwimAt = -1e9, lastDryY = nil,
         exit = nil, exitTime = 0.0, exitStartDist = 0.0, exitJumps = 0, exitSearch = 0.0, badExits = nil, badExitIdx = 0,
-        crossing = false, crossingWet = false, crossingGoal = nil, crossingBest = math.huge,
-        crossingProgressAt = 0.0, crossingCooldownUntil = 0.0 }
+        crossing = false, crossingWet = false, crossingGoal = nil, crossingFromNav = false,
+        crossingBest = math.huge, crossingProgressAt = 0.0, crossingCooldownUntil = 0.0 }
 end
 
 local function clearCrossing(water)
     water.crossing = false
     water.crossingWet = false
     water.crossingGoal = nil
+    water.crossingFromNav = false
     water.crossingBest = math.huge
     water.crossingProgressAt = 0.0
+end
+
+-- Drops an active water crossing and any crossing-selected exit when the bot's navigation task is cancelled.
+function Water.CancelCrossing(water)
+    if not water or not water.crossing then
+        return
+    end
+    clearCrossing(water)
+    water.exit = nil
+    water.exitStartDist = 0.0
+    water.exitSearch = 0.0
 end
 
 -- True when the current nav state has no complete dry land path to `dest` (failed/empty path, seabed waypoints
@@ -481,12 +494,26 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
     end
     local oob = bot and bot.bounds and bot.bounds.outside == true
     local team = bot and bot.player and bot.player.teamId
+    local nav = bot and bot.nav
+    local hasNavGoal = nav ~= nil and nav.goal ~= nil
+    local liveDest = goal
+    if hasNavGoal then
+        liveDest = (nav.path and #nav.path > 0) and nav.goal or (goal or nav.goal)
+    end
     if water.crossing then
         local cGoal = water.crossingGoal
+        local navCancelled = water.crossingFromNav and not hasNavGoal
+        local goalChanged = not liveDest or (cGoal ~= nil
+            and math.sqrt((liveDest.x - cGoal.x) ^ 2 + (liveDest.z - cGoal.z) ^ 2) > CROSSING_GOAL_CHANGE)
         local cDist = cGoal and math.sqrt((cGoal.x - feet.x) ^ 2 + (cGoal.z - feet.z) ^ 2) or 0
-        if oob or not cGoal or Water.IsDeep(cGoal) or cDist < 6.0
+        if oob or not cGoal or navCancelled or goalChanged or Water.IsDeep(cGoal) or cDist < 6.0
             or (team ~= nil and Game:IsOutsideCombatArea(cGoal, team)) then
             clearCrossing(water)
+            if navCancelled or goalChanged then
+                water.exit = nil
+                water.exitStartDist = 0.0
+                water.exitSearch = 0.0
+            end
         elseif inWater then
             water.crossingWet = true
             if cDist <= (water.crossingBest or math.huge) - CROSSING_MIN_PROGRESS then
@@ -505,11 +532,11 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
         elseif Clock.now - (water.crossingProgressAt or Clock.now) > CROSSING_STALL_TIME then
             clearCrossing(water)
         end
-    elseif inWater and not water.exit and not oob and Clock.now >= (water.crossingCooldownUntil or 0) then
+    end
+    if not water.crossing and inWater and not water.exit and not oob and Clock.now >= (water.crossingCooldownUntil or 0) then
         -- Gentle beach waders descend smoothly below the 0.6 m StepIntoWater drop threshold: start crossing here
         -- instead of letting 360-deg findExit yank them back onto the beach they just left.
-        local nav = bot and bot.nav
-        local dest = (nav and nav.goal) or goal
+        local dest = liveDest
         if dest and not Water.IsDeep(dest)
             and (not team or not Game:IsOutsideCombatArea(dest, team)) then
             local distToDest = math.sqrt((dest.x - feet.x) ^ 2 + (dest.z - feet.z) ^ 2)
@@ -520,6 +547,7 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
                 water.crossing = true
                 water.crossingWet = true
                 water.crossingGoal = dest
+                water.crossingFromNav = hasNavGoal
                 water.crossingBest = distToDest
                 water.crossingProgressAt = Clock.now
                 Stats.Add("waterCrossingsStarted")
@@ -588,10 +616,13 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
     end
     water.exitSearch = 1.0
     local aimGoal = (water.crossing and water.crossingGoal) or goal
-    local gdx, gdz = aimGoal.x - feet.x, aimGoal.z - feet.z
-    local length = math.sqrt(gdx * gdx + gdz * gdz)
-    if length > 1e-3 then
-        gdx, gdz = gdx / length, gdz / length
+    local gdx, gdz = 0, 0
+    if aimGoal then
+        gdx, gdz = aimGoal.x - feet.x, aimGoal.z - feet.z
+        local length = math.sqrt(gdx * gdx + gdz * gdz)
+        if length > 1e-3 then
+            gdx, gdz = gdx / length, gdz / length
+        end
     end
     local minForwardDot = water.crossing and CROSSING_FORWARD_DOT or nil
     exit = findExit(feet, water, gdx, gdz, minForwardDot)
