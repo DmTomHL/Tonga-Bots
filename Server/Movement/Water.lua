@@ -496,14 +496,7 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
     local team = bot and bot.player and bot.player.teamId
     local nav = bot and bot.nav
     local hasNavGoal = nav ~= nil and nav.goal ~= nil
-    local liveDest = goal
-    if hasNavGoal then
-        if nav.liveGoal then
-            liveDest = nav.liveGoal
-        else
-            liveDest = (nav.path and #nav.path > 0) and nav.goal or (goal or nav.goal)
-        end
-    end
+    local liveDest = (nav and nav.liveGoal) or goal
     if water.crossing then
         local cGoal = water.crossingGoal
         local navCancelled = water.crossingFromNav and not hasNavGoal

@@ -890,7 +890,6 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     goal = Water.DryGoal(bot, feet, goal)
     local team = bot.player and bot.player.teamId
     local realGoal = goal
-    nav.liveGoal = realGoal
     nav.retryTimer -= deltaTime
     nav.requestCooldown -= deltaTime
     nav.meshRecoverCooldown = math.max(0, (nav.meshRecoverCooldown or 0) - deltaTime)
@@ -1232,7 +1231,9 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     updateLane(nav, waypoint, team)
     steerGoal = LocalNav.CornerLeadTarget(nav, feet, nav.laneTarget or waypoint)
     bot.steer.steerGoalY = steerGoal.y
+    nav.liveGoal = goal
     Steering.Steer(bot, transform, steerGoal, deltaTime, allowSprint, NavMesh:IsAvailable())
+    nav.liveGoal = nil
 end
 
 -- Timed for TEST PERF ("navigator", Steering included).
