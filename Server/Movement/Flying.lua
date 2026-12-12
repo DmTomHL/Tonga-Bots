@@ -1713,7 +1713,7 @@ function Flying.Update(bot, deltaTime)
     local attackPitch = bombDetaching and (f.bombReleasePitch or math.clamp(a.pitch, -0.15, 0.05)) or nil
     bot.action.fire = false
     f.bombLining = false
-    -- Proactive 6-o'clock threat radar (10 Hz) or recent air-to-air hit: drop any ground run and engage BFM.
+    -- Proactive 6-o'clock threat radar (4 Hz) or recent air-to-air hit: drop any ground run and engage BFM.
     local bfmActive = false
     local bfmDesX, bfmDesY, bfmDesZ, bfmWantSpd, bfmMode = 0.0, 0.0, 1.0, BFM_CORNER_SPEED, nil
     if l.pitch and l.roll and not f.pullingUp and agl > EVADE_MIN_AGL then
@@ -1725,7 +1725,8 @@ function Flying.Update(bot, deltaTime)
         if not threat and f.planeHitAt and Clock.now - f.planeHitAt < BFM_DEF_HOLD and f.planeHitBy and f.planeHitBy.isValid then
             threat = airEntry(f.planeHitBy, bot.player.teamId)
         end
-        if threat and (not f.targetAir or f.targetAir.uniqueId ~= threat.vehicle.uniqueId) then
+        if threat and (not f.targetAir or f.targetAir.uniqueId ~= threat.vehicle.uniqueId)
+            and airInReach(threat.position, p, AIR_TARGET_AGL * 0.50) then
             f.target = threat.id
             f.targetAir = threat.vehicle
             f.targetGround = nil
