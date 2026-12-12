@@ -519,27 +519,45 @@ local function pruneDoors(map, now)
     return any and map or nil
 end
 
-local function doorIgnoreSet(nav)
+local function pruneUsedDoors(nav, goal, now)
+    local used = nav.usedDoors
+    if not used then
+        return nil
+    end
+    local any = false
+    for id, rec in pairs(used) do
+        if now >= rec.untilTime or (goal and rec.goal and flatDistance(goal, rec.goal) > DOOR_USED_GOAL_CHANGE) then
+            used[id] = nil
+        else
+            any = true
+        end
+    end
+    if not any then
+        nav.usedDoors = nil
+        return nil
+    end
+    return used
+end
+
+local function doorIgnoreSet(nav, goal)
     local now = Clock.now
     nav.failedDoors = pruneDoors(nav.failedDoors, now)
-    nav.usedDoors = pruneDoors(nav.usedDoors, now)
-    if not nav.usedDoors then
-        nav.usedDoorsGoal = nil
+    local used = pruneUsedDoors(nav, goal, now)
+    if not used then
         return nav.failedDoors
-    end
-    if not nav.failedDoors then
-        return nav.usedDoors
     end
     for k in pairs(doorIgnoreScratch) do
         doorIgnoreScratch[k] = nil
     end
-    for id, untilTime in pairs(nav.failedDoors) do
-        doorIgnoreScratch[id] = untilTime
-    end
-    for id, untilTime in pairs(nav.usedDoors) do
-        local prev = doorIgnoreScratch[id]
-        if not prev or untilTime > prev then
+    if nav.failedDoors then
+        for id, untilTime in pairs(nav.failedDoors) do
             doorIgnoreScratch[id] = untilTime
+        end
+    end
+    for id, rec in pairs(used) do
+        local prev = doorIgnoreScratch[id]
+        if not prev or rec.untilTime > prev then
+            doorIgnoreScratch[id] = rec.untilTime
         end
     end
     return doorIgnoreScratch
@@ -573,7 +591,6 @@ end
 local function clearLevelState(nav)
     nav.failedDoors = nil
     nav.usedDoors = nil
-    nav.usedDoorsGoal = nil
     nav.routeBans = nil
     nav.floorLockTimer = 0
     nav.floorLockCount = 0
@@ -866,7 +883,7 @@ end
 
 -- Starts a door exit: out through a reachable door within `range` with navmesh past it. True when one was picked.
 local function startDoorExit(bot, nav, feet, goal, range, fromStuck)
-    local exit, why = Doors.FindExit(feet, range, doorIgnoreSet(nav))
+    local exit, why = Doors.FindExit(feet, range, doorIgnoreSet(nav, goal))
     if not exit then
         if fromStuck then
             Log.Limited("door exit none", string.format("%s: long-stuck at [%.1f, %.1f, %.1f] - no door exit: %s", bot.name, feet.x, feet.y, feet.z, why))
@@ -875,6 +892,16 @@ local function startDoorExit(bot, nav, feet, goal, range, fromStuck)
     end
     exit.timer, exit.fromStuck = 12.0, fromStuck
     exit.goal = goal
+    local crossX, crossZ = exit.point.x - exit.door.x, exit.point.z - exit.door.z
+    local info = Doors.NearestInfo and Doors.NearestInfo(exit.door, 0.5) or nil
+    if info and info.id == exit.id and info.fx and info.fz then
+        local dot = crossX * info.fx + crossZ * info.fz
+        if math.abs(dot) > 1e-4 then
+            local side = dot > 0 and 1.0 or -1.0
+            crossX, crossZ = info.fx * side, info.fz * side
+        end
+    end
+    exit.crossX, exit.crossZ = crossX, crossZ
     exit.bestDist = flatDistance(exit.door, feet)
     exit.noProgressTimer = 0.0
     nav.doorExit = exit
@@ -902,8 +929,9 @@ local function followDoorExit(bot, nav, transform, feet, goal, deltaTime)
     else
         exit.noProgressTimer = (exit.noProgressTimer or 0.0) + deltaTime
     end
-    local crossed = (feet.x - exit.door.x) * (exit.point.x - exit.door.x)
-        + (feet.z - exit.door.z) * (exit.point.z - exit.door.z) > 0
+    local crossX = exit.crossX or (exit.point.x - exit.door.x)
+    local crossZ = exit.crossZ or (exit.point.z - exit.door.z)
+    local crossed = (feet.x - exit.door.x) * crossX + (feet.z - exit.door.z) * crossZ > 0
     local reached = crossed and toExit < 1
     local stalled = exit.noProgressTimer >= 4.5 and (toExit >= 1.5 or not crossed)
     if reached or exit.timer <= 0 or stalled then
@@ -911,14 +939,15 @@ local function followDoorExit(bot, nav, transform, feet, goal, deltaTime)
             Stats.Add(exit.fromStuck and "stuckDoorExitsDone" or "doorExitsDone")
             if exit.id and (not exit.goal or flatDistance(goal, exit.goal) <= DOOR_USED_GOAL_CHANGE) then
                 local now = Clock.now
-                nav.usedDoors = pruneDoors(nav.usedDoors, now)
-                if not nav.usedDoors then
-                    nav.usedDoors = {}
-                    nav.usedDoorsGoal = goal
-                elseif not nav.usedDoorsGoal then
-                    nav.usedDoorsGoal = goal
+                local used = pruneUsedDoors(nav, goal, now) or {}
+                nav.usedDoors = used
+                local rec = used[exit.id]
+                if rec then
+                    rec.untilTime = now + DOOR_USED_COOLDOWN
+                    rec.goal = goal
+                else
+                    used[exit.id] = { untilTime = now + DOOR_USED_COOLDOWN, goal = goal }
                 end
-                nav.usedDoors[exit.id] = now + DOOR_USED_COOLDOWN
             end
         else
             if exit.id then
@@ -975,11 +1004,10 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         nav.areaBypassGoal = nil
         nav.areaBypassCooldown = 0
     end
-    -- Clear same-goal completed-door cooldowns on an objective change (keep nav.failedDoors for 60 s).
-    -- Compare against callerGoal (before Water.DryGoal / BadGoals relocation) so incremental dry-goal shifts do not clear it.
-    if nav.usedDoorsGoal and flatDistance(callerGoal, nav.usedDoorsGoal) > DOOR_USED_GOAL_CHANGE then
-        nav.usedDoors = nil
-        nav.usedDoorsGoal = nil
+    -- Clear expired or off-goal completed-door cooldowns per door (keep nav.failedDoors for 60 s).
+    -- Compare against callerGoal (before Water.DryGoal / BadGoals relocation) so incremental dry-goal shifts do not clear them.
+    if nav.usedDoors then
+        pruneUsedDoors(nav, callerGoal, Clock.now)
     end
 
     -- Manage active concave combat-area bypass waypoint (routes around OOB indentations instead of stalling at the edge).
