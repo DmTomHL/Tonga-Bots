@@ -754,9 +754,8 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints)
                 bot.name, feet.x, feet.y, feet.z, lifted))
             nav.retryTimer = 0
         elseif onMesh and not Water.IsDeep(onMesh) and bot.steer.backtrackTimer <= 0 and (nav.meshRecoverCooldown or 0) <= 0
-            and not Water.InWater(feet.x, feet.y, feet.z)
             and not (bot.steer.water and (bot.steer.water.swimming or bot.steer.water.crossing))
-            and Water.Depth(feet.x, feet.y, feet.z) < 0.5 then
+            and not Water.InWater(feet.x, feet.y, feet.z) then
             if nav.failed >= 2 then
                 markTrapped(bot, 15.0)
             end
@@ -770,7 +769,7 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints)
                 bot.steer.backtrackTimer = 2.5
                 bot.steer.backtrackWater = false
                 nav.meshRecoverCooldown = 5.0
-            elseif nav.failed >= 2 and not (bot.steer.water and bot.steer.water.crossing) and startEscapeMove(bot, feet) then
+            elseif nav.failed >= 2 and startEscapeMove(bot, feet) then
                 -- On a disconnected NavMesh island or dead-end pocket: pull back out along breadcrumbs or open corridor.
                 Stats.Add("navNoPathBacktracks")
                 nav.meshRecoverCooldown = 5.0
@@ -876,6 +875,15 @@ local function followDoorExit(bot, nav, transform, feet, deltaTime)
     bot.steer.steerGoalY = target.y
     Steering.Steer(bot, transform, target, deltaTime, false, false)
     return true
+end
+
+-- Only a fixed navigation destination can drive a crossing, including while a path request is pending.
+local function steerToGoal(bot, transform, goal, waypoint, deltaTime, allowSprint, trustPath, moving)
+    local nav = bot.nav
+    nav.liveGoal = not moving and goal or nil
+    bot.steer.steerGoalY = waypoint.y
+    Steering.Steer(bot, transform, waypoint, deltaTime, allowSprint, trustPath, nil)
+    nav.liveGoal = nil
 end
 
 -- Moves the bot toward `goal` (a vector) for this tick. `transform` is the soldier's worldTransform. `moving`: the goal
@@ -1052,9 +1060,13 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     if #nav.path == 0 then
         nav.onStairs = false
         bot.steer.onStairs = false
+        -- The feet can enter deep water between swim samples. A pending path must still steer at the destination.
+        local waiting = nav.request ~= 0 and nav.waitTimer < 1.5 and goalDistance > 8
+        local wetMove = bot.steer.water and (bot.steer.water.swimming or bot.steer.water.crossing
+            or (waiting and Water.InWater(feet.x, feet.y, feet.z)))
         -- Walking straight at a near goal with no path yet: take a window on the straight line, once per goal.
         if (SHORTCUTS or bot.passive) and goalDistance < 14 and nav.windowCheckedGoal ~= nav.goal and bot.steer.windowTimer <= 0
-            and not bot.steer.water.swimming then
+            and not wetMove then
             nav.windowCheckedGoal = nav.goal
             local wall, dx, dz, key, window = Windows.Across(feet, goal)
             if wall then
@@ -1069,8 +1081,7 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         end
         -- Waiting for a path: hold for up to 1.5 s on dry land (walking straight at a far goal meanwhile sent bots
         -- into houses), then walk straight at the goal; swimmers/crossers keep swimming instead of treading water.
-        local wetMove = bot.steer.water and (bot.steer.water.swimming or bot.steer.water.crossing)
-        if not wetMove and nav.request ~= 0 and nav.waitTimer < 1.5 and goalDistance > 8 then
+        if waiting and not wetMove then
             nav.waitTimer += deltaTime
             bot.steer.progressMark = nil
             Stats.Add("pathWaitTicks")
@@ -1121,8 +1132,7 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
                 end
             end
         end
-        bot.steer.steerGoalY = goal.y
-        Steering.Steer(bot, transform, goal, deltaTime, allowSprint, false)
+        steerToGoal(bot, transform, goal, goal, deltaTime, allowSprint, false, moving)
         return
     end
     nav.waitTimer = 0
@@ -1215,8 +1225,7 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         nav.retryTimer = goalDistance < PATH_END_NEAR_DIST and PATH_END_NEAR_RETRY or PATH_END_RETRY
         nav.onStairs = false
         bot.steer.onStairs = false
-        bot.steer.steerGoalY = goal.y
-        Steering.Steer(bot, transform, goal, deltaTime, allowSprint, false)
+        steerToGoal(bot, transform, goal, goal, deltaTime, allowSprint, false, moving)
         return
     end
 
@@ -1230,10 +1239,7 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
 
     updateLane(nav, waypoint, team)
     steerGoal = LocalNav.CornerLeadTarget(nav, feet, nav.laneTarget or waypoint)
-    bot.steer.steerGoalY = steerGoal.y
-    nav.liveGoal = goal
-    Steering.Steer(bot, transform, steerGoal, deltaTime, allowSprint, NavMesh:IsAvailable())
-    nav.liveGoal = nil
+    steerToGoal(bot, transform, goal, steerGoal, deltaTime, allowSprint, NavMesh:IsAvailable(), moving)
 end
 
 -- Timed for TEST PERF ("navigator", Steering included).

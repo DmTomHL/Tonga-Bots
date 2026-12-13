@@ -29,7 +29,7 @@ local Bot = {}
 
 -- Within this many metres (flat) of its assigned downed teammate, a reviver keeps going with an enemy in view.
 local REVIVE_UNDER_FIRE_RANGE = 20.0
-local KEEP_VIEW_OPTS = { keepView = true }
+local SWIM_IDLE_INPUT = 0.1 -- maximum combined forward and strafe input for a swim exit from rest
 Bot.__index = Bot
 
 -- A bot around player, a player made with PlayerManager:CreatePlayer.
@@ -305,7 +305,8 @@ function Bot:Update(deltaTime, soldier, alive)
     -- Who has the bot this tick (the idle report). Outside the combat area comes first (so Steering.Steer runs at most
     -- once per tick); otherwise combat, a vehicle, low ammo to a supplier, the objective, the hunt, else it stands.
     local branch
-    if Bounds.IsOutsideOnFoot(self) and mode ~= "owned" then
+    local outside = Bounds.IsOutsideOnFoot(self)
+    if outside and mode ~= "owned" then
         if (mode == "order" or mode == nil) and objectiveOrder and not self.passive and GameMode.HasSectors()
             and not GameMode.IsRushLike() and Sectors.UpdateRetreat(self, transform, deltaTime) then
             branch = "retreat"
@@ -350,14 +351,12 @@ function Bot:Update(deltaTime, soldier, alive)
     else
         branch = "nothing"
     end
-    -- Universal swim-exit safety net: if a bot on foot is in deep water and the active branch parked/held
-    -- without steering (e.g. flag hold, watchLastSeen, escort, fortify, or stand), steer it onto dry land.
-    local moveMag = math.abs(self.move.forward) + math.abs(self.move.strafe)
-    if not self.passive and not Bounds.IsOutsideOnFoot(self) and moveMag <= 0.1
+    -- Combat can stop at a swim exit while facing a target. Only turn an idle, unclaimed bot toward shore.
+    if not self.passive and not outside and mode ~= "owned" and not (self.combat and self.combat.targetVisible)
+        and math.abs(move.forward) + math.abs(move.strafe) <= SWIM_IDLE_INPUT
         and (self.steer.water.swimming or Water.InWater(feet.x, feet.y, feet.z)) then
         local escapeGoal = (self.nav and self.nav.goal) or goal or (self.bounds and self.bounds.lastInside) or feet
-        local steerOpts = (self.combat ~= nil and self.combat.targetVisible == true) and KEEP_VIEW_OPTS or nil
-        Steering.Steer(self, transform, escapeGoal, deltaTime, true, false, steerOpts)
+        Steering.Steer(self, transform, escapeGoal, deltaTime, true, false, nil)
         branch = "swim exit"
         Stats.Add("waterHoldEscapes")
     end

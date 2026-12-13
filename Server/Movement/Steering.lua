@@ -682,15 +682,8 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
             goalX, goalZ = wall.x + winDirX * 1.5, wall.z + winDirZ * 1.5
         end
     end
-    -- Swimming: not along the path (it runs on the canal bed) but to the nearest land to climb out on, vaulting at the
-    -- ledge (Water.lua). During boundsReturn, cancel any active crossing and ignore swim exits outside the combat area.
-    if boundsReturn and state.water.crossing then
-        Water.CancelCrossing(state.water)
-    end
+    -- Water.Steer handles crossing cancellation and rejects exits outside the combat area on return.
     local exit = not windowMode and Water.Steer(bot, state.water, feet, goal, deltaTime) or nil
-    if exit and boundsReturn and bot.player and Game:IsOutsideCombatArea(exit, bot.player.teamId) then
-        exit = nil
-    end
     if exit then
         goalX, goalZ = exit.x, exit.z
         if state.water.exit then
@@ -1126,6 +1119,7 @@ function Steering.Reset(bot)
     if water then
         water.swimming = false
         water.swimTime = 0.0
+        water.sampleTimer = 0.0
         water.lastSwimAt = -1e9
         water.lastDryY = nil
         water.exit = nil
@@ -1138,9 +1132,7 @@ function Steering.Reset(bot)
         water.holdTime = 0.0
         water.dryGoal = nil
         water.crossing = false
-        water.crossingWet = false
         water.crossingGoal = nil
-        water.crossingFromNav = false
         water.crossingBest = math.huge
         water.crossingProgressAt = 0.0
         water.crossingCooldownUntil = 0.0

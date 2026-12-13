@@ -49,6 +49,11 @@ local FLANK_HIGH_THREAT = 0.75 -- threat influence threshold for elevated flank 
 local FLANK_HIGH_PROB = 0.78 -- flank probability under high corridor pressure
 local FLANK_BASE_PROB = 0.50 -- baseline flank probability
 local NO_SURFACE_RETRY = 15.0 -- s shared negative-cache TTL when a flag has no dry navmesh
+local APPROACH_RADII = { 1.0, 1.25 } -- multiples of the capture radius on the bot's side of the flag
+local APPROACH_ARRIVAL = 2.5 -- m, stop requesting paths at the temporary approach
+local APPROACH_PROBE_UP = 0.5 -- m above the flag offset
+local APPROACH_PROBE_DOWN = 1.6 -- m below it, matching the vertical tolerance in snapAt
+local APPROACH_MIN_NORMAL = 0.65 -- minimum upward component of walkable ground
 local FLOOR_CACHE_TTL = 300.0 -- s cache lifetime for flag floor resolution and roof demotion
 local OUTER_RING_MARGIN = 1.5 -- m inward inset from capture radius when probing an outer dry shore
 local OUTER_RING_MAX = 13.5 -- m max outer-ring radius probed inside large water-centered flags
@@ -249,10 +254,10 @@ end
 -- Returns nil when no dry grounded navmesh exists inside the capture radius (shared negative cache).
 local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
     local radius = Points.Radius(p)
-    local spot = vector.create(p.position.x + offsetX * radius, p.position.y, p.position.z + offsetZ * radius)
     if not NavMesh:IsAvailable() then
-        return spot
+        return nil
     end
+    local spot = vector.create(p.position.x + offsetX * radius, p.position.y, p.position.z + offsetZ * radius)
     local fc = p.key and floorCache[p.key] or nil
     local fcSame = fc ~= nil and flat(fc, p.position) < 2.0
     local roofExpired = fcSame and fc.roofBadY ~= nil and Clock.now >= (fc.roofBadUntil or 0)
@@ -375,6 +380,35 @@ local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
     return nil
 end
 
+-- A missing navmesh sample need not mean missing ground. Try the bot's original spot, then the near bank.
+-- Neither a ray hit nor a spot outside the zone proves a capture floor for other bots.
+local function flagApproach(p, flag, feet, radius, team, roofBadY)
+    local x = p.position.x + flag.offsetX * radius
+    local z = p.position.z + flag.offsetZ * radius
+    local from = vector.create(x, p.position.y + APPROACH_PROBE_UP, z)
+    local to = vector.create(x, p.position.y - APPROACH_PROBE_DOWN, z)
+    local hit = RaycastManager:Raycast(from, to, OBSTACLE_FLAGS, 0.98)
+    if hit and hit.normal.y >= APPROACH_MIN_NORMAL and not Water.IsDeep(hit.position)
+        and (not roofBadY or hit.position.y < roofBadY - ROOF_SKIP_DY)
+        and not BadGoals.Near(hit.position) and not Game:IsOutsideCombatArea(hit.position, team) then
+        return hit.position
+    end
+    if not NavMesh:IsAvailable() then
+        return nil
+    end
+    local distance = flat(feet, p.position)
+    local dx = distance > 0 and (feet.x - p.position.x) * radius / distance or radius
+    local dz = distance > 0 and (feet.z - p.position.z) * radius / distance or 0
+    for _, scale in ipairs(APPROACH_RADII) do
+        local spot = snapAt(p.position.x + dx * scale, feet.y, p.position.z + dz * scale)
+        if spot and (not roofBadY or spot.y < roofBadY - ROOF_SKIP_DY)
+            and not Game:IsOutsideCombatArea(spot, team) then
+            return spot
+        end
+    end
+    return nil
+end
+
 -- Per-bot flag state (bot.objective.flag), reset each life.
 function Conquest.NewState()
     return {
@@ -383,6 +417,7 @@ function Conquest.NewState()
         rescuing = false,
         offsetX = 0.0, offsetZ = 0.0, -- its own spot in the zone (fractions of the radius)
         goal = nil, goalFor = nil, -- the resolved spot and the flag it belongs to
+        approach = nil, -- temporary waypoint while waiting for a dry capture floor
         badGoalRepickAt = 0.0,
         badGoalVersion = -1,
         badFlankVersion = -1,
@@ -580,8 +615,12 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
         flag.timer = 0
     end
 
+    -- Proximity alone can lock a bot to the wrong side of a flooded flag, even after the approach failed.
+    local missing = current and not flag.goal and not flag.approach and flag.goalFor == current.key and floorCache[current.key]
+    local noApproach = missing and missing.failed and flat(missing, current.position) < 2.0
+        and Clock.now < flag.badGoalRepickAt and not o.squadLeadFlag and not Points.IsInside(current, bot.player)
     if current then
-        local onPoint = flat(current.position, feet) < Points.Radius(current) * 1.5
+        local onPoint = not noApproach and flat(current.position, feet) < Points.Radius(current) * 1.5
         if not Points.Secured(current, team) then
             -- Irregular zones can extend well past the estimated radius.
             local orderedAway = o.squadLeadFlag and current.key ~= o.squadLeadFlag
@@ -637,10 +676,14 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
         Stats.Add("threatFromSpotted")
     end
 
-    local function choose(attack)
+    local function choose(attack, knownFloor)
         local best, bestCost = nil, math.huge
         for _, p in ipairs(points) do
-            if (not Points.Secured(p, team)) == attack and Points.IsCapturable(p) and not Points.IsBase(p) then
+            local fc = knownFloor and floorCache[p.key]
+            local eligible = not knownFloor or (p.key ~= current.key and fc and fc.anchor and flat(fc, p.position) < 2.0
+                and Clock.now - fc.at < FLOOR_CACHE_TTL and not BadGoals.Near(fc.anchor) and not Water.IsDeep(fc.anchor)
+                and not Game:IsOutsideCombatArea(fc.anchor, team))
+            if eligible and (not Points.Secured(p, team)) == attack and Points.IsCapturable(p) and not Points.IsBase(p) then
                 local cost = flat(p.position, feet) + TEAMMATE_PENALTY * assigned(p) + math.random() * 15
                 if Points.Threatened(p, team) then
                     cost *= 0.5 -- under attack: defenders go there first
@@ -667,12 +710,17 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
         why = o.directorRole == 2 and "guard (director)" or o.directorRole == 3 and "patrol (director)" or "attack (director)"
         Stats.Add("directorChoices")
     end
+    if not chosen and noApproach then
+        -- Respect orders and keep the same role. Switch only to another flag with a known dry floor.
+        chosen = choose(not Points.Secured(current, team), true) or current
+        why = chosen == current and "waiting for a dry approach" or "dry approach to another flag"
+    end
     if not chosen then
-        chosen = choose(not defends)
+        chosen = choose(not defends, false)
         why = chosen and (defends and "defend (own pick, garrison role)" or "attack (own pick)")
     end
     if not chosen then
-        chosen = choose(defends) -- nothing of that kind: the other
+        chosen = choose(defends, false) -- nothing of that kind: the other
         why = chosen and (defends and "attack (nothing to defend)" or "defend (nothing to attack)")
     end
     if not chosen then
@@ -900,9 +948,11 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
     -- The game's players-inside list decides whether the bot is capturing; our spot may be on a floor it doesn't need.
     local inside = Points.IsInside(p, bot.player)
     local radius = Points.Radius(p)
+    local inWater = (bot.steer and bot.steer.water and bot.steer.water.swimming == true)
+        or Water.InWater(feet.x, feet.y, feet.z)
     local fc = p.key and floorCache[p.key] or nil
-    local roofBadActive = fc ~= nil and flat(fc, p.position) < 2.0
-        and fc.roofBadY ~= nil and Clock.now < (fc.roofBadUntil or 0)
+    local sameFlag = fc ~= nil and flat(fc, p.position) < 2.0
+    local roofBadActive = sameFlag and fc.roofBadY ~= nil and Clock.now < (fc.roofBadUntil or 0)
     local staleRoofGoal = roofBadActive and flag.goal and flag.goal.y >= fc.roofBadY - ROOF_SKIP_DY
     local goalBad = false
     if flag.goalFor == p.key and flag.goal and Clock.now >= (flag.badGoalRepickAt or 0)
@@ -911,7 +961,7 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
         goalBad = BadGoals.Near(flag.goal)
     end
     local needRepick = flag.goalFor ~= p.key
-        or (not flag.goal and Clock.now >= (flag.badGoalRepickAt or 0))
+        or (not flag.goal and ((sameFlag and not fc.failed and NavMesh:IsAvailable()) or Clock.now >= (flag.badGoalRepickAt or 0)))
         or ((staleRoofGoal or goalBad) and Clock.now >= (flag.badGoalRepickAt or 0))
     if needRepick then
         if flag.goalFor == p.key then
@@ -920,8 +970,11 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
             flag.offsetX = math.cos(angle) * fraction
             flag.offsetZ = math.sin(angle) * fraction
             flag.badGoalRepickAt = Clock.now + BAD_GOAL_REPICK_COOLDOWN
+        else
+            flag.badGoalRepickAt = 0
         end
         flag.goal = resolveGoal(p, flag.offsetX, flag.offsetZ, bot.player and bot.player.id or nil, feet.y)
+        flag.approach = nil
         flag.goalFor = p.key
         flag.badGoalVersion = BadGoals.version
         if flag.goal then
@@ -930,12 +983,18 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
         else
             flag.badGoalRepickAt = Clock.now + NO_SURFACE_RETRY
             Stats.Add("flagNoDrySurface")
+            if not inside or inWater then
+                flag.approach = flagApproach(p, flag, feet, radius, team, roofBadActive and fc.roofBadY or nil)
+                if flag.approach then
+                    Stats.Add("flagApproaches")
+                else
+                    flag.timer = 0
+                end
+            end
         end
     end
     -- Online two-floor learning: if a bot is verified INSIDE the capture zone on a dry lower level >= 3 m below topY,
     -- record that lower floor so subsequent squads can split across both floors without choking a single staircase.
-    local inWater = (bot.steer and bot.steer.water and bot.steer.water.swimming == true)
-        or Water.InWater(feet.x, feet.y, feet.z)
     if inside and not inWater and not Water.IsDeep(feet) and p.key then
         local fc = floorCache[p.key]
         if fc and fc.topY and flat(fc, p.position) < 2.0 and feet.y <= fc.topY - 3.0 and feet.y >= fc.topY - 11.0 then
@@ -948,6 +1007,17 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
     end
     local goal = flag.goal
     if not goal then
+        if flag.approach and (not inside or inWater) then
+            local blocked = flag.badGoalVersion ~= BadGoals.version and BadGoals.Near(flag.approach)
+            flag.badGoalVersion = BadGoals.version
+            if not blocked and flat(flag.approach, feet) > APPROACH_ARRIVAL
+                and not Game:IsOutsideCombatArea(flag.approach, team) then
+                Navigator.NavigateTo(bot, transform, flag.approach, deltaTime, true, false)
+                return
+            end
+            flag.approach = nil
+            flag.timer = 0
+        end
         if Steering.Hold then
             Steering.Hold(bot)
         end
