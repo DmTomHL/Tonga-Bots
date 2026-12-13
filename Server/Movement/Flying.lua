@@ -76,6 +76,10 @@ local BFM_SCISS_RANGE = 175.0    -- m: close-range attacker triggers throttle-cu
 local BFM_SCISS_THROTTLE = 0.25  -- throttle cut during rolling scissors to force overshoot
 local BFM_SCISS_FREQ = 2.65      -- rad/s: rolling-scissors reversal weave frequency
 local BFM_ANTI_INVERT_AGL = 230.0 -- m: hard deck below which inverted BFM pull is clamped upright
+local BFM_INVERT_MIN_ATA = 0.55   -- rad: minimum off-nose angle before allowing an inverted lift-vector roll
+local BFM_INVERT_MAX_DESY = -0.35 -- unit world-up dot: desired direction must point steeply below horizon to allow inversion
+local BFM_UPRIGHT_MIN_BUP = 0.15  -- unit body-up dot floor when computing upright lift-vector roll
+local BFM_UPRIGHT_MAX_BANK = 1.32 -- rad (~76 deg): world bank cap when staying upright
 local BFM_TERRAIN_DECK = 158.0   -- m: minimum AGL / aheadClearance below which BFM biases nose upward
 local BFM_SOFT_AREA_R = 840.0    -- m: soft inward combat-area bias inside BFM
 local BFM_SOFT_CEILING = 740.0   -- m AGL: softly bias vertical dogfights down without exiting BFM
@@ -892,6 +896,7 @@ local function airInReach(position, p, minAgl)
 end
 
 function attackTarget(bot, f, p, heading)
+    local prevAirChaseStart = f.airChaseStart
     if f.target then
         local entry = nil
         if f.targetAir then
@@ -979,6 +984,14 @@ function attackTarget(bot, f, p, heading)
             end
         end
     end
+    if best and best.air and prevAirChaseStart and Clock.now - prevAirChaseStart >= AIR_CHASE_MAX_TIME then
+        f.target, f.targetAir, f.targetGround, f.diving, f.runKind, f.prevAlong = nil, nil, nil, false, nil, nil
+        f.airChaseStart = nil
+        f.extendUntil = Clock.now + EXTEND_TIME
+        f.airChaseCooldownUntil = Clock.now + EXTEND_TIME + AIR_CHASE_COOLDOWN
+        Stats.Add("planeAirChaseCaps")
+        return nil
+    end
     if best and best.id ~= f.target then
         f.prevAlong = nil
         Stats.Add(best.air and "planeAirTargets" or best.ground and "planeArmourTargets" or "planeGroundTargets")
@@ -992,7 +1005,7 @@ function attackTarget(bot, f, p, heading)
         f.pickOff = math.abs(wrapPi(math.atan2(best.position.x - p.x, best.position.z - p.z) - heading))
     end
     f.target, f.targetAir, f.targetGround = best and best.id, best and best.vehicle, best and best.ground
-    f.airChaseStart = (best and best.air) and (f.airChaseStart or Clock.now) or nil
+    f.airChaseStart = (best and best.air) and (prevAirChaseStart or Clock.now) or nil
     return best
 end
 
@@ -1194,8 +1207,10 @@ local function findAirThreat(bot, f, p, fwd, minAgl)
     end
     local bestEntry = nil
     for i = 1, count do
-        if not bestEntry and heightOverGround(threatCandidates[i].position, true) > minAgl then
-            bestEntry = threatCandidates[i]
+        local cand = threatCandidates[i]
+        local floorAgl = cand.id == f.target and (minAgl * 0.60) or minAgl
+        if not bestEntry and heightOverGround(cand.position, true) > floorAgl then
+            bestEntry = cand
         end
         threatCandidates[i] = nil
         threatDists[i] = nil
@@ -1552,9 +1567,17 @@ local function applyAirBfmControls(f, t, a, agl, rollRate, noseUpRate, l, move, 
         -- Large-angle 3D lift-vector roll and turn pull (pitch damping fades out above 0.45 rad).
         -- Stay upright for shallow nose-down angles or below hard deck so small pitch corrections never flip inverted.
         f.pitchI, f.yawI = 0.0, 0.0
-        local allowInvert = minClear >= BFM_ANTI_INVERT_AGL and ata > 0.55 and bUp < -0.35
-        local rollUp = allowInvert and bUp or math.max(bUp, 0.15)
+        local allowInvert = minClear >= BFM_ANTI_INVERT_AGL and ata > BFM_INVERT_MIN_ATA and desY < BFM_INVERT_MAX_DESY
+        local rollUp = allowInvert and bUp or math.max(bUp, BFM_UPRIGHT_MIN_BUP)
         local lvRollErr = math.atan2(bRight, rollUp)
+        if not allowInvert and skyNorm > 0.08 then
+            local targetBank = a.roll + lvRollErr
+            if targetBank > BFM_UPRIGHT_MAX_BANK then
+                lvRollErr = BFM_UPRIGHT_MAX_BANK - a.roll
+            elseif targetBank < -BFM_UPRIGHT_MAX_BANK then
+                lvRollErr = -BFM_UPRIGHT_MAX_BANK - a.roll
+            end
+        end
         rollCmd = math.clamp(lvRollErr * BFM_ROLL_KP_LV - rollRate * BFM_ROLL_KD_LV, -1.0, 1.0)
         -- Allow turn pull once lift vector is within ~68 deg of target plane.
         local align = math.clamp(math.cos(lvRollErr) * 1.25, 0.0, 1.0)
@@ -1761,6 +1784,7 @@ function Flying.Update(bot, deltaTime)
     local bombDetaching = f.press ~= nil and Clock.now < (f.press.untilT - BOMB_FIRE + 0.15)
     local wantHeading = (not bombDetaching and away > ORBIT_RADIUS) and math.atan2(dx, dz) or a.heading
     local attackPitch = bombDetaching and (f.bombReleasePitch or math.clamp(a.pitch, -0.15, 0.05)) or nil
+    local wasBombLining = f.bombLining
     bot.action.fire = false
     f.bombLining = false
     -- Just hit by an enemy plane: break toward it (the turn that takes it off this plane's tail) for EVADE_TIME s, the
@@ -1797,7 +1821,7 @@ function Flying.Update(bot, deltaTime)
     if not evading and l.pitch and l.roll and not f.pullingUp and agl > EVADE_MIN_AGL then
         local newHit = f.planeHitAt ~= nil and f.planeHitAt ~= f.threatHitSeen
         local scanDue = not f.threatCheckAt or Clock.now - f.threatCheckAt >= BFM_THREAT_PERIOD
-        local onAttackRun = f.diving or f.bombLining or bombDetaching or f.press ~= nil
+        local onAttackRun = f.diving or wasBombLining or bombDetaching or f.press ~= nil
             or f.targetGround ~= nil or (f.target ~= nil and not f.targetAir)
         local allowScan = scanDue and not onAttackRun
             and Clock.now >= (f.extendUntil or 0)
@@ -1809,10 +1833,11 @@ function Flying.Update(bot, deltaTime)
             if newHit then
                 f.threatHitSeen = f.planeHitAt
             end
-            local threat = allowScan and findAirThreat(bot, f, p, t.forward, AIR_TARGET_AGL * 0.60) or nil
+            local threat = allowScan and findAirThreat(bot, f, p, t.forward, AIR_TARGET_AGL) or nil
             if not threat and f.planeHitAt and Clock.now - f.planeHitAt < BFM_DEF_HOLD and f.planeHitBy and f.planeHitBy.isValid then
                 local hitThreat = airEntry(f.planeHitBy, bot.player.teamId)
-                if hitThreat and airInReach(hitThreat.position, p, AIR_TARGET_AGL * 0.60) then
+                local hitFloor = hitThreat and hitThreat.id == f.target and (AIR_TARGET_AGL * 0.60) or AIR_TARGET_AGL
+                if hitThreat and airInReach(hitThreat.position, p, hitFloor) then
                     threat = hitThreat
                 end
             end
@@ -1825,8 +1850,6 @@ function Flying.Update(bot, deltaTime)
                 f.prevAlong = nil
                 f.extendUntil = 0
                 f.airChaseStart = f.airChaseStart or Clock.now
-                f.revengeId = threat.vehicle.uniqueId
-                f.revengeUntil = Clock.now + REVENGE_TIME
                 cancelPress(bot, f)
                 bombDetaching = false
                 attackPitch = nil
