@@ -1128,6 +1128,8 @@ function Steering.Reset(bot)
         water.exitTime = 0.0
         water.exitStartDist = 0.0
         water.exitJumps = 0
+        water.exitJumpAt = 0.0
+        water.exitWetAt = nil
         water.exitSearch = 0.0
         water.badExits = nil
         water.badExitIdx = 0
@@ -1135,6 +1137,9 @@ function Steering.Reset(bot)
         water.dryGoal = nil
         water.crossing = false
         water.crossingGoal = nil
+        water.crossingWetAt = nil
+        water.crossingSurfaceY = nil
+        water.missedShoreGoal = nil
         water.crossingBest = math.huge
         water.crossingProgressAt = 0.0
         water.crossingCooldownUntil = 0.0
