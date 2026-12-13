@@ -1164,6 +1164,7 @@ function Steering.Reset(bot)
         water.crossingBest = math.huge
         water.crossingProgressAt = 0.0
         water.crossingCooldownUntil = 0.0
+        water.oobCrossingUntil = 0.0
     else
         state.water = Water.NewState()
     end

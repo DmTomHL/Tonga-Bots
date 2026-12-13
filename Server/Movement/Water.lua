@@ -37,7 +37,7 @@ local EXIT_MIN_TIME = 8.0 -- s to try a nearby ledge
 local EXIT_CLIMB_TIME = 4.0 -- s allowed to climb after the swim
 local EXIT_PROBE_HEIGHTS = { 0.5, 1.2 } -- m above ledge
 local EXIT_SWIM_SPEED = 1.4          -- m/s conservative swim speed for distance-scaled exit timeout
-local EXIT_MESH_RADIUS = 2.5 -- m horizontal tolerance for a local bank
+local EXIT_MESH_RADIUS = 4.5 -- m horizontal tolerance for a local bank (accepts quay steps off street mesh, rejects reefs)
 local EXIT_STEEP_RISE = 1.35 -- m above the feet, prefer lower ramps in the same search
 local EXIT_WET_TOLERANCE = 0.10 -- m below the ledge when the water still covers the feet
 local EXIT_SETTLE_TIME = 0.60 -- s to confirm a wet landing or bridge a brief gap in depth readings
@@ -497,7 +497,7 @@ function Water.NewState()
         exitGoal = nil, exitFrom = nil, landings = nil, landingGoal = nil,
         interruptedGoal = nil, interruptedUntil = 0.0,
         crossing = false, crossingGoal = nil, missedShoreGoal = nil, crossingWetAt = nil, crossingSurfaceY = nil,
-        crossingBest = math.huge, crossingProgressAt = 0.0, crossingCooldownUntil = 0.0 }
+        crossingBest = math.huge, crossingProgressAt = 0.0, crossingCooldownUntil = 0.0, oobCrossingUntil = 0.0 }
 end
 
 local function clearExit(water)
@@ -743,6 +743,7 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
     end
     if oob and inWater then
         water.crossingCooldownUntil = Clock.now + CROSSING_COOLDOWN
+        water.oobCrossingUntil = Clock.now + CROSSING_COOLDOWN
         Water.CancelCrossing(water)
     elseif water.crossing or (water.interruptedGoal and dest) then
         -- Check progress on the handoff tick too, even if control alternates every frame.
@@ -753,9 +754,8 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
             water.crossingCooldownUntil = Clock.now + CROSSING_COOLDOWN
             Water.CancelCrossing(water)
         elseif not dest then
-            -- Direct control owns this tick. Only the progress deadline can carry across the handoff.
+            -- Direct control owns this tick. Keep an active climb-out exit so combat does not drop a ledge mid-climb.
             clearCrossing(water, true)
-            clearExit(water)
         elseif changed or cDist < CROSSING_ARRIVAL or submergedGoal(cGoal)
             or (dest ~= cGoal and (submergedGoal(dest) or (team and Game:IsOutsideCombatArea(dest, team)))) then
             Water.CancelCrossing(water)

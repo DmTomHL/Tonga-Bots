@@ -1108,7 +1108,7 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         end
         -- An empty path can aim straight back across the border, even after the swim crossing was cancelled.
         local cutAt = nav.areaCutTimer > 0 and nav.areaCutAt
-        if not cutAt and wetMove and bot.bounds and Clock.now < (bot.steer.water.crossingCooldownUntil or 0) then
+        if not cutAt and wetMove and bot.bounds and Clock.now < (bot.steer.water.oobCrossingUntil or 0) then
             cutAt = bot.bounds.outsideAt
         end
         if cutAt and team ~= nil and not Game:IsOutsideCombatArea(feet, team) then
@@ -1130,9 +1130,17 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
                             return
                         end
                     end
-                    -- Both steps leave the area. Keep swim rescue and separation from moving the swimmer this tick.
+                    -- Both steps leave the area. Let swimmers still search for and follow an in-bounds bank exit;
+                    -- only hold and suppress separation when no in-bounds exit or trail backtrack is available.
                     if wetMove or (not waiting and Water.InWater(feet.x, feet.y, feet.z)) then
-                        bot.steer.moveDecision = "boundaryHold"
+                        bot.steer.steerGoalY = feet.y
+                        Steering.Steer(bot, transform, feet, deltaTime, false, false, nil)
+                        if not bot.steer.water.exit and bot.steer.backtrackTimer <= 0 then
+                            bot.steer.moveDecision = "boundaryHold"
+                            Steering.Hold(bot)
+                        end
+                        nav.areaBypassWanted = true
+                        return
                     end
                     Steering.Hold(bot)
                     nav.areaBypassWanted = true
