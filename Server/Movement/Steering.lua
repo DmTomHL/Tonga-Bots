@@ -1124,6 +1124,12 @@ function Steering.Reset(bot)
         water.lastSwimAt = -1e9
         water.lastDryY = nil
         water.exit = nil
+        water.exitGoal = nil
+        water.exitFrom = nil
+        water.landings = nil
+        water.landingGoal = nil
+        water.interruptedGoal = nil
+        water.interruptedUntil = 0.0
         water.exitSurfaceY = nil
         water.exitTime = 0.0
         water.exitStartDist = 0.0

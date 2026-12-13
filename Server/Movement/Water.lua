@@ -30,6 +30,7 @@ local CROSSING_MIN_PROGRESS = 4.0    -- m required progress toward destination t
 local CROSSING_COOLDOWN = 15.0       -- s before retrying an aborted crossing
 local CROSSING_GOAL_CHANGE = 8.0     -- m destination shift that invalidates an active crossing and its exit
 local CROSSING_ARRIVAL = 6.0 -- m from destination to switch back to a local climb
+local CROSSING_HANDOFF = 1.0 -- s to retain the stall deadline across short interruptions
 local SWIM_GRACE = 5.0 -- s to keep trying a ledge if the swim state drops out
 local EXIT_SEARCH_INTERVAL = 1.0 -- s between exit sweeps, including after crossing cancellation
 local EXIT_MIN_TIME = 8.0 -- s to try a nearby ledge
@@ -45,6 +46,10 @@ local EXIT_JUMP_SETTLE = 0.75 -- s for the last vault to take effect before givi
 local EXIT_RETRY = 15.0 -- s before trying a failed ledge again
 local EXIT_WALL_RADIUS = 5.0 -- m along a high bank to avoid retrying the same failed climb
 local EXIT_LOWER_STEP = 0.25 -- m lower than a failed wall to count as a different bank
+local LANDING_TOLERANCE = 2.5 -- m from the selected exit to count a landing on that bank
+local REENTRY_RADIUS = 5.0 -- m around a recently climbed bank after slipping back into the channel
+local EXIT_HEIGHT_BAND = 1.0 -- m vertical separation between distinct banks
+local EXIT_HISTORY_SIZE = 4 -- per swimmer, for each of the failed climb and recent landing histories
 
 -- The ground under the water at (x, z): cell (0.5 m) -> ground y, per level. Water doesn't move.
 local GROUND_CACHE_MAX = 20000
@@ -157,6 +162,10 @@ local function headroom(at, height)
     return ray(at + vector.create(0, 0.3, 0), at + vector.create(0, height, 0)) == nil
 end
 
+local function flatDistance(a, b)
+    return math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2)
+end
+
 local function isBadExit(state, x, landY, z)
     local ring = state.badExits
     if ring then
@@ -165,7 +174,7 @@ local function isBadExit(state, x, landY, z)
             if bad and Clock.now < bad.retryAt then
                 local spot = bad.spot
                 local radius = bad.steep and EXIT_WALL_RADIUS or 2.8
-                if (x - spot.x) ^ 2 + (z - spot.z) ^ 2 < radius ^ 2 and math.abs(landY - spot.y) < 1.0
+                if (x - spot.x) ^ 2 + (z - spot.z) ^ 2 < radius ^ 2 and math.abs(landY - spot.y) < EXIT_HEIGHT_BAND
                     and (not bad.steep or landY > spot.y - EXIT_LOWER_STEP) then
                     return true
                 end
@@ -175,9 +184,22 @@ local function isBadExit(state, x, landY, z)
     return false
 end
 
+local function recentLanding(landings, x, y, z)
+    for i = 1, #landings do
+        local entry = landings[i]
+        local spot = entry.spot
+        if Clock.now < entry.retryAt and math.abs(y - spot.y) < EXIT_HEIGHT_BAND
+            and (x - spot.x) ^ 2 + (z - spot.z) ^ 2 < REENTRY_RADIUS ^ 2 then
+            return true
+        end
+    end
+    return false
+end
+
 local function scanExits(feet, state, gdx, gdz, distances, minForwardDot, team)
     local best, bestScore = nil, math.huge
     local bestSteep = true
+    local landings = state.crossing and state.landings
     for k = 0, 15 do
         if distances == EXIT_DISTANCES then
             blockedExitDirections[k] = false
@@ -186,13 +208,22 @@ local function scanExits(feet, state, gdx, gdz, distances, minForwardDot, team)
         local dx, dz = math.cos(angle), math.sin(angle)
         local forwardDot = dx * gdx + dz * gdz
         if not blockedExitDirections[k] and (not minForwardDot or forwardDot >= minForwardDot) then
+            local skippedY
             for _, distance in ipairs(distances) do
                 local x, z = feet.x + dx * distance, feet.z + dz * distance
                 local hit = ray(vector.create(x, feet.y + 2.5, z), vector.create(x, feet.y - 0.3, z))
+                local previousY = skippedY
+                skippedY = nil
                 if hit and hit.normal.y >= 0.65 then
                     local landY = hit.position.y
                     local rise = landY - feet.y
-                    if rise >= 0.25 and rise <= 1.9 and not Water.InWater(x, landY, z) then
+                    local ledge = rise >= 0.25 and rise <= 1.9 and not Water.InWater(x, landY, z)
+                    if ledge and landings and ((previousY and math.abs(previousY - landY) < EXIT_HEIGHT_BAND)
+                        or recentLanding(landings, x, landY, z)) then
+                        -- Skip the continuous lip, but allow a separate bank after the next gap.
+                        skippedY = landY
+                        Stats.Add("swimRepeatExitSkips")
+                    elseif ledge then
                         local steep = rise > EXIT_STEEP_RISE
                         if isBadExit(state, x, landY, z) then
                             -- The far ring must not pick the top of the same wall behind a failed lip.
@@ -463,25 +494,62 @@ function Water.NewState()
     return { swimming = false, swimTime = 0.0, sampleTimer = 0.0, lastSwimAt = -1e9, lastDryY = nil,
         exit = nil, exitSurfaceY = nil, exitTime = 0.0, exitStartDist = 0.0, exitJumps = 0, exitSearch = 0.0,
         exitJumpAt = 0.0, exitWetAt = nil, badExits = nil, badExitIdx = 0,
+        exitGoal = nil, exitFrom = nil, landings = nil, landingGoal = nil,
+        interruptedGoal = nil, interruptedUntil = 0.0,
         crossing = false, crossingGoal = nil, missedShoreGoal = nil, crossingWetAt = nil, crossingSurfaceY = nil,
         crossingBest = math.huge, crossingProgressAt = 0.0, crossingCooldownUntil = 0.0 }
 end
 
 local function clearExit(water)
     water.exit = nil
+    water.exitFrom = nil
+    water.exitGoal = nil
     water.exitSurfaceY = nil
     water.exitStartDist = 0.0
     water.exitJumpAt = 0.0
     water.exitWetAt = nil
 end
 
-local function clearCrossing(water)
+local function rememberLanding(water)
+    local landings = water.landings or {}
+    local entry = #landings == EXIT_HISTORY_SIZE and table.remove(landings, 1) or {}
+    water.landingGoal = water.landingGoal or water.exitGoal
+    entry.spot = water.exit
+    entry.distance = flatDistance(water.exitFrom, water.landingGoal)
+    entry.retryAt = Clock.now + EXIT_RETRY
+    landings[#landings + 1] = entry
+    water.landings = landings
+end
+
+-- Compare both entries against the same destination even if the current order drifted.
+local function pruneLandings(water, feet)
+    local distance = flatDistance(feet, water.landingGoal)
+    for i = #water.landings, 1, -1 do
+        local entry = water.landings[i]
+        if Clock.now >= entry.retryAt or distance <= entry.distance - CROSSING_MIN_PROGRESS then
+            table.remove(water.landings, i)
+        end
+    end
+    if #water.landings == 0 then
+        water.landings = nil
+        water.landingGoal = nil
+    end
+end
+
+local function clearCrossing(water, interrupted)
+    if interrupted then
+        water.interruptedGoal = water.crossingGoal
+        water.interruptedUntil = Clock.now + CROSSING_HANDOFF
+    else
+        water.interruptedGoal = nil
+        water.interruptedUntil = 0.0
+        water.crossingBest = math.huge
+        water.crossingProgressAt = 0.0
+    end
     water.crossing = false
     water.crossingGoal = nil
     water.crossingWetAt = nil
     water.crossingSurfaceY = nil
-    water.crossingBest = math.huge
-    water.crossingProgressAt = 0.0
 end
 
 -- Drops an active water crossing and any crossing-selected exit when the bot's navigation task is cancelled.
@@ -490,11 +558,14 @@ function Water.CancelCrossing(water)
         return
     end
     water.missedShoreGoal = nil
-    if not water.crossing then
-        return
+    water.landings = nil
+    water.landingGoal = nil
+    water.exitGoal = nil
+    water.exitFrom = nil
+    if water.crossing then
+        clearExit(water)
     end
-    clearCrossing(water)
-    clearExit(water)
+    clearCrossing(water, false)
 end
 
 -- A basement can be a valid walking goal. It cannot be the far shore of a swim.
@@ -509,16 +580,22 @@ local function crossingGoalChanged(previous, goal)
 end
 
 local function startCrossing(bot, water, feet, dest, distance, surface)
+    if water.interruptedGoal then
+        Stats.Add("waterCrossingsResumed")
+    else
+        water.crossingBest = distance
+        water.crossingProgressAt = Clock.now
+        Log.Limited("water crossing", string.format("%s swimming across water from [%.1f, %.1f, %.1f] toward [%.1f, %.1f, %.1f] (%.0f m)",
+            bot.name, feet.x, feet.y, feet.z, dest.x, dest.y, dest.z, distance))
+    end
+    water.interruptedGoal = nil
+    water.interruptedUntil = 0.0
     water.missedShoreGoal = nil
     water.crossing = true
     water.crossingGoal = dest
     water.crossingWetAt = Clock.now
     water.crossingSurfaceY = surface
-    water.crossingBest = distance
-    water.crossingProgressAt = Clock.now
     Stats.Add("waterCrossingsStarted")
-    Log.Limited("water crossing", string.format("%s swimming across water from [%.1f, %.1f, %.1f] toward [%.1f, %.1f, %.1f] (%.0f m)",
-        bot.name, feet.x, feet.y, feet.z, dest.x, dest.y, dest.z, distance))
 end
 
 -- A high step off a reef must not keep a swimmer searching locally once the shore is out of range.
@@ -603,6 +680,19 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
         end
     end
     local wetNow = isSwimming or feetInWater
+    -- A retreat planned on the old bank would otherwise resume on the first dry step.
+    local steer = bot.steer
+    if wetNow and not oob and steer and (steer.backtrackTimer or 0) > 0 and (isSwimming or steer.backtrackWater) then
+        steer.backtrackTimer = 0
+        steer.backtrackTo = nil
+        steer.backtrackWater = false
+        Stats.Add("swimBacktracksCleared")
+    end
+    if water.landings and (oob or Clock.now >= water.landings[#water.landings].retryAt
+        or (dest and crossingGoalChanged(water.landingGoal, dest))) then
+        water.landings = nil
+        water.landingGoal = nil
+    end
     -- A missed surface query can coincide with a missed swim sample. Only an unfinished climb can
     -- use the full grace period. Without an exit, pause steering but keep the original stall timer.
     if water.exit and not water.exitSurfaceY and surface and wetNow then
@@ -619,8 +709,12 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
         and Clock.now - water.crossingWetAt < EXIT_SETTLE_TIME
     local inWater = wetNow or paused or aboveDeepGround
         or (unfinished and (Clock.now - water.lastSwimAt < SWIM_GRACE or recentlyWet))
+    if water.interruptedGoal and (not inWater or Clock.now >= water.interruptedUntil
+        or (dest and crossingGoalChanged(water.interruptedGoal, dest))) then
+        clearCrossing(water, false)
+    end
     if water.crossing and not inWater then
-        clearCrossing(water)
+        clearCrossing(water, false)
         Stats.Add("waterCrossingsDone")
     end
     if not inWater and (not surface or depth < SWIM_DEPTH) then
@@ -629,13 +723,18 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
     if oob and inWater then
         water.crossingCooldownUntil = Clock.now + CROSSING_COOLDOWN
         Water.CancelCrossing(water)
-    elseif water.crossing then
-        local cGoal = water.crossingGoal
+    elseif water.crossing or (water.interruptedGoal and dest) then
+        -- Check progress on the handoff tick too, even if control alternates every frame.
+        local cGoal = water.crossingGoal or water.interruptedGoal
         local changed = crossingGoalChanged(cGoal, dest)
-        local cDist = cGoal and math.sqrt((cGoal.x - feet.x) ^ 2 + (cGoal.z - feet.z) ^ 2) or 0
+        local cDist = cGoal and flatDistance(cGoal, feet) or 0
         if team and cGoal and Game:IsOutsideCombatArea(cGoal, team) then
             water.crossingCooldownUntil = Clock.now + CROSSING_COOLDOWN
             Water.CancelCrossing(water)
+        elseif not dest then
+            -- Direct control owns this tick. Only the progress deadline can carry across the handoff.
+            clearCrossing(water, true)
+            clearExit(water)
         elseif changed or cDist < CROSSING_ARRIVAL or submergedGoal(cGoal)
             or (dest ~= cGoal and (submergedGoal(dest) or (team and Game:IsOutsideCombatArea(dest, team)))) then
             Water.CancelCrossing(water)
@@ -648,17 +747,35 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
             Stats.Add("waterCrossingsAborted")
         end
     end
+    -- Direct steering can pick a bank behind the swimmer. Recheck that choice when a fixed
+    -- navigation goal takes over, without restarting the exit search or interrupting a useful climb.
+    local reconsider = false
+    if not water.crossing and wetNow and dest and water.landings then
+        pruneLandings(water, feet)
+    end
+    if water.exit and not water.crossing and wetNow and (water.exitGoal or dest)
+        and crossingGoalChanged(water.exitGoal, dest) then
+        water.exitGoal = dest
+        water.exitFrom = feet
+        local bank = water.exit
+        reconsider = dest and (flatDistance(bank, dest) >= flatDistance(feet, dest)
+            or (water.landings and recentLanding(water.landings, bank.x, bank.y, bank.z)))
+    end
     local offshoreDistance
-    if not water.crossing and wetNow and dest and not water.exit and not oob
+    if not water.crossing and wetNow and dest and (not water.exit or reconsider) and not oob
         and Clock.now >= water.crossingCooldownUntil and not submergedGoal(dest)
         and (not team or not Game:IsOutsideCombatArea(dest, team)) then
         -- Gentle beaches allow wading in. A high last dry step indicates a sheer canal quay.
-        local distToDest = math.sqrt((dest.x - feet.x) ^ 2 + (dest.z - feet.z) ^ 2)
+        local distToDest = flatDistance(feet, dest)
         local gentleEntry = water.lastDryY == nil or (surface and water.lastDryY - surface <= CROSSING_MAX_ENTRY_DROP)
         if distToDest >= CROSSING_MIN_GOAL_DIST and pathNeedsCrossing(nav, goal, dest, surface) then
             if gentleEntry then
+                if reconsider then
+                    clearExit(water)
+                    Stats.Add("swimExitsRedirected")
+                end
                 startCrossing(bot, water, feet, dest, distToDest, surface)
-            elseif feetInWater and distToDest > EXIT_SEARCH_RADIUS then
+            elseif not water.exit and feetInWater and distToDest > EXIT_SEARCH_RADIUS then
                 offshoreDistance = distToDest
             end
         end
@@ -675,7 +792,7 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
     end
     if exit then
         water.exitTime += deltaTime
-        local flatToExit = math.sqrt((exit.x - feet.x) ^ 2 + (exit.z - feet.z) ^ 2)
+        local flatToExit = flatDistance(exit, feet)
         -- A wave can lift the feet almost level with the bank while the soldier briefly stops swimming.
         local onExitLedge = not isSwimming and flatToExit <= 1.2 and feet.y >= exit.y - EXIT_WET_TOLERANCE
         if wetNow and not onExitLedge then
@@ -687,9 +804,13 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
         local failedClimb = steep and flatToExit < 2.0 and water.exitJumps >= EXIT_STEEP_JUMPS
             and Clock.now - water.exitJumpAt >= EXIT_JUMP_SETTLE
         if climbedOut then
+            if not oob and flatToExit <= LANDING_TOLERANCE and water.exitFrom
+                and not crossingGoalChanged(water.exitGoal, dest) then
+                rememberLanding(water)
+            end
             clearExit(water)
             if water.crossing then
-                clearCrossing(water)
+                clearCrossing(water, false)
                 Stats.Add("waterCrossingsDone")
             end
             if not feetInWater then
@@ -708,7 +829,7 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
                 bot.nav.stuck = true
             else
                 water.badExits = water.badExits or {}
-                local bidx = ((water.badExitIdx or 0) % 4) + 1
+                local bidx = ((water.badExitIdx or 0) % EXIT_HISTORY_SIZE) + 1
                 local bad = water.badExits[bidx] or {}
                 bad.spot = exit
                 bad.steep = steep
@@ -764,8 +885,10 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
         return nil
     end
     water.missedShoreGoal = nil
-    local exitDist = math.sqrt((exit.x - feet.x) ^ 2 + (exit.z - feet.z) ^ 2)
+    local exitDist = flatDistance(exit, feet)
     water.exit, water.exitTime, water.exitStartDist, water.exitJumps = exit, 0.0, exitDist, 0
+    water.exitGoal = dest
+    water.exitFrom = feet
     water.exitSurfaceY = surface
     water.exitWetAt = Clock.now
     Stats.Add("swimExitsFound")
