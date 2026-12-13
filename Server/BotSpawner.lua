@@ -922,6 +922,29 @@ local function pickFrontlineFlag(safeFlags, targets)
     return ranked[1].flag, ranked[2] and ranked[2].flag or nil
 end
 
+-- Returns the distance to the closest valid non-refused squad beacon (or math.huge if none exists).
+local function bestSquadBeaconDistance(player, teamId, targets, ashoreHqs)
+    if player.squadId == 0 or #targets == 0 then
+        return math.huge
+    end
+    local best = math.huge
+    for _, beacon in ipairs(Vehicles.Beacons()) do
+        local creator = beacon.creator
+        local left = beacon.entity and beacon.entity.isValid and beacon.entity.mobileSpawnsLeft
+        local pos = beacon.position
+        if creator and creator.isValid and creator.teamId == teamId and creator.squadId == player.squadId
+            and left and left ~= 0 and Clock.now >= (refusedBeacons[beacon.id] or 0)
+            and pos and not Game:IsOutsideCombatArea(pos, teamId)
+            and (not ashoreHqs or ashore(pos, ashoreHqs)) then
+            local d = frontlineDistance(pos, targets)
+            if d < best then
+                best = d
+            end
+        end
+    end
+    return best
+end
+
 -- Tries the frontmost valid squad spawn beacon; returns (spawned, where, attempted).
 -- When `priorityOnly` is true, only beacons within FRONTLINE_BEACON_MAX_DIST of an active objective (or ashore on
 -- ship-borne maps) are considered so rear beacons do not override normal deploys.
@@ -1082,7 +1105,8 @@ local function spawnTransform(bot)
             if result == 0 then
                 bot.shipBorneAt = nil
                 Stats.Add("spawnsInPlaneSeat")
-                return nil, "a gunner seat of a squadmate's plane", true, nil, personalTargets
+                return nil, "a gunner seat of a squadmate's plane", true,
+                    hasOrderTarget and { orderTarget = true } or nil, personalTargets
             end
             Stats.Add("planeSeatSpawnRefused")
             Flying.GunnerSeatRefused(plane)
@@ -1095,6 +1119,27 @@ local function spawnTransform(bot)
             return nil, where, true, nil, personalTargets
         end
     end
+    -- Under frontline pressure or a human squad order, compare any distant (> 180 m) squad beacon against living
+    -- squadmates: prefer squadmates closer than the beacon first, then try the beacon, then fall back to farther mates.
+    local distantBeaconDist = (squadSpawn and not shipBorne and (pressure > 0 or hasOrderTarget)
+        and not beaconTried and player.squadId ~= 0)
+        and bestSquadBeaconDistance(player, teamId, personalTargets, nil)
+        or math.huge
+    if squadSpawn and not shipBorne and distantBeaconDist < math.huge then
+        local transform, mate = besideTeammate(player, true, nil, nil, personalTargets, distantBeaconDist, nil,
+            triedMates, probeBudget)
+        if transform then
+            bot.shipBorneAt = nil
+            Stats.Add("spawnsOnSquadmate")
+            return transform, "beside squadmate " .. tostring(mate), false,
+                hasOrderTarget and { orderTarget = true } or nil, personalTargets
+        end
+        local ok, where, tried = trySquadBeacon(bot, teamId, personalTargets, nil, false)
+        beaconTried = beaconTried or tried
+        if ok then
+            return nil, where, true, hasOrderTarget and { orderTarget = true } or nil, personalTargets
+        end
+    end
     if squadSpawn and not shipBorne then
         local transform, mate = besideTeammate(player, true, nil, nil, personalTargets, nil, nil, triedMates, probeBudget)
         if transform then
@@ -1104,7 +1149,6 @@ local function spawnTransform(bot)
                 hasOrderTarget and { orderTarget = true } or nil, personalTargets
         end
     end
-    -- Under frontline pressure or a human squad order, rear beacons (> 180 m from target) only act as a fallback after squadmates.
     if squadSpawn and (pressure > 0 or hasOrderTarget) and not beaconTried and player.squadId ~= 0 then
         local ok, where = trySquadBeacon(bot, teamId, personalTargets, shipBorne and hqs or nil, false)
         if ok then
@@ -1161,14 +1205,15 @@ local function spawnTransform(bot)
             end
         elseif sectorMode and hasHostile and not breakthroughDefender and pressure > 0 and (squadSpawn or shipBorne)
             and math.random() < FRONTLINE_REINFORCE_CHANCE * pressure then
+            -- Keep cross-squad sector reinforcement gated on team frontline targets (never triggered around a calm ordered back-flag).
             local ashoreReq = shipBorne and hqs or nil
-            local transform, mate = besideTeammate(player, false, nil, ashoreReq, personalTargets,
+            local transform, mate = besideTeammate(player, false, nil, ashoreReq, targets,
                 FRONTLINE_REINFORCE_MAX_DIST, TEAMMATE_ENEMY_CLEARANCE, triedMates, probeBudget)
             if transform then
                 bot.shipBorneAt = nil
                 Stats.Add("spawnsOnTeammate")
                 return transform, "beside frontline teammate " .. tostring(mate), false,
-                    { ashoreOnly = ashoreReq, enemyClearance = TEAMMATE_ENEMY_CLEARANCE, targets = personalTargets,
+                    { ashoreOnly = ashoreReq, enemyClearance = TEAMMATE_ENEMY_CLEARANCE, targets = targets,
                         maxFrontDist = FRONTLINE_REINFORCE_MAX_DIST, pathStat = "frontlineReinforceSpawns",
                         orderTarget = hasOrderTarget }, personalTargets
             end
@@ -1182,7 +1227,19 @@ local function spawnTransform(bot)
     end
     if #points > 0 then
         -- (The danger check here too, or this rotation spawns bots on the flags it kept them off.)
-        local result = nativeSpawn(player, teamSpawn and points or notUnderFire(points, teamId))
+        local safePoints = teamSpawn and points or notUnderFire(points, teamId)
+        local result = 4
+        if not teamSpawn and orderedFlag and orderedFlag.key ~= nil then
+            for i = 1, #safePoints do
+                if safePoints[i].uniqueId == orderedFlag.key then
+                    result = nativeSpawn(player, { safePoints[i] })
+                    break
+                end
+            end
+        end
+        if result ~= 0 then
+            result = nativeSpawn(player, safePoints)
+        end
         if result == 0 then
             if shipBorne then
                 local boatV, boatSeat = Driving.PickSpawnBoat(teamId)
