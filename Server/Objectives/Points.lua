@@ -84,7 +84,7 @@ end
 -- Sector modes between sectors: the next sector's flags are Enabled but not yet capturable for a while. The flags
 -- switched on last (within 10 s of the newest) are where both sides go meanwhile.
 function Points.IsStaging(p)
-    if not GameMode.HasSectors() or GameMode.HasPlantObjectives() or not p.enabled or Points.IsBase(p) then
+    if not GameMode.HasSectors() or GameMode.HasPlantObjectives() or not p.enabled or Points.IsBase(p) or not p.hasLabel then
         return false
     end
     local newest = 0
@@ -92,7 +92,7 @@ function Points.IsStaging(p)
         if Points.IsCapturable(other) and not Points.IsBase(other) then
             return false
         end
-        if other.enabled and not Points.IsBase(other) then
+        if other.enabled and not Points.IsBase(other) and other.hasLabel then
             newest = math.max(newest, enabledAt[other.key] or 0)
         end
     end
@@ -149,10 +149,10 @@ local function track(points)
         end
         -- A "base" the game makes capturable is a real flag: Breakthrough's defenders own and hold every flag from the
         -- start, like an HQ, until its sector opens. Conquest's HQ bases never get CaptureEnabled.
-        -- Likewise, a previously disabled point that switches on in a sector mode is the next sector's staging flag
-        -- (not an HQ base); clearing it here keeps Points.IsStaging pointed at the next sector instead of fallen flags.
+        -- Likewise, a previously disabled labelled flag that switches on in a sector mode is the next sector's staging
+        -- flag (not an HQ base); unnamed points (empty name and flagId) that switch on are sector HQ spawn bases.
         local capturable = Points.IsCapturable(p)
-        local stagingSectorFlag = sectors and p.enabled and wasDisabled[p.key]
+        local stagingSectorFlag = sectors and p.enabled and wasDisabled[p.key] and p.hasLabel
             and (GameMode.Current() ~= "Breakthrough" or defenderTeam == 0 or p.team == defenderTeam)
         if bases[p.key] and (capturable or stagingSectorFlag) then
             bases[p.key] = nil
@@ -205,8 +205,11 @@ local function refresh()
             local position = transform.trans
             -- The game's flag name, else its flag id (some maps' names read empty), for the log lines.
             local name = point.name
-            if type(name) ~= "string" or name == "" then
-                name = "flag#" .. tostring(point.flagId)
+            local hasName = type(name) == "string" and name ~= ""
+            local flagId = point.flagId
+            local hasFlagId = flagId ~= nil and tostring(flagId) ~= ""
+            if not hasName then
+                name = "flag#" .. tostring(flagId or "")
             end
             -- Identity across refreshes: the entity's id (handles are new each time; name and place aren't unique).
             local key = point.uniqueId
@@ -221,6 +224,7 @@ local function refresh()
             local p = {
                 key = key,
                 name = name,
+                hasLabel = hasName or hasFlagId,
                 position = position,
                 radius = point.radius,
                 team = point.team or 0,
