@@ -1106,22 +1106,26 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         if followDoorExit(bot, nav, transform, feet, deltaTime) then
             return
         end
-        -- After an area cut reduced the path to 0 waypoints, do not sprint blindly across the OOB line toward the goal
-        -- (caused repeated out-of-bounds ping-pong and Deserter deaths on concave Airborne boundaries).
-        if (nav.areaCutTimer or 0) > 0 and nav.areaCutAt ~= nil and team ~= nil and not Game:IsOutsideCombatArea(feet, team) then
+        -- An empty path can aim straight back across the border, even after the swim crossing was cancelled.
+        local cutAt = nav.areaCutTimer > 0 and nav.areaCutAt
+        if not cutAt and wetMove and bot.bounds and Clock.now < (bot.steer.water.crossingCooldownUntil or 0) then
+            cutAt = bot.bounds.outsideAt
+        end
+        if cutAt and team ~= nil and not Game:IsOutsideCombatArea(feet, team) then
             local gdx, gdz = goal.x - feet.x, goal.z - feet.z
             local gd = math.sqrt(gdx * gdx + gdz * gdz)
             if gd > 0.5 then
                 local stepAhead = vector.create(feet.x + gdx / gd * AREA_CUT_STEP_AHEAD, feet.y, feet.z + gdz / gd * AREA_CUT_STEP_AHEAD)
                 if Game:IsOutsideCombatArea(stepAhead, team) then
                     Stats.Add("navAreaCutNoSprint")
-                    local ax, az = feet.x - nav.areaCutAt.x, feet.z - nav.areaCutAt.z
+                    nav.areaCutAt = cutAt
+                    local ax, az = feet.x - cutAt.x, feet.z - cutAt.z
                     local ad = math.sqrt(ax * ax + az * az)
                     if ad > 0.2 then
                         local safeBack = vector.create(feet.x + ax / ad * AREA_CUT_BACK_STEP, feet.y, feet.z + az / ad * AREA_CUT_BACK_STEP)
                         if not Game:IsOutsideCombatArea(safeBack, team) then
                             bot.steer.steerGoalY = feet.y
-                            Steering.Steer(bot, transform, safeBack, deltaTime, false, false)
+                            Steering.Steer(bot, transform, safeBack, deltaTime, false, false, nil)
                             nav.areaBypassWanted = true
                             return
                         end
