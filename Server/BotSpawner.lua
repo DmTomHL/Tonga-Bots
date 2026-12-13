@@ -5,6 +5,7 @@ local Config = require('../Shared/Config')
 local Log = require('Log')
 local Stats = require('Stats')
 local GameMode = require('Objectives/GameMode')
+local Points = require('Objectives/Points')
 local Sectors = require('Objectives/Sectors')
 local Mcoms = require('Objectives/Mcoms')
 local Airborne = require('Objectives/Airborne')
@@ -52,16 +53,121 @@ local function hqAfloat(teamId, points)
     return shipBorneCache[key]
 end
 
--- Flat distance from `position` to the nearest live Rush objective (its arming or defusing interaction enabled:
--- armable or armed), or math.huge when none is live.
-local function liveMcomDistance(position)
+-- Frontline pressure spawning parameters.
+local FRONTLINE_RADIUS = 100.0 -- m: radius around active objectives that counts as frontline presence
+local FRONTLINE_SATURATION_PER_OBJ = 6 -- allies per active frontline objective before deficit reaches zero
+local FRONTLINE_SATURATION_CAP = 16 -- max saturation divisor on large multi-flag maps
+local FRONTLINE_CONTESTED_BONUS = 0.35 -- pressure added when an active objective is contested, armed, or recently lost
+local FRONTLINE_SECTOR_BONUS = 0.35 -- pressure added in sector modes while hostile objectives remain
+local FRONTLINE_SQUAD_CHANCE_MAX = 0.85 -- max squad-spawn probability under full frontline pressure
+local FRONTLINE_REINFORCE_CHANCE = 0.65 -- max probability to reinforce a safe frontline teammate in sector modes with no spawn flags
+local FRONTLINE_REINFORCE_MAX_DIST = 120.0 -- m: max distance from an active objective for non-squad frontline reinforcement
+local FRONTLINE_BEACON_MAX_DIST = 180.0 -- m: max distance from an active objective for priority squad-beacon deploy
+local FRONTLINE_MATE_SPREAD = 25.0 -- m: distance band for choosing randomly among the two frontmost teammate candidates
+local FRONTLINE_FLAG_SPREAD = 45.0 -- m: distance band for choosing randomly among the two frontmost safe flags
+local TEAMMATE_ENEMY_CLEARANCE = 20.0 -- m: min horizontal distance from living enemies for non-squad teammate spawns
+local MAX_MATE_TRIES = 3 -- max teammate candidates probed for a clear ground spot before falling back
+
+local function flatDist(a, b)
+    local dx = a.x - b.x
+    local dz = a.z - b.z
+    return math.sqrt(dx * dx + dz * dz)
+end
+
+local function compareByDistance(a, b)
+    return a.distance < b.distance
+end
+
+local function frontlineDistance(position, targets)
     local best = math.huge
-    for _, m in ipairs(Mcoms.List()) do
-        if m.enabled then
-            best = math.min(best, math.sqrt((m.position.x - position.x) ^ 2 + (m.position.z - position.z) ^ 2))
+    for i = 1, #targets do
+        local d = flatDist(position, targets[i].position)
+        if d < best then
+            best = d
         end
     end
     return best
+end
+
+-- Active frontline objectives for `teamId`: live MCOMs in plant modes, else capturable/staging non-base flags
+-- (hostile or threatened flags first, falling back to all active flags when everything is safely held).
+local function frontlineTargets(teamId)
+    local targets = {}
+    local hasUrgent = false
+    local hasHostile = false
+    if GameMode.HasPlantObjectives() then
+        for _, m in ipairs(Mcoms.List()) do
+            if m.enabled and not m.destroyed and m.position then
+                local armed = Mcoms.IsArmed(m, teamId)
+                local hostile = m.ownerTeam ~= teamId
+                hasUrgent = hasUrgent or armed
+                hasHostile = hasHostile or hostile
+                table.insert(targets, { position = m.position })
+            end
+        end
+        return targets, hasUrgent, hasHostile
+    end
+    local allActive = {}
+    for _, p in ipairs(Points.List()) do
+        if p.position and not Points.IsBase(p) and (Points.IsCapturable(p) or Points.IsStaging(p)) then
+            local entry = { position = p.position }
+            table.insert(allActive, entry)
+            local secured = Points.Secured(p, teamId)
+            local threatened = Points.Threatened(p, teamId)
+            if not secured or threatened then
+                hasHostile = hasHostile or not secured
+                hasUrgent = hasUrgent or p.contested or threatened or Points.RecentlyLost(p, teamId)
+                table.insert(targets, entry)
+            end
+        end
+    end
+    if #targets > 0 then
+        return targets, hasUrgent, hasHostile
+    end
+    return allActive, hasUrgent, hasHostile
+end
+
+-- Frontline pressure in [0, 1]: rises when active hostile/contested objectives lack nearby friendly presence,
+-- or during sector-mode pushes, biasing respawns toward the active battlefield without overriding Config.SquadSpawnChance == 0.
+local function frontlinePressure(teamId, targets, hasUrgent, hasHostile, sectorMode)
+    if #targets == 0 or (not hasHostile and not hasUrgent) then
+        return 0.0
+    end
+    local r2 = FRONTLINE_RADIUS * FRONTLINE_RADIUS
+    local nearFront = 0
+    for _, entry in ipairs(Perception.Alive()) do
+        if entry.team == teamId and entry.position then
+            local ep = entry.position
+            for i = 1, #targets do
+                local tp = targets[i].position
+                local dx = ep.x - tp.x
+                local dz = ep.z - tp.z
+                if dx * dx + dz * dz <= r2 then
+                    nearFront += 1
+                    break
+                end
+            end
+        end
+    end
+    local saturation = math.min(FRONTLINE_SATURATION_CAP, FRONTLINE_SATURATION_PER_OBJ * #targets)
+    local deficit = math.clamp(1.0 - nearFront / saturation, 0.0, 1.0)
+    local bonus = (hasUrgent and FRONTLINE_CONTESTED_BONUS or 0.0)
+        + ((sectorMode and hasHostile) and FRONTLINE_SECTOR_BONUS or 0.0)
+    return math.clamp(deficit + bonus, 0.0, 1.0)
+end
+
+local function hasNearbyEnemy(position, teamId, minDist)
+    local r2 = minDist * minDist
+    for _, entry in ipairs(Perception.Alive()) do
+        if entry.team ~= teamId and entry.position then
+            local dx = entry.position.x - position.x
+            local dz = entry.position.z - position.z
+            if dx * dx + dz * dz < r2 then
+                return true
+            end
+        end
+    end
+    return false
 end
 
 local BotSpawner = {}
@@ -529,7 +635,9 @@ local function nativeSpawn(player, points)
 end
 
 -- Beside a teammate: a squadmate (squadOnly), or anyone on the team. nil when there is none or no spot.
-local function besideTeammate(player, squadOnly, atArmed, ashoreOnly)
+-- When `targets` is non-empty, prefers candidates closest to the active frontline and probes up to MAX_MATE_TRIES
+-- candidates before giving up. Non-squad callers can pass `maxFrontDist` and `enemyClearance` for safe frontline reinforcement.
+local function besideTeammate(player, squadOnly, atArmed, ashoreOnly, targets, maxFrontDist, enemyClearance)
     if squadOnly and player.squadId == 0 then
         return nil -- no squad
     end
@@ -546,7 +654,11 @@ local function besideTeammate(player, squadOnly, atArmed, ashoreOnly)
                 -- Skip teammates outside the combat area (prevents instant deserter spawns).
             elseif Perception.InCombat(mate.id) then
                 Stats.Add("squadSpawnSkippedInCombat")
-            elseif not ashoreOnly or ashore(at, ashoreOnly) then
+            elseif ashoreOnly and not ashore(at, ashoreOnly) then
+                -- Skip teammates still on ship decks when deploying ashore.
+            elseif enemyClearance and hasNearbyEnemy(at, player.teamId, enemyClearance) then
+                -- Keep non-squad frontline reinforcements clear of immediate enemy contact.
+            else
                 table.insert(mates, mate)
             end
         end
@@ -567,6 +679,7 @@ local function besideTeammate(player, squadOnly, atArmed, ashoreOnly)
     end
     -- atArmed (Rush, an own armed MCOM): the living squadmate nearest one of the team's own armed MCOMs (within 80 m of it),
     -- as a player deploys on the one at the MCOM the moment it is armed. None that close: nil (the usual spawn).
+    local ordered = {}
     if atArmed then
         local best, bestDistance = nil, math.huge
         for _, mate in ipairs(mates) do
@@ -574,7 +687,7 @@ local function besideTeammate(player, squadOnly, atArmed, ashoreOnly)
             local armed = Mcoms.NearestArmedOwn(player.teamId, at, 80)
                 or (GameMode.IsAirborne() and Airborne.ThreatenedGunNear(at, 80))
                 or (GameMode.IsAirborne() and atArmed == "anyGun" and Airborne.LiveGunNear(at, 80))
-            local d = armed and math.sqrt((armed.position.x - at.x) ^ 2 + (armed.position.z - at.z) ^ 2) or math.huge
+            local d = armed and flatDist(armed.position, at) or math.huge
             if d < bestDistance then
                 best, bestDistance = mate, d
             end
@@ -582,55 +695,76 @@ local function besideTeammate(player, squadOnly, atArmed, ashoreOnly)
         if not best then
             return nil
         end
-        mates = { best }
-    end
-    -- Rush: one of the two teammates nearest a live objective first, as a player would - the HQ is far behind the sector.
-    local first = nil
-    if nearObjective and #mates > 1 then
+        ordered[1] = best
+    elseif targets and #targets > 0 then
         local byDistance = {}
         for _, mate in ipairs(mates) do
-            table.insert(byDistance, { mate = mate, distance = liveMcomDistance(mate.soldier.worldTransform.trans) })
+            local d = frontlineDistance(mate.soldier.worldTransform.trans, targets)
+            if not maxFrontDist or d <= maxFrontDist then
+                table.insert(byDistance, { mate = mate, distance = d })
+            end
         end
-        table.sort(byDistance, function(a, b) return a.distance < b.distance end)
-        if byDistance[1].distance < math.huge then
-            first = byDistance[math.random(math.min(2, #byDistance))].mate
+        if #byDistance == 0 then
+            return nil
+        end
+        table.sort(byDistance, compareByDistance)
+        if nearObjective and #byDistance > 1 and byDistance[1].distance < math.huge then
             Stats.Add("rushSquadSpawnsNearObjective")
         end
+        -- Randomize between the two frontmost candidates when they are close in distance so spawns do not stack on one soldier.
+        if #byDistance >= 2 and byDistance[2].distance <= byDistance[1].distance + FRONTLINE_MATE_SPREAD
+            and math.random(2) == 2 then
+            byDistance[1], byDistance[2] = byDistance[2], byDistance[1]
+        end
+        for i = 1, math.min(MAX_MATE_TRIES, #byDistance) do
+            ordered[i] = byDistance[i].mate
+        end
+    else
+        if maxFrontDist then
+            return nil
+        end
+        for i = 1, math.min(MAX_MATE_TRIES, #mates) do
+            local pick = math.random(i, #mates)
+            mates[i], mates[pick] = mates[pick], mates[i]
+            ordered[i] = mates[i]
+        end
     end
-    -- A spot in rings of 2 / 3 / 4 m round one squadmate: nobody within 1.2 m, a clear line from its chest (else bots
-    -- land behind walls), real ground height via raycast, navmesh within 0.8 m up / 0.6 m across, 1.8 m headroom.
-    local mate = first or mates[math.random(#mates)]
-    local transform = mate.soldier.worldTransform
-    local at = transform.trans
+    -- A spot in rings of 2 / 3 / 4 m round each candidate teammate: nobody within 1.2 m, a clear line from its chest
+    -- (else bots land behind walls), real ground height via raycast, navmesh within 0.8 m up / 0.6 m across, 1.8 m headroom.
     local occupied = {}
     for _, entry in ipairs(PlayerManager:GetSoldierSnapshot()) do
         table.insert(occupied, entry.position)
     end
-    local chest = at + vector.create(0, 1.3, 0)
-    local startAngle = math.random() * 2 * math.pi
-    for ring = 0, 2 do
-        local radius = 2 + ring
-        for i = 0, 7 do
-            local angle = startAngle + 0.785398 * i
-            local x, z = at.x + math.cos(angle) * radius, at.z + math.sin(angle) * radius
-            local crowded = false
-            for _, p in ipairs(occupied) do
-                crowded = crowded or (p.x - x) ^ 2 + (p.z - z) ^ 2 < 1.2 * 1.2
-            end
-            if not crowded then
-                local wall = RaycastManager:RaycastHits(OBSTACLE_FLAGS, chest, vector.create(x, at.y + 1.3, z), SEGMENT_REACH)
-                local groundHit = wall == false
-                    and RaycastManager:Raycast(vector.create(x, at.y + 1.3, z), vector.create(x, at.y - 2.0, z), OBSTACLE_FLAGS, SEGMENT_REACH)
-                    or nil
-                local groundY = groundHit and groundHit.position.y or nil
-                local spot = groundY and NavMesh:Snap(vector.create(x, groundY, z)) or nil
-                if spot and math.abs(spot.y - at.y) <= 0.8 and math.abs(spot.y - groundY) <= 0.6
-                    and (spot.x - x) ^ 2 + (spot.z - z) ^ 2 <= 0.6 * 0.6 and not Water.IsDeep(spot) then
-                    local spawnY = math.max(spot.y, groundY) + 0.3
-                    if RaycastManager:RaycastHits(OBSTACLE_FLAGS, vector.create(x, spawnY, z), vector.create(x, spawnY + 1.8, z), PROBE_REACH) == false then
-                        -- Always place above both the physical ground hit and navmesh (never use stale mate at.y on slopes/stairs).
-                        transform.trans = vector.create(x, spawnY, z)
-                        return transform, mate.name
+    for mIdx = 1, #ordered do
+        local mate = ordered[mIdx]
+        local transform = mate.soldier.worldTransform
+        local at = transform.trans
+        local chest = at + vector.create(0, 1.3, 0)
+        local startAngle = math.random() * 2 * math.pi
+        for ring = 0, 2 do
+            local radius = 2 + ring
+            for i = 0, 7 do
+                local angle = startAngle + 0.785398 * i
+                local x, z = at.x + math.cos(angle) * radius, at.z + math.sin(angle) * radius
+                local crowded = false
+                for _, p in ipairs(occupied) do
+                    crowded = crowded or (p.x - x) ^ 2 + (p.z - z) ^ 2 < 1.2 * 1.2
+                end
+                if not crowded then
+                    local wall = RaycastManager:RaycastHits(OBSTACLE_FLAGS, chest, vector.create(x, at.y + 1.3, z), SEGMENT_REACH)
+                    local groundHit = wall == false
+                        and RaycastManager:Raycast(vector.create(x, at.y + 1.3, z), vector.create(x, at.y - 2.0, z), OBSTACLE_FLAGS, SEGMENT_REACH)
+                        or nil
+                    local groundY = groundHit and groundHit.position.y or nil
+                    local spot = groundY and NavMesh:Snap(vector.create(x, groundY, z)) or nil
+                    if spot and math.abs(spot.y - at.y) <= 0.8 and math.abs(spot.y - groundY) <= 0.6
+                        and (spot.x - x) ^ 2 + (spot.z - z) ^ 2 <= 0.6 * 0.6 and not Water.IsDeep(spot) then
+                        local spawnY = math.max(spot.y, groundY) + 0.3
+                        if RaycastManager:RaycastHits(OBSTACLE_FLAGS, vector.create(x, spawnY, z), vector.create(x, spawnY + 1.8, z), PROBE_REACH) == false then
+                            -- Always place above both the physical ground hit and navmesh (never use stale mate at.y on slopes/stairs).
+                            transform.trans = vector.create(x, spawnY, z)
+                            return transform, mate.name
+                        end
                     end
                 end
             end
@@ -676,6 +810,72 @@ local function notUnderFire(points, teamId)
     return points
 end
 
+-- Picks the frontmost safe held flag (and an optional backup) closest to active frontline targets.
+local function pickFrontlineFlag(safeFlags, targets)
+    if #safeFlags <= 1 or #targets == 0 then
+        return safeFlags[math.random(#safeFlags)], nil
+    end
+    local ranked = {}
+    for i = 1, #safeFlags do
+        local f = safeFlags[i]
+        local d = f.position and frontlineDistance(f.position, targets) or math.huge
+        ranked[i] = { flag = f, distance = d }
+    end
+    table.sort(ranked, compareByDistance)
+    if #ranked >= 2 and ranked[2].distance <= ranked[1].distance + FRONTLINE_FLAG_SPREAD and math.random(2) == 2 then
+        return ranked[2].flag, ranked[1].flag
+    end
+    return ranked[1].flag, ranked[2] and ranked[2].flag or nil
+end
+
+-- Tries the frontmost valid squad spawn beacon; returns (spawned, where, attempted).
+-- When `priorityOnly` is true, only beacons within FRONTLINE_BEACON_MAX_DIST of an active objective (or ashore on
+-- ship-borne maps) are considered so rear beacons do not override normal deploys.
+local function trySquadBeacon(bot, teamId, targets, ashoreHqs, priorityOnly)
+    local player = bot.player
+    if player.squadId == 0 then
+        return false, nil, false
+    end
+    local eligible = {}
+    for _, beacon in ipairs(Vehicles.Beacons()) do
+        local creator = beacon.creator
+        local left = beacon.entity and beacon.entity.isValid and beacon.entity.mobileSpawnsLeft
+        local pos = beacon.position
+        if creator and creator.isValid and creator.teamId == teamId and creator.squadId == player.squadId
+            and left and left ~= 0 and Clock.now >= (refusedBeacons[beacon.id] or 0)
+            and (not pos or not Game:IsOutsideCombatArea(pos, teamId))
+            and (not ashoreHqs or (pos and ashore(pos, ashoreHqs))) then
+            local d = (pos and #targets > 0) and frontlineDistance(pos, targets) or math.huge
+            if not priorityOnly or ashoreHqs ~= nil or d <= FRONTLINE_BEACON_MAX_DIST then
+                table.insert(eligible, { beacon = beacon, creator = creator, left = left, distance = d })
+            end
+        end
+    end
+    if #eligible == 0 then
+        return false, nil, false
+    end
+    table.sort(eligible, compareByDistance)
+    local pick = eligible[1]
+    local beacon = pick.beacon
+    local pos = beacon.position
+    local result = player:SpawnOnVehicle(beacon.entity)
+    Log.Limited("beacon spawn", string.format("%s deploys on %s's spawn beacon at [%.0f, %.0f] (%d left) -> %d%s", bot.name,
+        tostring(pick.creator.name), pos and pos.x or 0, pos and pos.z or 0, pick.left, result,
+        result == 0 and "" or " (4 squad/team, 6 combat area, 9 none left / not yet)"))
+    if result == 0 then
+        bot.shipBorneAt = nil
+        Stats.Add("spawnsOnBeacon")
+        if priorityOnly then
+            Stats.Add("frontlineBeaconSpawns")
+            Stats.Add("frontlineSpawns")
+        end
+        return true, "beacon of " .. tostring(pick.creator.name), true
+    end
+    Stats.Add("beaconSpawnRefused")
+    refusedBeacons[beacon.id] = Clock.now + 30
+    return false, nil, true
+end
+
 local function spawnTransform(bot)
     local player = bot.player
     local teamId = player.teamId
@@ -700,6 +900,8 @@ local function spawnTransform(bot)
     end
     local sectorMode = GameMode.HasSectors()
     local firstSectorDefender = Sectors.IsFirstSectorDefender(teamId)
+    local targets, hasUrgent, hasHostile = frontlineTargets(teamId)
+    local pressure = frontlinePressure(teamId, targets, hasUrgent, hasHostile, sectorMode)
     -- A defender whose own MCOM (or Airborne gun) is armed deploys on the squadmate nearest it, so it can reach the
     -- fuse in time - the HQ is too far. Not first-sector defenders: theirs are the flags.
     if GameMode.HasPlantObjectives() and not firstSectorDefender then
@@ -720,15 +922,14 @@ local function spawnTransform(bot)
             end
         end
     end
-    -- A team on its HQ ships with no flag yet: always on a squadmate who got ashore (else every life starts with a long
-    -- boat ride or swim). None ashore: the ships, and the bot is marked for Driving's swim. Sector modes too.
+    -- A team on its HQ ships with no flag yet: always on an ashore squad beacon or squadmate (else every life starts with
+    -- a long boat ride or swim). None ashore: the ships, and the bot is marked for Driving's swim. Sector modes too.
     local shipBorne = #flags == 0 and hqAfloat(teamId, points)
+    local hqs = nil
     if shipBorne then
         bot.shipBorneAt = Clock.now
-    end
-    if shipBorne and player.squadId ~= 0 then
         -- (The HQ's own spawn spots - its spawner entity stands 80-150 m from the decks they are on.)
-        local hqs = {}
+        hqs = {}
         for _, point in ipairs(points) do
             if point.hq then
                 for _, spot in ipairs(point.spots or {}) do
@@ -739,16 +940,38 @@ local function spawnTransform(bot)
                 end
             end
         end
-        local transform, mate = besideTeammate(player, true, nil, hqs)
+    end
+    local baseChance = Config.SquadSpawnChance or 0.0
+    local beaconTried = false
+    if shipBorne and not firstSectorDefender and baseChance > 0 and player.squadId ~= 0 then
+        local ok, where, tried = trySquadBeacon(bot, teamId, targets, hqs, true)
+        beaconTried = beaconTried or tried
+        if ok then
+            return nil, where, true
+        end
+        local transform, mate = besideTeammate(player, true, nil, hqs, targets)
         if transform then
             bot.shipBorneAt = nil
             Stats.Add("squadSpawnsAshore")
+            Stats.Add("frontlineSpawns")
             Log.Limited("ashore spawn", string.format("%s deploys beside %s, who got ashore", bot.name, tostring(mate)))
             return transform, "beside squadmate " .. tostring(mate) .. " ashore"
         end
     end
-    local squadSpawn = not firstSectorDefender and (#flags > 0 or sectorMode) and math.random() < Config.SquadSpawnChance
-    local flagSpawn = not squadSpawn and #flags > 0 and (sectorMode or math.random(0, #flags) ~= 0)
+    local squadTarget = math.max(baseChance, FRONTLINE_SQUAD_CHANCE_MAX)
+    local effectiveSquadChance = (baseChance > 0 and pressure > 0)
+        and (baseChance + (squadTarget - baseChance) * pressure)
+        or baseChance
+    local canSquad = not firstSectorDefender and (#flags > 0 or sectorMode) and baseChance > 0
+    local squadSpawn = canSquad and math.random() < effectiveSquadChance
+    -- Frontline squad beacons take priority over the squad-spawn coin flip when frontline pressure is active.
+    if canSquad and pressure > 0 and not beaconTried and player.squadId ~= 0 then
+        local ok, where, tried = trySquadBeacon(bot, teamId, targets, shipBorne and hqs or nil, true)
+        beaconTried = beaconTried or tried
+        if ok then
+            return nil, where, true
+        end
+    end
     -- A squad spawn may go into the free gunner seat of a squadmate bot's plane in the air (the deploy screen offers a
     -- squad's vehicles) - the game's own spawn-on-vehicle decides.
     if squadSpawn and player.squadId ~= 0 then
@@ -766,59 +989,75 @@ local function spawnTransform(bot)
             Flying.GunnerSeatRefused(plane)
         end
     end
-    if squadSpawn and player.squadId ~= 0 then
-        -- A squad spawn may go on a squadmate's (or its own) beacon; the game's deploy applies its rules (0 = spawned).
-        -- A beacon the game refused is skipped for 30 s.
-        for _, beacon in ipairs(Vehicles.Beacons()) do
-            local creator = beacon.creator
-            local left = beacon.entity.isValid and beacon.entity.mobileSpawnsLeft
-            if creator and creator.isValid and creator.teamId == teamId and creator.squadId == player.squadId and left and left ~= 0
-                and Clock.now >= (refusedBeacons[beacon.id] or 0) then
-                local result = player:SpawnOnVehicle(beacon.entity)
-                Log.Limited("beacon spawn", string.format("%s deploys on %s's spawn beacon at [%.0f, %.0f] (%d left) -> %d%s", bot.name,
-                    tostring(creator.name), beacon.position.x, beacon.position.z, left, result,
-                    result == 0 and "" or " (4 squad/team, 6 combat area, 9 none left / not yet)"))
-                if result == 0 then
-                    bot.shipBorneAt = nil
-                    Stats.Add("spawnsOnBeacon")
-                    return nil, "beacon of " .. tostring(creator.name), true
-                end
-                Stats.Add("beaconSpawnRefused")
-                refusedBeacons[beacon.id] = Clock.now + 30
-                break
-            end
+    if squadSpawn and not beaconTried and player.squadId ~= 0 then
+        local ok, where = trySquadBeacon(bot, teamId, targets, shipBorne and hqs or nil, false)
+        if ok then
+            return nil, where, true
         end
     end
     if squadSpawn and not shipBorne then
-        local transform, mate = besideTeammate(player, true)
+        local transform, mate = besideTeammate(player, true, nil, nil, targets)
         if transform then
             bot.shipBorneAt = nil
             Stats.Add("spawnsOnSquadmate")
+            if pressure > 0 then
+                Stats.Add("frontlineSpawns")
+            end
             return transform, "beside squadmate " .. tostring(mate)
         end
     end
-    if flagSpawn then
-        flags = notUnderFire(flags, teamId)
-        local point = flags[math.random(#flags)]
+    -- Held frontline flag: also tried when a squad spawn did not succeed, preferring the flag closest to the frontline.
+    local wantFlag = #flags > 0 and (sectorMode or pressure > 0 or math.random(0, #flags) ~= 0)
+    if wantFlag then
+        local safeFlags = notUnderFire(flags, teamId)
+        local point, backupPoint = pickFrontlineFlag(safeFlags, targets)
         local result = nativeSpawn(player, { point })
         if result == 0 then
             Stats.Add("spawnsOnFlag")
+            if #targets > 0 then
+                Stats.Add("frontlineFlagSpawns")
+                Stats.Add("frontlineSpawns")
+            end
             return nil, "flag " .. point.name .. " (the flag's own spawn point)", true
         end
         Stats.Add("nativeFlagSpawnRefused")
         Log.Limited("native flag refused", string.format("%s: native flag spawn at %s -> result %d - placing near the flag instead",
             bot.name, point.name, result))
-        local transform = not GameMode.IsRush() and nearFlag(flags[math.random(#flags)], others)
-        if transform then
-            Stats.Add("spawnsNearFlag")
-            return transform, "near a captured flag"
+        if not GameMode.IsRush() then
+            local transform = nearFlag(point, others) or (backupPoint and nearFlag(backupPoint, others)) or nil
+            if transform then
+                Stats.Add("spawnsNearFlag")
+                if #targets > 0 then
+                    Stats.Add("frontlineFlagSpawns")
+                    Stats.Add("frontlineSpawns")
+                end
+                return transform, "near a captured flag"
+            end
         end
     end
-    if #flags > 0 and not flagSpawn and not firstSectorDefender then
-        local transform, mate = besideTeammate(player, false)
-        if transform then
-            Stats.Add("spawnsOnTeammate")
-            return transform, "beside teammate " .. tostring(mate)
+    -- Safe frontline teammate reinforcement: in flag modes when flag spawn was skipped/unavailable, or in sector modes
+    -- with no held spawn flags under frontline pressure (keeping immediate enemy clearance and ashore checks).
+    if not firstSectorDefender and baseChance > 0 then
+        if #flags > 0 then
+            local transform, mate = besideTeammate(player, false, nil, nil, targets, nil, TEAMMATE_ENEMY_CLEARANCE)
+            if transform then
+                Stats.Add("spawnsOnTeammate")
+                if #targets > 0 then
+                    Stats.Add("frontlineSpawns")
+                end
+                return transform, "beside teammate " .. tostring(mate)
+            end
+        elseif sectorMode and pressure > 0 and (squadSpawn or shipBorne)
+            and math.random() < FRONTLINE_REINFORCE_CHANCE * pressure then
+            local transform, mate = besideTeammate(player, false, nil, shipBorne and hqs or nil, targets,
+                FRONTLINE_REINFORCE_MAX_DIST, TEAMMATE_ENEMY_CLEARANCE)
+            if transform then
+                bot.shipBorneAt = nil
+                Stats.Add("spawnsOnTeammate")
+                Stats.Add("frontlineReinforceSpawns")
+                Stats.Add("frontlineSpawns")
+                return transform, "beside frontline teammate " .. tostring(mate)
+            end
         end
     end
     -- No capture point gives the team a spot: the level's own team spawners (modes that spawn without flags).
