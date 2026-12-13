@@ -1130,6 +1130,10 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
                             return
                         end
                     end
+                    -- Both steps leave the area. Keep swim rescue and separation from moving the swimmer this tick.
+                    if wetMove or (not waiting and Water.InWater(feet.x, feet.y, feet.z)) then
+                        bot.steer.moveDecision = "boundaryHold"
+                    end
                     Steering.Hold(bot)
                     nav.areaBypassWanted = true
                     return

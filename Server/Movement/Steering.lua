@@ -631,6 +631,7 @@ end
 -- `opts`: optional table ({ boundsReturn = true, keepView = true }) or boolean `true` for bounds return.
 function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath, opts)
     local state = bot.steer
+    state.moveDecision = "steer"
     local feet = transform.trans
     if not trustPath then
         state.onStairs = false
@@ -1123,6 +1124,7 @@ function Steering.Reset(bot)
         water.lastSwimAt = -1e9
         water.lastDryY = nil
         water.exit = nil
+        water.exitSurfaceY = nil
         water.exitTime = 0.0
         water.exitStartDist = 0.0
         water.exitJumps = 0

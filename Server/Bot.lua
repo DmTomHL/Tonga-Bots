@@ -239,6 +239,7 @@ function Bot:Update(deltaTime, soldier, alive)
         self:ApplyInput()
         return
     end
+    self.steer.moveDecision = nil
     start = Perf.Start()
     local goal = self:OrderGoal(transform, deltaTime)
     Perf.Stop("orderGoal", start)
@@ -351,8 +352,9 @@ function Bot:Update(deltaTime, soldier, alive)
     else
         branch = "nothing"
     end
-    -- Combat can stop at a swim exit while facing a target. Only turn an idle, unclaimed bot toward shore.
-    if not self.passive and not outside and mode ~= "owned" and not (self.combat and self.combat.targetVisible)
+    -- Zero input can also mean a deliberate stop at the boundary or a steer that reached its exit.
+    if not self.steer.moveDecision and not self.passive and not outside
+        and mode ~= "owned" and not (self.combat and self.combat.targetVisible)
         and math.abs(move.forward) + math.abs(move.strafe) <= SWIM_IDLE_INPUT
         and (self.steer.water.swimming or Water.InWater(feet.x, feet.y, feet.z)) then
         local escapeGoal = (self.nav and self.nav.goal) or goal or (self.bounds and self.bounds.lastInside) or feet
@@ -361,7 +363,9 @@ function Bot:Update(deltaTime, soldier, alive)
         Stats.Add("waterHoldEscapes")
     end
     local separationStart = Perf.Start()
-    self:ApplySeparation(transform, alive)
+    if self.steer.moveDecision ~= "boundaryHold" then
+        self:ApplySeparation(transform, alive)
+    end
     Perf.Stop("separation", separationStart)
     self:UpdateFall(transform, deltaTime)
     -- Periodic combat-area check (Bounds.SteerBack handled movement above when already outside).

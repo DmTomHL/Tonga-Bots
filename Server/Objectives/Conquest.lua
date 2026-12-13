@@ -51,8 +51,8 @@ local FLANK_BASE_PROB = 0.50 -- baseline flank probability
 local NO_SURFACE_RETRY = 15.0 -- s shared negative-cache TTL when a flag has no dry navmesh
 local APPROACH_RADII = { 1.0, 1.25 } -- multiples of the capture radius on the bot's side of the flag
 local APPROACH_ARRIVAL = 2.5 -- m, stop requesting paths at the temporary approach
-local APPROACH_PROBE_UP = 0.5 -- m above the flag offset
-local APPROACH_PROBE_DOWN = 1.6 -- m below it, matching the vertical tolerance in snapAt
+local APPROACH_PROBE_UP = 0.5 -- m above the flag offset or water surface
+local SNAP_HEIGHT_TOLERANCE = 1.6 -- m from the requested level, also the ground probe depth under a flag
 local APPROACH_MIN_NORMAL = 0.65 -- minimum upward component of walkable ground
 local FLOOR_CACHE_TTL = 300.0 -- s cache lifetime for flag floor resolution and roof demotion
 local OUTER_RING_MARGIN = 1.5 -- m inward inset from capture radius when probing an outer dry shore
@@ -125,10 +125,11 @@ local function rayHits(from, to)
     return RaycastManager:Raycast(from, to, OBSTACLE_FLAGS, 0.98) ~= nil
 end
 
--- Navmesh right at (x, y, z): within 1.6 m up or down and 2 m sideways, else nil. Skips bad-goal and deep-water spots.
-local function snapAt(x, y, z)
+-- Check the returned height too. Spreading out from a safe floor can snap back up onto a rejected roof.
+local function snapAt(x, y, z, roofBadY)
     local onMesh = NavMesh:Snap(vector.create(x, y, z))
-    if not onMesh or math.abs(onMesh.y - y) > 1.6 or math.sqrt((onMesh.x - x) ^ 2 + (onMesh.z - z) ^ 2) > 2.0
+    if not onMesh or (roofBadY and onMesh.y >= roofBadY - ROOF_SKIP_DY)
+        or math.abs(onMesh.y - y) > SNAP_HEIGHT_TOLERANCE or math.sqrt((onMesh.x - x) ^ 2 + (onMesh.z - z) ^ 2) > 2.0
         or BadGoals.Near(onMesh) or Water.IsDeep(onMesh) then
         return nil
     end
@@ -215,9 +216,9 @@ BadGoals.OnBadGoal = goalUnreachable
 Steering.OnLongStuck = longStuck
 
 -- Spreads a resolved flag surface so bots never stack onto 1 millimetre point on narrow viaducts/platforms.
-local function spreadOnSurface(p, surface, offsetX, offsetZ, radius)
+local function spreadOnSurface(p, surface, offsetX, offsetZ, radius, roofBadY)
     local sx, sz = p.position.x + offsetX * radius, p.position.z + offsetZ * radius
-    local hit = snapAt(sx, surface.y + 0.5, sz)
+    local hit = snapAt(sx, surface.y + 0.5, sz, roofBadY)
     if hit then
         return hit
     end
@@ -227,7 +228,7 @@ local function spreadOnSurface(p, surface, offsetX, offsetZ, radius)
         local olen = math.sqrt(offsetX * offsetX + offsetZ * offsetZ)
         local ux = olen > 1e-3 and (offsetX / olen) or 1.0
         local uz = olen > 1e-3 and (offsetZ / olen) or 0.0
-        local shore = snapAt(surface.x + ux * 2.0, surface.y + 0.5, surface.z + uz * 2.0)
+        local shore = snapAt(surface.x + ux * 2.0, surface.y + 0.5, surface.z + uz * 2.0, roofBadY)
         if shore and flat(shore, p.position) <= radius then
             return shore
         end
@@ -240,10 +241,19 @@ local function spreadOnSurface(p, surface, offsetX, offsetZ, radius)
         local step = SPREAD_STEPS[i]
         local a = baseAng + step[1]
         local r = baseR * step[2]
-        local alt = snapAt(p.position.x + math.cos(a) * r, surface.y + 0.5, p.position.z + math.sin(a) * r)
+        local alt = snapAt(p.position.x + math.cos(a) * r, surface.y + 0.5, p.position.z + math.sin(a) * r, roofBadY)
         if alt then
             return alt
         end
+    end
+    return surface
+end
+
+-- A demotion supplies a height, not a walkable spot. Share it only after a fresh snap on that floor.
+local function cachedFloorSpot(fc, center, spot, y, roofBadY)
+    local surface = snapAt(spot.x, y + 0.5, spot.z, roofBadY) or snapAt(center.x, y + 0.5, center.z, roofBadY)
+    if surface and not fc.anchor and y == fc.topY and math.abs(surface.y - y) <= SNAP_HEIGHT_TOLERANCE then
+        fc.anchor = surface
     end
     return surface
 end
@@ -281,27 +291,25 @@ local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
             return nil
         end
     elseif fcSame and (Clock.now - fc.at) < FLOOR_CACHE_TTL then
-        if fc.lowerY then
+        if fc.lowerY and fc.lowerY ~= fc.topY then
             local wantLower = (botId and (botId % 3 == 0)) or (feetY ~= nil and feetY < fc.lowerY + 1.8)
             if wantLower then
-                local lowSpot = snapAt(spot.x, fc.lowerY + 0.5, spot.z)
-                    or snapAt(p.position.x, fc.lowerY + 0.5, p.position.z)
+                local lowSpot = cachedFloorSpot(fc, p.position, spot, fc.lowerY, roofBadY)
                 if lowSpot then
-                    return spreadOnSurface(p, lowSpot, offsetX, offsetZ, radius)
+                    return spreadOnSurface(p, lowSpot, offsetX, offsetZ, radius, roofBadY)
                 end
             end
         end
         -- Fast path: reuse cached topY surface (or outer dry shore anchor) instead of rescanning every vertical level.
         if fc.topY then
-            local topSpot = snapAt(spot.x, fc.topY + 0.5, spot.z)
-                or snapAt(p.position.x, fc.topY + 0.5, p.position.z)
-            if not topSpot and fc.anchor and math.abs(fc.anchor.y - fc.topY) <= 1.6
+            local topSpot = cachedFloorSpot(fc, p.position, spot, fc.topY, roofBadY)
+            if not topSpot and fc.anchor and math.abs(fc.anchor.y - fc.topY) <= SNAP_HEIGHT_TOLERANCE
                 and (not roofBadY or fc.anchor.y < roofBadY - ROOF_SKIP_DY)
                 and not BadGoals.Near(fc.anchor) and not Water.IsDeep(fc.anchor) then
                 topSpot = fc.anchor
             end
             if topSpot then
-                return spreadOnSurface(p, topSpot, offsetX, offsetZ, radius)
+                return spreadOnSurface(p, topSpot, offsetX, offsetZ, radius, roofBadY)
             end
         end
     end
@@ -310,12 +318,12 @@ local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
     while drop <= 13.0 do
         local y = p.position.y - drop
         if not roofBadY or y < roofBadY - ROOF_SKIP_DY then
-            local surface = snapAt(p.position.x, y, p.position.z)
+            local surface = snapAt(p.position.x, y, p.position.z, roofBadY)
             local ring = 3.0
             while not surface and ring <= 8.0 do
                 for k = 0, 7 do
                     local angle = 0.785398 * k
-                    surface = snapAt(p.position.x + math.cos(angle) * ring, y, p.position.z + math.sin(angle) * ring)
+                    surface = snapAt(p.position.x + math.cos(angle) * ring, y, p.position.z + math.sin(angle) * ring, roofBadY)
                     if surface then
                         break
                     end
@@ -325,13 +333,13 @@ local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
             if not surface and outerRing and outerRing > 8.5 then
                 for k = 0, 7 do
                     local angle = 0.785398 * k
-                    surface = snapAt(p.position.x + math.cos(angle) * outerRing, y, p.position.z + math.sin(angle) * outerRing)
+                    surface = snapAt(p.position.x + math.cos(angle) * outerRing, y, p.position.z + math.sin(angle) * outerRing, roofBadY)
                     if surface then
                         break
                     end
                 end
             end
-            if surface and (not roofBadY or surface.y < roofBadY - ROOF_SKIP_DY) then
+            if surface then
                 if p.key then
                     local rec = floorCache[p.key]
                     if not rec or rec.failed or (Clock.now - rec.at) >= FLOOR_CACHE_TTL or flat(rec, p.position) > 2.0 then
@@ -341,16 +349,16 @@ local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
                     elseif not roofBadY and surface.y > rec.topY then
                         rec.topY = surface.y
                         rec.anchor = surface
-                    elseif not rec.anchor or math.abs(rec.anchor.y - rec.topY) > 1.6
+                    elseif not rec.anchor or math.abs(rec.anchor.y - rec.topY) > SNAP_HEIGHT_TOLERANCE
                         or (roofBadY and rec.anchor.y >= roofBadY - ROOF_SKIP_DY)
                         or BadGoals.Near(rec.anchor) or Water.IsDeep(rec.anchor) then
-                        rec.anchor = surface
                         if not rec.lowerY and not roofBadY then
                             rec.topY = surface.y
                         end
+                        rec.anchor = math.abs(surface.y - rec.topY) <= SNAP_HEIGHT_TOLERANCE and surface or nil
                     end
                 end
-                return spreadOnSurface(p, surface, offsetX, offsetZ, radius)
+                return spreadOnSurface(p, surface, offsetX, offsetZ, radius, roofBadY)
             end
         end
         drop += 1.5
@@ -359,7 +367,8 @@ local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
     if snapped and BadGoals.Near(snapped) then
         local belowY = BadGoals.BelowY and BadGoals.BelowY(snapped) or nil
         if belowY then
-            local lower = snapAt(spot.x, belowY + 0.5, spot.z) or snapAt(p.position.x, belowY + 0.5, p.position.z)
+            local lower = snapAt(spot.x, belowY + 0.5, spot.z, roofBadY)
+                or snapAt(p.position.x, belowY + 0.5, p.position.z, roofBadY)
             if lower then
                 return lower
             end
@@ -380,13 +389,24 @@ local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
     return nil
 end
 
+local function bankAtHeight(center, dx, dz, y, team, roofBadY, outerFirst)
+    for i = 1, #APPROACH_RADII do
+        local scale = APPROACH_RADII[outerFirst and #APPROACH_RADII + 1 - i or i]
+        local spot = snapAt(center.x + dx * scale, y, center.z + dz * scale, roofBadY)
+        if spot and not Game:IsOutsideCombatArea(spot, team) then
+            return spot
+        end
+    end
+    return nil
+end
+
 -- A missing navmesh sample need not mean missing ground. Try the bot's original spot, then the near bank.
 -- Neither a ray hit nor a spot outside the zone proves a capture floor for other bots.
 local function flagApproach(p, flag, feet, radius, team, roofBadY)
     local x = p.position.x + flag.offsetX * radius
     local z = p.position.z + flag.offsetZ * radius
     local from = vector.create(x, p.position.y + APPROACH_PROBE_UP, z)
-    local to = vector.create(x, p.position.y - APPROACH_PROBE_DOWN, z)
+    local to = vector.create(x, p.position.y - SNAP_HEIGHT_TOLERANCE, z)
     local hit = RaycastManager:Raycast(from, to, OBSTACLE_FLAGS, 0.98)
     if hit and hit.normal.y >= APPROACH_MIN_NORMAL and not Water.IsDeep(hit.position)
         and (not roofBadY or hit.position.y < roofBadY - ROOF_SKIP_DY)
@@ -399,12 +419,14 @@ local function flagApproach(p, flag, feet, radius, team, roofBadY)
     local distance = flat(feet, p.position)
     local dx = distance > 0 and (feet.x - p.position.x) * radius / distance or radius
     local dz = distance > 0 and (feet.z - p.position.z) * radius / distance or 0
-    for _, scale in ipairs(APPROACH_RADII) do
-        local spot = snapAt(p.position.x + dx * scale, feet.y, p.position.z + dz * scale)
-        if spot and (not roofBadY or spot.y < roofBadY - ROOF_SKIP_DY)
-            and not Game:IsOutsideCombatArea(spot, team) then
-            return spot
-        end
+    local sameLevel = bankAtHeight(p.position, dx, dz, feet.y, team, roofBadY, false)
+    if sameLevel then
+        return sameLevel
+    end
+    -- A bot on a hill may be far above both banks. Try the waterline from the outside in, away from the wet edge.
+    local surface = Water.Surface(p.position)
+    if surface and math.abs(feet.y - (surface + APPROACH_PROBE_UP)) > SNAP_HEIGHT_TOLERANCE then
+        return bankAtHeight(p.position, dx, dz, surface + APPROACH_PROBE_UP, team, roofBadY, true)
     end
     return nil
 end

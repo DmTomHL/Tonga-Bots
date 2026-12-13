@@ -412,9 +412,16 @@ end
 -- Per-bot water state, kept in the steering state.
 function Water.NewState()
     return { swimming = false, swimTime = 0.0, sampleTimer = 0.0, lastSwimAt = -1e9, lastDryY = nil,
-        exit = nil, exitTime = 0.0, exitStartDist = 0.0, exitJumps = 0, exitSearch = 0.0, badExits = nil, badExitIdx = 0,
+        exit = nil, exitSurfaceY = nil, exitTime = 0.0, exitStartDist = 0.0, exitJumps = 0, exitSearch = 0.0,
+        badExits = nil, badExitIdx = 0,
         crossing = false, crossingGoal = nil,
         crossingBest = math.huge, crossingProgressAt = 0.0, crossingCooldownUntil = 0.0 }
+end
+
+local function clearExit(water)
+    water.exit = nil
+    water.exitSurfaceY = nil
+    water.exitStartDist = 0.0
 end
 
 local function clearCrossing(water)
@@ -430,8 +437,7 @@ function Water.CancelCrossing(water)
         return
     end
     clearCrossing(water)
-    water.exit = nil
-    water.exitStartDist = 0.0
+    clearExit(water)
 end
 
 -- True when the current nav state has no complete dry land path to `dest` (failed/empty path, seabed waypoints
@@ -508,8 +514,12 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
         water.lastSwimAt = -1e9
         Stats.Add("waterCrossingsDone")
     end
-    -- A brief loss of swim state at a wall can keep a climb alive, but cannot start or extend a crossing.
-    local inWater = wetNow or (surface ~= nil and Clock.now - water.lastSwimAt < SWIM_GRACE)
+    -- At a quay both signals can drop while the swimmer is still below the waterline.
+    -- Without either signal, only retain a climb below the last waterline.
+    local recentSwim = Clock.now - water.lastSwimAt < SWIM_GRACE
+    local canSearch = wetNow or (surface ~= nil and recentSwim)
+    local inWater = canSearch or (recentSwim and water.exit and water.exitSurfaceY
+        and feet.y < water.exitSurfaceY and feet.y < water.exit.y)
     if not inWater and (not surface or depth < SWIM_DEPTH) then
         water.lastDryY = feet.y
     end
@@ -557,8 +567,7 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
     water.exitSearch -= deltaTime
     local exit = water.exit
     if exit and team and Game:IsOutsideCombatArea(exit, team) then
-        water.exit = nil
-        water.exitStartDist = 0.0
+        clearExit(water)
         exit = nil
     end
     if exit then
@@ -572,8 +581,7 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
         local climbedOut = not inWater or onExitLedge or aboveExitLedge
         local exitLimit = math.max(EXIT_MIN_TIME, (water.exitStartDist or 0) / EXIT_SWIM_SPEED + EXIT_CLIMB_TIME)
         if climbedOut then
-            water.exit = nil
-            water.exitStartDist = 0.0
+            clearExit(water)
             water.lastSwimAt = -1e9
             if water.crossing then
                 clearCrossing(water)
@@ -589,8 +597,7 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
                 feet.x, feet.y, feet.z, water.exitTime, water.exitJumps, not inWater and "out elsewhere" or "up on the exit's height"))
             return nil
         elseif water.exitTime > exitLimit then
-            water.exit = nil
-            water.exitStartDist = 0.0
+            clearExit(water)
             -- Never blacklist a valid swim exit if the bot reached the ledge and is no longer swimming.
             if not isSwimming and flatToExit <= 1.6 and feet.y >= exit.y - 0.30 then
                 bot.nav.stuck = true
@@ -608,7 +615,7 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
         end
     end
 
-    if not inWater then
+    if not canSearch then
         return nil
     end
     if water.exitSearch > 0 then
@@ -635,6 +642,7 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
     end
     local exitDist = math.sqrt((exit.x - feet.x) ^ 2 + (exit.z - feet.z) ^ 2)
     water.exit, water.exitTime, water.exitStartDist, water.exitJumps = exit, 0.0, exitDist, 0
+    water.exitSurfaceY = surface
     Stats.Add("swimExitsFound")
     Log.Limited("swim exit", string.format("%s swimming at [%.1f, %.1f, %.1f] - climbing out at [%.1f, %.1f, %.1f] (%.1f m away, ledge %.2f m above the feet)",
         bot.name, feet.x, feet.y, feet.z, exit.x, exit.y, exit.z, exitDist, exit.y - feet.y))
