@@ -347,6 +347,20 @@ local function responding(bot, point, feet)
         or (not (bot.combat and bot.combat.targetVisible) and flat(point.position, feet) <= NEAR_RESCUE_RANGE)
 end
 
+local function canDivert(bot, current, feet)
+    if not available(bot) or bot.objective.squadLeadFlag or (bot.combat and bot.combat.targetVisible) then
+        return false
+    end
+    if not current then
+        return true
+    end
+    local team = bot.player.teamId
+    if Points.Secured(current, team) then
+        return not Points.Threatened(current, team)
+    end
+    return not Points.IsInside(current, bot.player) and flat(current.position, feet) >= Points.Radius(current) * 1.5
+end
+
 -- Revives are assigned after BeginTick. Count once per threatened flag on demand, using that same soldier snapshot.
 local function reliefCount(point, tick)
     local key = point.key
@@ -361,9 +375,18 @@ local function reliefCount(point, tick)
         if player and player.teamId == point.team then
             if Points.IsInside(point, player) then
                 count += 1
-            elseif bot and bot.objective and bot.objective.flag.key == key and responding(bot, point, entry.position) then
-                count += 1
-                tick.incoming[entry.id] = key
+            elseif bot and bot.objective then
+                local target = bot.objective.flag.key
+                if target == key then
+                    if responding(bot, point, entry.position) then
+                        count += 1
+                        tick.incoming[entry.id] = key
+                    end
+                elseif not tick.localHelp[key] and flat(point.position, entry.position) <= NEAR_RESCUE_RANGE
+                    and canDivert(bot, Points.Get(target), entry.position) then
+                    -- Give local volunteers this snapshot to respond before a distant bot takes their slot.
+                    tick.localHelp[key] = true
+                end
             end
         end
     end
@@ -428,42 +451,35 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
         o.roleAssigned = true
         o.defenderRole = math.random() < 0.2
     end
-    local function assigned(p)
-        local count = (tick.assigned[team] and tick.assigned[team][p.key]) or 0
-        return flag.key == p.key and count - 1 or count
-    end
+    local counts = tick.assigned[team]
     flag.timer -= deltaTime
 
-    local threatened = current and Points.Threatened(current, team)
     if flag.rescuing then
         if not current or not Points.Secured(current, team) or not available(bot) or o.squadLeadFlag then
             flag.timer = 0
-        elseif threatened and flag.timer > 0 then
+        elseif Points.Threatened(current, team) and flag.timer > 0 then
             return current
         end
         flag.rescuing = false
     end
 
-    -- Preserve a capture even outside the radius estimate when the game lists the soldier inside.
-    local inside = current and Points.IsInside(current, bot.player)
-    local holdingPoint = current and not Points.Secured(current, team)
-        and (inside or flat(current.position, feet) < Points.Radius(current) * 1.5)
-    if not holdingPoint and not threatened and not o.squadLeadFlag and available(bot)
-        and not (bot.combat and bot.combat.targetVisible) then
+    if canDivert(bot, current, feet) then
         local rescue, rescueDistance = nil, RESCUE_RANGE
         for _, p in ipairs(points) do
             if Points.Threatened(p, team) then
                 local d = flat(p.position, feet)
-                if d < rescueDistance and (d <= NEAR_RESCUE_RANGE or assigned(p) < RESCUE_LIMIT)
-                    and tick.botsById and Perception.Find(tick.alive, bot.player.id)
-                    and reliefCount(p, tick) < RESCUE_LIMIT then
+                local nearby = d <= NEAR_RESCUE_RANGE
+                if d < rescueDistance and (nearby or ((counts and counts[p.key]) or 0) < RESCUE_LIMIT)
+                    and tick.alive and Perception.Find(tick.alive, bot.player.id)
+                    and reliefCount(p, tick) < RESCUE_LIMIT
+                    and (nearby or not tick.localHelp[p.key]) then
                     rescue, rescueDistance = p, d
                 end
             end
         end
         if rescue then
             Stats.Add("flagRescues")
-            if assigned(rescue) >= RESCUE_LIMIT then
+            if counts and (counts[rescue.key] or 0) >= RESCUE_LIMIT then
                 Stats.Add("flagRescueReplacements")
             end
             Log.Limited("flag rescue", string.format("%s (team %d) -> RESCUE threatened flag %s %.0f m away", bot.name, team, rescue.name, rescueDistance))
@@ -489,12 +505,14 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
     if current then
         local onPoint = flat(current.position, feet) < Points.Radius(current) * 1.5
         if not Points.Secured(current, team) then
-            if inside and not onPoint and (not o.squadLeadFlag or current.key == o.squadLeadFlag) then
+            -- Irregular zones can extend well past the estimated radius.
+            local orderedAway = o.squadLeadFlag and current.key ~= o.squadLeadFlag
+            if not onPoint and not orderedAway and Points.IsInside(current, bot.player) then
                 Stats.Add("flagCaptureEdgeTicks")
                 onPoint = true
             end
             -- Still capturing (or contested): stay on it until it is fully ours, whatever the timer says (unless a new squad order arrived).
-            if (onPoint and (not o.squadLeadFlag or current.key == o.squadLeadFlag)) or flag.timer > 0 then
+            if not orderedAway and (onPoint or flag.timer > 0) then
                 if onPoint then
                     flag.timer = math.max(flag.timer, 2.0)
                 end
@@ -514,6 +532,11 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
             flag.attackTargets += 1
         end
     end
+    local function assigned(p)
+        local count = (counts and counts[p.key]) or 0
+        return flag.key == p.key and count - 1 or count
+    end
+
     -- Where attacks come from: the nearest enemy-owned point, HQ included. Over 25 m only: sector modes hide enemy
     -- points right under each flag.
     flag.hasThreat = false
