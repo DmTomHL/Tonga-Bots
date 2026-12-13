@@ -579,7 +579,18 @@ local function crossingGoalChanged(previous, goal)
         or (goal.x - previous.x) ^ 2 + (goal.z - previous.z) ^ 2 > CROSSING_GOAL_CHANGE ^ 2
 end
 
+local function clearBacktrack(steer)
+    steer.backtrackTimer = 0
+    steer.backtrackTo = nil
+    steer.backtrackWater = false
+    steer.swimBacktrackUntil = nil
+    Stats.Add("swimBacktracksCleared")
+end
+
 local function startCrossing(bot, water, feet, dest, distance, surface)
+    if bot.steer and bot.steer.swimBacktrackUntil then
+        clearBacktrack(bot.steer)
+    end
     if water.interruptedGoal then
         Stats.Add("waterCrossingsResumed")
     else
@@ -680,13 +691,23 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
         end
     end
     local wetNow = isSwimming or feetInWater
-    -- A retreat planned on the old bank would otherwise resume on the first dry step.
+    -- A retreat planned on the old bank must not resume after landing. A fresh trail in a
+    -- canal without an exit remains usable until the next shore or crossing takes over.
     local steer = bot.steer
-    if wetNow and not oob and steer and (steer.backtrackTimer or 0) > 0 and (isSwimming or steer.backtrackWater) then
-        steer.backtrackTimer = 0
-        steer.backtrackTo = nil
-        steer.backtrackWater = false
-        Stats.Add("swimBacktracksCleared")
+    if steer and (steer.backtrackTimer or 0) > 0 then
+        if steer.swimBacktrackUntil then
+            if not wetNow or oob or water.exit or water.crossing
+                or not steer.backtrackTo or (team and Game:IsOutsideCombatArea(steer.backtrackTo, team)) then
+                clearBacktrack(steer)
+            elseif Clock.now >= steer.swimBacktrackUntil then
+                clearBacktrack(steer)
+                if nav then
+                    nav.stuck = true -- Match the replan on normal trail expiry in Steering.
+                end
+            end
+        elseif wetNow and not oob and (isSwimming or steer.backtrackWater) then
+            clearBacktrack(steer)
+        end
     end
     if water.landings and (oob or Clock.now >= water.landings[#water.landings].retryAt
         or (dest and crossingGoalChanged(water.landingGoal, dest))) then
@@ -885,6 +906,9 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
         return nil
     end
     water.missedShoreGoal = nil
+    if steer and steer.swimBacktrackUntil then
+        clearBacktrack(steer)
+    end
     local exitDist = flatDistance(exit, feet)
     water.exit, water.exitTime, water.exitStartDist, water.exitJumps = exit, 0.0, exitDist, 0
     water.exitGoal = dest

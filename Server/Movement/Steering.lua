@@ -18,6 +18,8 @@ local CHEST_HEIGHT = 1.2
 local KNEE_HEIGHT = 0.45
 local STUCK_PERIOD = 2.0
 local STUCK_DISTANCE = 1.0
+local TRAIL_BACKTRACK_TIME = 2.2 -- s after two stalled checks
+local LONG_BACKTRACK_TIME = 5.0 -- s after a long stall
 local TURN_RATE = 6.5 -- radians per second the view may turn (crisper human-like cornering)
 local TWO_PI = 2 * math.pi
 local CRUMBS = 12 -- breadcrumbs kept for backing out
@@ -154,6 +156,7 @@ local function newState()
         backtrackTimer = 0.0,
         backtrackTo = nil,
         backtrackWater = false,
+        swimBacktrackUntil = nil,
         crumbs = {},
         turnSlowTime = 0.0,
         sprinting = false,
@@ -324,6 +327,16 @@ local function pickRecovery(state, feet, dx, dz)
     return nil
 end
 
+-- A swimmer without an exit can follow its own trail. Bound the lifetime even if another task takes control.
+local function followTrail(state, feet, point, duration)
+    state.backtrackTo = point
+    state.backtrackTimer = duration
+    state.backtrackWater = false
+    state.detourTimer = 0.0
+    local swimming = state.water.swimming or Water.InWater(feet.x, feet.y, feet.z)
+    state.swimBacktrackUntil = swimming and Clock.now + duration or nil
+end
+
 -- Little progress over STUCK_PERIOD while trying to move: jump a knee-high ledge or hop down a lip, else a hard sideways
 -- detour (with a jump); block the cell ahead for paths; three windows at one spot is a long stuck.
 local function checkStuck(bot, state, feet, dx, dz, distance, trustPath)
@@ -411,10 +424,7 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath)
                     end
                 end
                 if bestCrumb then
-                    state.backtrackTo = bestCrumb
-                    state.backtrackTimer = 2.2
-                    state.backtrackWater = false
-                    state.detourTimer = 0
+                    followTrail(state, feet, bestCrumb, TRAIL_BACKTRACK_TIME)
                 end
             end
             if state.stuckStreak >= 3 and state.stuckStreak % 3 == 0 then
@@ -461,10 +471,7 @@ local function checkStuck(bot, state, feet, dx, dz, distance, trustPath)
                     for k = #state.crumbs, 1, -1 do
                         local back = flatDistance(state.crumbs[k], feet)
                         if back >= 5 and back <= 16 then
-                            state.backtrackTo = state.crumbs[k]
-                            state.backtrackTimer = 5.0
-                            state.backtrackWater = false
-                            state.detourTimer = 0.0
+                            followTrail(state, feet, state.crumbs[k], LONG_BACKTRACK_TIME)
                             Stats.Add("backtracks")
                             Log.Limited("backtrack", string.format("%s: long stuck at [%.1f, %.1f, %.1f], %.0f m from the point - backing out %.1f m along its own way",
                                 bot.name, feet.x, feet.y, feet.z, distance, back))
@@ -698,13 +705,18 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
         if not state.backtrackTo or flatDistance(feet, state.backtrackTo) < 1 or state.backtrackTimer <= 0 then
             state.backtrackTimer = 0
             state.backtrackWater = false
+            state.swimBacktrackUntil = nil
             bot.nav.stuck = true -- there: re-plan from open ground
         else
             backtracking = true
             goalX, goalZ = state.backtrackTo.x, state.backtrackTo.z
+            if state.swimBacktrackUntil then
+                Stats.Add("swimBacktrackTicks")
+            end
         end
     elseif state.backtrackTimer <= 0 then
         state.backtrackWater = false
+        state.swimBacktrackUntil = nil
     end
 
     local doorAlignActive, nearDoor = false, false
@@ -822,6 +834,7 @@ function Steering.Steer(bot, transform, goal, deltaTime, allowSprint, trustPath,
                 state.backtrackTo = escape
                 state.backtrackTimer = trustPath and 1.6 or 2.5
                 state.backtrackWater = true
+                state.swimBacktrackUntil = nil
                 state.water.holdTime = 0
                 state.water.replanTimer = 1.5
                 state.steerGoalY = nil
@@ -1079,6 +1092,7 @@ function Steering.TakeWindow(bot, wall, dx, dz, key, window)
     state.detourTimer = 0
     state.backtrackTimer = 0
     state.backtrackWater = false
+    state.swimBacktrackUntil = nil
 end
 
 -- A new soldier: clear all per-life movement overrides, stuck counters, and water state; view is read from the new body.
@@ -1099,6 +1113,7 @@ function Steering.Reset(bot)
     state.backtrackTimer = 0.0
     state.backtrackTo = nil
     state.backtrackWater = false
+    state.swimBacktrackUntil = nil
     state.detourTimer = 0.0
     state.lowCeilingHold = 0.0
     state.stuckStreak = 0
