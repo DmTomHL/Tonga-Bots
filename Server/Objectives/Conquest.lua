@@ -20,6 +20,10 @@ local OBSTACLE_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.Dont
     RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
 local TWO_PI = 2 * math.pi
 local TEAMMATE_PENALTY = 60.0 -- metres of extra cost per teammate bot already going to the same flag
+local RESCUE_LIMIT = 4 -- defenders or responders per threatened flag
+local RESCUE_RANGE = 150.0 -- m for a flag short of assignments
+local NEAR_RESCUE_RANGE = 60.0 -- m for local relief when assigned guards are far away
+local RESCUE_TIME = 8.0 -- s before reconsidering an active rescue
 local ROOF_DEMOTE_DY = 2.5 -- m tolerance to match an unreachable roof goal against cached topY
 local ROOF_SKIP_DY = 2.0 -- m vertical clearance below an invalidated roof surface
 local BAD_GOAL_REPICK_COOLDOWN = 4.0 -- s minimum interval between reactive bad-goal repicks in Move
@@ -298,6 +302,7 @@ function Conquest.NewState()
     return {
         key = nil,                 -- the flag it goes for (Points key)
         timer = 0.0,               -- > 0: keep it
+        rescuing = false,
         offsetX = 0.0, offsetZ = 0.0, -- its own spot in the zone (fractions of the radius)
         goal = nil, goalFor = nil, -- the resolved spot and the flag it belongs to
         badGoalRepickAt = 0.0,
@@ -325,6 +330,88 @@ local function newObjective(flag)
     flag.patrolling = false
 end
 
+local function available(bot)
+    local o = bot.objective
+    return o and not o.escort and not o.retreating and not bot.revive and not bot.drive and not bot.flight
+        and not bot.player.inVehicle and not (bot.bounds and bot.bounds.outside)
+        and (not bot.order or bot.order.kind == "objective")
+end
+
+local function responding(bot, point, feet)
+    if not available(bot) then
+        return false
+    end
+    local flag = bot.objective.flag
+    -- Keep a committed slot through a brief fight, but release it for a revive or vehicle.
+    return (flag.rescuing and flag.timer > 0)
+        or (not (bot.combat and bot.combat.targetVisible) and flat(point.position, feet) <= NEAR_RESCUE_RANGE)
+end
+
+-- Revives are assigned after BeginTick. Count once per threatened flag on demand, using that same soldier snapshot.
+local function reliefCount(point, tick)
+    local key = point.key
+    local count = tick.relief[key]
+    if count then
+        return count
+    end
+    count = 0
+    for _, entry in ipairs(tick.alive) do
+        local bot = tick.botsById[entry.id]
+        local player = bot and bot.player or entry.player
+        if player and player.teamId == point.team then
+            if Points.IsInside(point, player) then
+                count += 1
+            elseif bot and bot.objective and bot.objective.flag.key == key and responding(bot, point, entry.position) then
+                count += 1
+                tick.incoming[entry.id] = key
+            end
+        end
+    end
+    tick.relief[key] = count
+    return count
+end
+
+-- Keep the ordinary choice cost separate from the responders available to a threatened flag.
+local function setFlag(bot, point, tick, rescuing)
+    local flag = bot.objective.flag
+    local key = point and point.key
+    flag.rescuing = rescuing
+    if flag.key == key then
+        return
+    end
+    local counts = tick.assigned[bot.player.teamId]
+    if counts then
+        if flag.key and counts[flag.key] then
+            counts[flag.key] -= 1
+        end
+        if key then
+            counts[key] = (counts[key] or 0) + 1
+        end
+    end
+    local id = bot.player.id
+    local old = tick.incoming and tick.incoming[id]
+    if old then
+        tick.relief[old] -= 1
+        tick.incoming[id] = nil
+    end
+    flag.key = key
+    if key and point.team == bot.player.teamId and tick.relief and tick.relief[key]
+        and not Points.IsInside(point, bot.player) then
+        local entry = Perception.Find(tick.alive, id)
+        if entry and responding(bot, point, entry.position) then
+            tick.relief[key] += 1
+            tick.incoming[id] = key
+        end
+    end
+end
+
+function Conquest.ClearFlag(bot, tick)
+    if bot.objective.flag.rescuing then
+        bot.objective.flag.timer = 0
+    end
+    setFlag(bot, nil, tick, false)
+end
+
 -- The flag this bot goes for this tick, or nil. tick.assigned[team][key] counts the team's bots per flag. Order:
 -- rescue a threatened flag within 150 m, keep a flag being captured, then the director's flag, else the nearest one.
 function Conquest.Choose(bot, feet, deltaTime, tick)
@@ -333,7 +420,7 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
     local team = bot.player.teamId
     local points = Points.List()
     if #points == 0 then
-        flag.key = nil
+        Conquest.ClearFlag(bot, tick)
         return nil
     end
     local current = Points.Get(flag.key)
@@ -347,38 +434,46 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
     end
     flag.timer -= deltaTime
 
-    -- Rescue a threatened flag nearby, unless the bot is capturing one now or following an explicit human squad order.
-    local holdingPoint = current ~= nil and flat(current.position, feet) < Points.Radius(current) * 1.5 and not Points.Secured(current, team)
-    if not holdingPoint and not o.squadLeadFlag then
-        local rescue, rescueDistance = nil, 150.0
+    local threatened = current and Points.Threatened(current, team)
+    if flag.rescuing then
+        if not current or not Points.Secured(current, team) or not available(bot) or o.squadLeadFlag then
+            flag.timer = 0
+        elseif threatened and flag.timer > 0 then
+            return current
+        end
+        flag.rescuing = false
+    end
+
+    -- Preserve a capture even outside the radius estimate when the game lists the soldier inside.
+    local inside = current and Points.IsInside(current, bot.player)
+    local holdingPoint = current and not Points.Secured(current, team)
+        and (inside or flat(current.position, feet) < Points.Radius(current) * 1.5)
+    if not holdingPoint and not threatened and not o.squadLeadFlag and available(bot)
+        and not (bot.combat and bot.combat.targetVisible) then
+        local rescue, rescueDistance = nil, RESCUE_RANGE
         for _, p in ipairs(points) do
-            if Points.Threatened(p, team) and p ~= current then
+            if Points.Threatened(p, team) then
                 local d = flat(p.position, feet)
-                if d < rescueDistance and assigned(p) < 4 then
+                if d < rescueDistance and (d <= NEAR_RESCUE_RANGE or assigned(p) < RESCUE_LIMIT)
+                    and tick.botsById and Perception.Find(tick.alive, bot.player.id)
+                    and reliefCount(p, tick) < RESCUE_LIMIT then
                     rescue, rescueDistance = p, d
                 end
             end
         end
         if rescue then
-            if flag.key ~= rescue.key then
-                Stats.Add("flagRescues")
-                Log.Limited("flag rescue", string.format("%s (team %d) -> RESCUE threatened flag %s %.0f m away", bot.name, team, rescue.name, rescueDistance))
-                -- Update the count now so the next bot choosing this tick sees it.
-                local counts = tick.assigned[team]
-                if counts then
-                    if flag.key and counts[flag.key] then
-                        counts[flag.key] -= 1
-                    end
-                    counts[rescue.key] = (counts[rescue.key] or 0) + 1
-                end
+            Stats.Add("flagRescues")
+            if assigned(rescue) >= RESCUE_LIMIT then
+                Stats.Add("flagRescueReplacements")
             end
+            Log.Limited("flag rescue", string.format("%s (team %d) -> RESCUE threatened flag %s %.0f m away", bot.name, team, rescue.name, rescueDistance))
             -- (Its own spot in the zone is kept; only the resolved goal is dropped.)
-            flag.key = rescue.key
+            flag.timer = RESCUE_TIME
+            setFlag(bot, rescue, tick, true)
             flag.patrolling = false
             flag.goalFor = nil
             bot.steer.detourTimer = 0
             bot.steer.progressMark = nil
-            flag.timer = 8.0
             o.why = string.format("rescue %s (contested, %.0f m)", rescue.name, rescueDistance)
             return rescue
         end
@@ -394,6 +489,10 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
     if current then
         local onPoint = flat(current.position, feet) < Points.Radius(current) * 1.5
         if not Points.Secured(current, team) then
+            if inside and not onPoint and (not o.squadLeadFlag or current.key == o.squadLeadFlag) then
+                Stats.Add("flagCaptureEdgeTicks")
+                onPoint = true
+            end
             -- Still capturing (or contested): stay on it until it is fully ours, whatever the timer says (unless a new squad order arrived).
             if (onPoint and (not o.squadLeadFlag or current.key == o.squadLeadFlag)) or flag.timer > 0 then
                 if onPoint then
@@ -496,18 +595,6 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
         end
     end
     flag.timer = 4 + math.random() * 2
-    if (chosen and chosen.key or nil) ~= flag.key then
-        -- (The team's count moves with the choice this same tick.)
-        local counts = tick.assigned[team]
-        if counts then
-            if flag.key and counts[flag.key] then
-                counts[flag.key] -= 1
-            end
-            if chosen then
-                counts[chosen.key] = (counts[chosen.key] or 0) + 1
-            end
-        end
-    end
     if chosen and chosen.key ~= flag.key then
         newObjective(flag)
         Stats.Add(Points.Secured(chosen, team) and "defendChoices" or "attackChoices")
@@ -516,7 +603,7 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
     elseif not chosen and flag.key then
         Log.Limited("no flag", string.format("%s (team %d) has no flag objective (nothing capturable)", bot.name, team))
     end
-    flag.key = chosen and chosen.key or nil
+    setFlag(bot, chosen, tick, false)
     o.why = why or "no flag objective"
     return chosen
 end

@@ -27,11 +27,12 @@ local Reinforcements = require('Reinforcements')
 local Objectives = {}
 
 -- This tick's counts: assigned[team][flagKey] bots going for a flag, insideByTeam[flagKey][team] of them inside it.
-local tick = { assigned = {}, insideByTeam = {} }
+-- relief[flagKey] counts available defenders. incoming[playerId] tracks which approaching bots contributed.
+local tick = { assigned = {}, insideByTeam = {}, relief = {}, incoming = {} }
 
 function Objectives.OnLevelLoaded()
     GameMode.SetFrontlinesPlantPhase(false)
-    tick = { assigned = {}, insideByTeam = {} }
+    tick = { assigned = {}, insideByTeam = {}, relief = {}, incoming = {} }
     Points.Reset()
     Mcoms.Reset()
     Director.Reset()
@@ -128,6 +129,10 @@ function Objectives.BeginTick(bots, deltaTime, alive)
         end
         GameMode.SetFrontlinesPlantPhase(arming ~= 0)
     end
+    tick.alive = alive
+    tick.botsById = nil
+    table.clear(tick.relief)
+    table.clear(tick.incoming)
     local plantMode = GameMode.HasPlantObjectives()
     if plantMode and not GameMode.IsFrontlines() then -- (Frontlines read them above)
         Mcoms.Update(deltaTime)
@@ -144,6 +149,7 @@ function Objectives.BeginTick(bots, deltaTime, alive)
             botsById[bot.player.id] = bot
         end
         Fortify.Update(deltaTime, alive, botsById)
+        tick.botsById = botsById
     end
     local assigned, insideByTeam = { {}, {} }, {}
     for _, bot in ipairs(bots) do
@@ -197,19 +203,13 @@ function Objectives.Think(bot, transform, deltaTime)
         o.escort = nil
     end
     if o.escort then
-        if o.flag.key then
-            local counts = tick.assigned[bot.player.teamId]
-            if counts and counts[o.flag.key] then
-                counts[o.flag.key] -= 1
-            end
-            o.flag.key = nil
-        end
+        Conquest.ClearFlag(bot, tick)
         o.point = nil
         return leaderGoal
     end
     if not flagMode() then
         o.point = nil
-        o.flag.key = nil
+        Conquest.ClearFlag(bot, tick)
         return nil
     end
     o.point = Conquest.Choose(bot, transform.trans, deltaTime, tick)

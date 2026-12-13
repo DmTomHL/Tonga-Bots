@@ -34,6 +34,26 @@ local function clearAll(bots)
     end
 end
 
+local function capturing(unit, point, team)
+    return point and not Points.Secured(point, team) and Points.IsCapturable(point)
+        and Points.IsInside(point, unit.bot.player)
+end
+
+local function trackAttack(unit, point)
+    local o = unit.bot.objective
+    local changed = o.directorKey ~= point.key or o.directorRole ~= 1
+    if changed then
+        o.directorKey = point.key
+        o.directorRole = 1
+        Stats.Add("directorAssignments")
+    end
+    local distance = flat(point.position, unit.position)
+    if changed or distance < o.directorBest - 10 then
+        o.directorBest = distance
+        o.directorProgressAt = Clock.now
+    end
+end
+
 local function updateTeam(team, units, objectives, logNow)
     local nf = #objectives
     local counts, guards = {}, {}
@@ -119,7 +139,13 @@ local function updateTeam(team, units, objectives, logNow)
         for _, u in ipairs(units) do
             local o = u.bot.objective
             local f = indexOf(o.directorKey)
-            if budget > 0 and o.directorRole == 2 and f and held(f) and guards[f] < guardCap(f) then
+            -- The soldier may have entered its chosen flag before a new assignment took effect.
+            local current = o.flag and o.flag.key and o.flag.key ~= o.directorKey and indexOf(o.flag.key)
+            if current and capturing(u, objectives[current], team) then
+                u.capture = current
+            elseif f and capturing(u, objectives[f], team) then
+                u.capture = f
+            elseif budget > 0 and o.directorRole == 2 and f and held(f) and guards[f] < guardCap(f) then
                 u.used = true
                 guards[f] += 1
                 counts[f] += 1
@@ -132,7 +158,7 @@ local function updateTeam(team, units, objectives, logNow)
                 if held(f) and guards[f] < guardCap(f) then
                     local maxGuardDist = (singleFrontHeld and f == singleFrontHeld) and 220 or 150
                     for _, u in ipairs(units) do
-                        if not u.used then
+                        if not u.used and not u.capture then
                             local d = flat(objectives[f].position, u.position)
                             if d <= maxGuardDist then
                                 local score = d - (guards[f] > 0 and 250 or 0) - (contested(f) and 300 or 0)
@@ -155,25 +181,29 @@ local function updateTeam(team, units, objectives, logNow)
             counts[bestFlag] += 1
             budget -= 1
         end
-        -- Attackers: commitment first (closing in, or inside), within the share.
+        -- Reserve the share for soldiers already capturing before counting those still on the way.
         local attackers = 0
         for _, u in ipairs(units) do
             attackers += u.used and 0 or 1
         end
         local share = hostile > 1 and ((attackers + hostile - 1) // hostile) or (attackers + 1)
         for _, u in ipairs(units) do
+            local f = u.capture
+            if f and counts[f] < share then
+                trackAttack(u, objectives[f])
+                u.used = true
+                counts[f] += 1
+                Stats.Add("directorCaptureKeeps")
+            end
+        end
+        for _, u in ipairs(units) do
             if not u.used then
                 local o = u.bot.objective
                 local f = indexOf(o.directorKey)
                 if f and o.directorRole == 1 and not held(f) then
-                    local d = flat(objectives[f].position, u.position)
-                    if d < o.directorBest - 10 then
-                        o.directorBest = d
-                        o.directorProgressAt = Clock.now
-                    end
-                    local inside = Points.IsInside(objectives[f], u.bot.player)
+                    trackAttack(u, objectives[f])
                     local progressing = Clock.now - o.directorProgressAt < 45
-                    if counts[f] < share and (hostile == 1 or progressing or inside) then
+                    if counts[f] < share and (hostile == 1 or progressing) then
                         u.used = true
                         counts[f] += 1
                     end
@@ -212,13 +242,7 @@ local function updateTeam(team, units, objectives, logNow)
                     end
                 end
                 if best then
-                    if o.directorKey ~= objectives[best].key or o.directorRole ~= 1 then
-                        o.directorKey = objectives[best].key
-                        o.directorRole = 1
-                        o.directorBest = flat(objectives[best].position, u.position)
-                        o.directorProgressAt = Clock.now
-                        Stats.Add("directorAssignments")
-                    end
+                    trackAttack(u, objectives[best])
                     u.used = true
                     counts[best] += 1
                 end
