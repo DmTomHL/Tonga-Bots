@@ -40,9 +40,60 @@ local gunnerRefused = {}   -- plane uniqueId -> Clock.now until which squad gunn
 local lostOnSpawn = {}     -- TankDeploys spawner key -> Clock.now until which plane deploys skip it
 local AA_MEMORY = 90.0     -- s an AA gun's spot is kept
 local AA_RADIUS = 350.0    -- m (flat) round it: no runs on targets there
-local AIR_ATTACK_MIN = 200.0 -- m (flat): an enemy plane closer than this isn't picked (it's past before the turn)
-local AIR_DIVE_MIN = 120.0 -- m: an air target's run starts from this close (DIVE_MIN for soldiers)
-local AIR_BREAK = 60.0     -- m (3D): closer to an enemy plane, break off (no ramming)
+local AIR_ATTACK_MIN = 55.0  -- m (3D): acquire merging/turning fighters down to collision guard (was 200 m flat)
+local AIR_BREAK = 58.0       -- m (3D): anti-ramming separation floor (was 60 m)
+local AIR_CHASE_MAX_TIME = 25.0 -- s: cap continuous air chase so bombing and strafing runs are not starved
+local AIR_CHASE_COOLDOWN = 20.0 -- s: after a capped air chase, prefer ground/bomb runs before re-picking non-revenge air
+-- Air-to-air BFM parameters: receding-horizon maneuver scoring, 3D lift-vector flight control,
+-- and jerk-damped ballistic lead with LOS angular-rate feedforward.
+local BFM_CORNER_SPEED = 76.5    -- m/s: fighter corner speed for tightest sustained turn radius
+local BFM_ROLL_KP_LV = 2.99      -- rad^-1: 3D lift-vector roll alignment gain onto maneuver plane
+local BFM_ROLL_KD_LV = 0.33      -- s: large-angle roll-rate damping
+local BFM_PITCH_PULL = 4.58      -- rad^-1: turn pull gain (full stick for ATA >= 0.22 rad)
+local BFM_PITCH_KD = 0.34        -- s: fine-track body-frame pitch-rate damping (fades out above 0.45 rad)
+local BFM_GUN_ROLL_KP = 2.51     -- fine gun-track stabilized roll gain
+local BFM_GUN_ROLL_KD = 0.62     -- s: fine gun-track roll damping to prevent wing-rock
+local BFM_GUN_PITCH_KP = 10.50   -- rad^-1: body-frame gun pitch gain inside weapon envelope
+local BFM_GUN_YAW_KP = 9.01      -- rad^-1: body-frame rudder gain inside weapon envelope
+local BFM_LOS_FF_GAIN = 1.09     -- LOS angular-rate feedforward gain for turning shots
+local BFM_ACCEL_LEAD_K = 0.46    -- peak 2nd-order centripetal lead on steady turns (damped under high jerk)
+local BFM_ACCEL_CAP = 62.0       -- m/s^2: max tracked target turn accel (~6.3 G)
+local BFM_FIRE_RANGE = 440.0     -- m: air-to-air effective cannon engagement range
+local BFM_FIRE_MISS = 12.0       -- m: air gunnery fire-cone miss band (wingspan plus turn lead margin)
+local BFM_FIRE_CONE_MAX = 0.072  -- rad (~4.1 deg): air-to-air snapshot fire cone cap
+local BFM_FINE_ATA = 0.20        -- rad (~11.5 deg): switch between 3D lift-vector roll and fine gun track
+local BFM_EML_DT = 0.50          -- s: per-step rollout timestep (3 steps = 1.5 s lookahead)
+local BFM_EML_TURN_RATE = 0.85   -- rad/s: kinematic rollout fighter turn rate
+local BFM_EML_WEZ_W = 2.27       -- offensive firing-window score weight
+local BFM_EML_ATA_W = 2.29       -- offensive antenna train angle alignment weight
+local BFM_EML_AA_W = 0.86        -- offensive tail-aspect (6-o'clock) positioning weight
+local BFM_EML_DEF_W = 3.65       -- defensive enemy-WEZ threat avoidance penalty
+local BFM_EML_ENG_W = 0.0045     -- specific-energy advantage weight (per meter Es)
+local BFM_THREAT_RANGE = 370.0   -- m: proactive 6-o'clock threat radar range
+local BFM_THREAT_CONE = 0.50     -- rad (~29 deg): enemy nose cone pointing at our rear hemisphere
+local BFM_DEF_HOLD = 1.6         -- s: defensive hold after taking air-to-air hits from rear
+local BFM_SCISS_RANGE = 175.0    -- m: close-range attacker triggers throttle-cut rolling scissors option
+local BFM_SCISS_THROTTLE = 0.25  -- throttle cut during rolling scissors to force overshoot
+local BFM_SCISS_FREQ = 2.65      -- rad/s: rolling-scissors reversal weave frequency
+local BFM_ANTI_INVERT_AGL = 230.0 -- m: hard deck below which inverted BFM pull is clamped upright
+local BFM_INVERT_MIN_ATA = 0.55   -- rad: minimum off-nose angle before allowing an inverted lift-vector roll
+local BFM_INVERT_MAX_DESY = -0.35 -- unit world-up dot: desired direction must point steeply below horizon to allow inversion
+local BFM_UPRIGHT_MIN_BUP = 0.15  -- unit body-up dot floor when computing upright lift-vector roll
+local BFM_UPRIGHT_MAX_BANK = 1.32 -- rad (~76 deg): world bank cap when staying upright
+local BFM_TERRAIN_DECK = 158.0   -- m: minimum AGL / aheadClearance below which BFM biases nose upward
+local BFM_SOFT_AREA_R = 840.0    -- m: soft inward combat-area bias inside BFM
+local BFM_SOFT_CEILING = 740.0   -- m AGL: softly bias vertical dogfights down without exiting BFM
+local BFM_CEILING_MARGIN = 950.0 -- m over AGL_TARGET: hard ceiling during air-to-air BFM
+local BFM_BREAK_HOLD = 0.85      -- s: brief anti-ramming offset before immediate re-engagement
+local BFM_MERGE_TTC = 0.90       -- s: head-on anti-ramming lead time when closing fast
+local BFM_MERGE_BREAK_MAX = 145.0 -- m: cap on closing-scaled head-on break distance
+local BFM_THREAT_PERIOD = 0.25   -- s: interval for rear-hemisphere air threat scan (matches 4 Hz Vehicles.List)
+local BFM_THREAT_MAX_CHECKS = 3  -- max nearest rear-hemisphere threats checked with heightOverGround per scan
+local ZERO_VEC = vector.create(0, 0, 0)
+local AHEAD_SIDES = { 0, -0.6, 0.6 }
+local airplaneTypeCache = {} -- controllableType -> bool (avoids per-tick :lower():find())
+local threatCandidates = {} -- reusable scratch array for findAirThreat
+local threatDists = {}      -- reusable scratch distances parallel to threatCandidates
 -- Hit by an enemy plane's guns: a break turn toward it, then it's the preferred target (a 3 s break, 9 s apart).
 local EVADE_TIME = 3.0
 local EVADE_COOLDOWN = 9.0
@@ -76,12 +127,6 @@ local SLOW_NOSE = -0.12    -- rad
 local SLOW_BANK = 0.35     -- rad
 -- (Lower let slow planes nose down into rising ground.)
 local SLOW_MIN_AGL = 150.0 -- m over the highest ground ahead: lower, the nose only level
--- Closing on an enemy plane ahead: throttle eased so the chase doesn't overshoot (~3 s of a BFV closing). Not under
--- EASE_MIN_SPEED (stall).
-local EASE_RANGE = 300.0
-local EASE_CLOSING = 10.0  -- m/s
-local EASE_THROTTLE_MIN = 0.35
-local EASE_MIN_SPEED = 68.0
 -- Bursts by the gun's heat: a plane MG overheats after ~48 rounds (2.9 s at 1000 rpm). Passes fire ~1 s, so this only
 -- cuts a long chase; the pause also lets the spread settle.
 local BURST_MAX = 2.4      -- s of fire before a pause
@@ -122,7 +167,27 @@ function Flying.Reset()
     gunners = {}
     lastTrace = {}
     flights = {}
+    airplaneTypeCache = {}
+    threatCandidates = {}
+    threatDists = {}
     traced = { n = 0, near = 0, idx = 0, up = {}, side = {} }
+end
+
+local function isAirplaneEntry(plane)
+    if plane.airplane ~= nil then
+        return plane.airplane
+    end
+    local tName = plane.type
+    if type(tName) ~= "string" then
+        return false
+    end
+    local cached = airplaneTypeCache[tName]
+    if cached ~= nil then
+        return cached
+    end
+    local res = tName:lower():find("airplane", 1, true) ~= nil
+    airplaneTypeCache[tName] = res
+    return res
 end
 
 -- For a real gun hit (Combat's damage hook): what the tracer said of the pilot's latest arriving round.
@@ -198,28 +263,41 @@ end
 -- The target's velocity in f.targetVel (and smoothed centripetal turn accel in f.targetAccel for air targets),
 -- smoothed over ~0.3 s (ground only, a plane's climb or sink too).
 local function trackTarget(f, target, deltaTime)
-    if f.targetSeen and f.targetSeen.id == target.id and deltaTime > 0 then
-        local raw = (target.position - f.targetSeen.position) / deltaTime
+    if f.targetSeenId == target.id and f.targetSeenPos and deltaTime > 0 then
+        local raw = (target.position - f.targetSeenPos) / deltaTime
+        local rawMag = vector.magnitude(raw)
         local prevVel = f.targetVel or vector.create(0, 0, 0)
-        local ease = math.min(1, deltaTime * 3)
-        local nextVel = prevVel + (vector.create(raw.x, target.air and raw.y or 0, raw.z) - prevVel) * ease
-        if target.air then
-            local rawAcc = (nextVel - prevVel) / deltaTime
-            local accMag = vector.magnitude(rawAcc)
-            if accMag > 30.0 then
-                rawAcc = rawAcc * (30.0 / accMag)
+        if not target.air or rawMag < 165.0 then
+            local ease = math.min(1, deltaTime * (target.air and 20 or 3))
+            local nextVel = prevVel + (vector.create(raw.x, target.air and raw.y or 0, raw.z) - prevVel) * ease
+            if target.air then
+                local rawAcc = (nextVel - prevVel) / deltaTime
+                local accMag = vector.magnitude(rawAcc)
+                if accMag > BFM_ACCEL_CAP then
+                    rawAcc = rawAcc * (BFM_ACCEL_CAP / accMag)
+                end
+                local prevAcc = f.targetAccel or ZERO_VEC
+                local jerkRaw = vector.magnitude(rawAcc - prevAcc) / deltaTime
+                f.targetJerk = (f.targetJerk or 0.0) + (math.min(jerkRaw, 220.0) - (f.targetJerk or 0.0)) * math.min(1, deltaTime * 4.5)
+                f.targetAccel = prevAcc + (rawAcc - prevAcc) * math.min(1, deltaTime * 8.0)
+            else
+                f.targetAccel = ZERO_VEC
+                f.targetJerk = 0.0
             end
-            local prevAcc = f.targetAccel or vector.create(0, 0, 0)
-            f.targetAccel = prevAcc + (rawAcc - prevAcc) * math.min(1, deltaTime * 4)
-        else
-            f.targetAccel = vector.create(0, 0, 0)
+            f.targetVel = nextVel
         end
-        f.targetVel = nextVel
     else
-        f.targetVel = vector.create(0, 0, 0)
-        f.targetAccel = vector.create(0, 0, 0)
+        -- Seed initial air velocity from target nose direction (~78 m/s) so tick-1 lead does not lag at 0 m/s.
+        if target.air and target.vehicle and target.vehicle.isValid and target.vehicle.transform then
+            f.targetVel = target.vehicle.transform.forward * 78.0
+        else
+            f.targetVel = ZERO_VEC
+        end
+        f.targetAccel = ZERO_VEC
+        f.targetJerk = 0.0
     end
-    f.targetSeen = { id = target.id, position = target.position }
+    f.targetSeenId = target.id
+    f.targetSeenPos = target.position
 end
 
 -- A loaded bomb rack's fall, m/s^2 (vehicle:GetWeaponAmmo gravity: its BulletEntityData Gravity), or nil with none.
@@ -518,8 +596,6 @@ local CEILING_DIVE = -0.2   -- rad nose down coming back under the ceiling
 -- nose sit steadily off target.)
 local FIRE_CONE = 0.006     -- rad off the target, heading and pitch
 local FIRE_MISS = 2.5       -- m
--- (A plane target: half a wingspan; at 2.5 m dogfights never fired.)
-local FIRE_MISS_AIR = 6.0   -- m
 local FIRE_CONE_MAX = 0.03  -- rad
 local TERRAIN_AHEAD = { 250, 500, 750 } -- m along the heading: the cruise height is held over the highest of them
 local DIVE_ROLL_LEAD = 0.5  -- s ahead on the heading error's own rate, the dive's bank want
@@ -682,6 +758,7 @@ function Flying.OnVehicleDamage(vehicle, damage, giver, isBullet)
             if f.target then
                 Stats.Add("planeAARunsDropped")
                 f.target, f.targetAir, f.targetGround, f.diving, f.runKind, f.prevAlong, f.extendUntil = nil, nil, nil, false, nil, nil, Clock.now + EXTEND_TIME
+                f.airChaseStart = nil
             end
             Log.Limited("plane aa", string.format("%s's %s hit by %s's %s (%.0f) at [%.0f, %.0f, %.0f] - runs near it dropped for %.0f s",
                 f.pilot or "?", f.short, giver.name, tostring(shooter.controllableType):match("[^/]+$") or "?", damage, at.x, at.y, at.z, AA_MEMORY))
@@ -689,6 +766,7 @@ function Flying.OnVehicleDamage(vehicle, damage, giver, isBullet)
     end
     if shooter and shooter.isValid and giver.teamId ~= f.team and tostring(shooter.controllableType):lower():find("airplane", 1, true) then
         f.planeHitAt, f.planeHitBy, f.planeHitName = Clock.now, shooter, giver.name
+        f.revengeId, f.revengeUntil = shooter.uniqueId, Clock.now + REVENGE_TIME
     end
     f.hurt = f.hurt or {}
     table.insert(f.hurt, { at = Clock.now, damage = damage, giver = giver and giver.name or "?", bullet = isBullet })
@@ -805,18 +883,29 @@ local function openSky(position)
     return RaycastManager:Raycast(from, from + vector.create(0, SKY_CHECK, 0), GROUND_FLAGS) == nil
 end
 
+local function inPlaneArea(q, middle)
+    return not middle or (q.x - middle.x) ^ 2 + (q.z - middle.z) ^ 2 < PLANE_AREA_RADIUS * PLANE_AREA_RADIUS
+end
+
 -- An enemy plane worth a chase: minAgl m+ over the ground and, with this plane, inside PLANE_AREA_RADIUS of the middle
--- (low chases met terrain; chases out of the area flew into mountains).
+-- (low chases met terrain; chases out of the area flew into mountains). Pass onGround=true so planes skimming <= 8 m
+-- above terrain/runways hit the near-ground fallback ray instead of falling back to 1000 m.
 local function airInReach(position, p, minAgl)
     local middle = mapMiddle()
-    local function inside(q)
-        return not middle or (q.x - middle.x) ^ 2 + (q.z - middle.z) ^ 2 < PLANE_AREA_RADIUS * PLANE_AREA_RADIUS
-    end
-    return inside(position) and inside(p) and heightOverGround(position, false) > minAgl
+    return inPlaneArea(position, middle) and inPlaneArea(p, middle) and heightOverGround(position, true) > minAgl
 end
 
 function attackTarget(bot, f, p, heading)
+    local prevAirChaseStart = f.airChaseStart
     if f.target then
+        if f.targetAir and prevAirChaseStart and Clock.now - prevAirChaseStart >= AIR_CHASE_MAX_TIME then
+            f.target, f.targetAir, f.targetGround, f.diving, f.runKind, f.prevAlong = nil, nil, nil, false, nil, nil
+            f.airChaseStart = nil
+            f.extendUntil = Clock.now + EXTEND_TIME
+            f.airChaseCooldownUntil = Clock.now + EXTEND_TIME + AIR_CHASE_COOLDOWN
+            Stats.Add("planeAirChaseCaps")
+            return nil
+        end
         local entry = nil
         if f.targetAir then
             entry = airEntry(f.targetAir, bot.player.teamId)
@@ -825,47 +914,51 @@ function attackTarget(bot, f, p, heading)
         else
             entry = Perception.Find(Perception.Alive(), f.target)
         end
-        -- (A chase dropped once its plane is low or out of the area: see airInReach.)
-        if entry and entry.air and not airInReach(entry.position, p, AIR_TARGET_AGL * 0.6) then
+        -- (A chase dropped once its plane is low or out of the area: see airInReach; lower keep floor for hysteresis.)
+        if entry and entry.air and not airInReach(entry.position, p, AIR_TARGET_AGL * 0.60) then
             entry = nil
+        end
+        if entry and entry.air then
+            f.airChaseStart = f.airChaseStart or Clock.now
         end
         if entry then
             return entry
         end
         f.target, f.targetAir, f.targetGround, f.diving, f.runKind, f.prevAlong = nil, nil, nil, false, nil, nil
+        f.airChaseStart = nil
     end
     if Clock.now < (f.targetPick or 0) + 1.0 then
         return nil
     end
     f.targetPick = Clock.now
     local best, bestRange, bestReal = nil, ATTACK_RANGE, nil
-    -- Enemy planes first, AIR_ATTACK_MIN m out and on, ranked at half their range against soldiers.
+    local canBomb = not f.noBombs and Clock.now >= (f.bombsEmptyUntil or 0) and bombGravity(f.vehicle, f) ~= nil
+    local airOnCooldown = Clock.now < (f.airChaseCooldownUntil or 0)
+    -- Enemy planes: fighters without ready bombs get 360-deg BFM awareness; planes with bombs ready keep forward-cone
+    -- and armour priority unless retaliating against a revenge attacker, and capped chases cool down before re-engaging.
     -- (Vehicles.List, not Vehicles.Planes: those are Airborne's paratrooper transports.)
     for _, plane in ipairs(Vehicles.List()) do
-        local entry = tostring(plane.type):lower():find("airplane", 1, true) and airEntry(plane.entity, bot.player.teamId)
-        -- (Not one flying at this plane within 60 deg: head-on chases collide. Read by its nose: Vehicles.List's
-        -- velocity drops anything over 30 m/s as a teleport.)
-        local nose = entry and plane.entity.transform.forward
-        local dx, dz = p.x - (entry and entry.position.x or 0), p.z - (entry and entry.position.z or 0)
-        local toward = nose and (nose.x * dx + nose.z * dz) > 0.5 * math.sqrt(nose.x * nose.x + nose.z * nose.z) * math.sqrt(dx * dx + dz * dz)
-        if entry and not toward and plane.entity.uniqueId ~= f.vehicle.uniqueId then
-            local range = math.sqrt((entry.position.x - p.x) ^ 2 + (entry.position.z - p.z) ^ 2)
-            local off = math.abs(wrapPi(math.atan2(entry.position.x - p.x, entry.position.z - p.z) - heading))
-            -- (The plane that shot this one: ranked at a quarter of its range, and wider off the nose.)
+        local entry = isAirplaneEntry(plane) and airEntry(plane.entity, bot.player.teamId)
+        if entry and plane.entity.uniqueId ~= f.vehicle.uniqueId then
             local revenge = f.revengeId == plane.entity.uniqueId and Clock.now < (f.revengeUntil or 0)
-            local weight = revenge and 0.25 or 0.5
-            local cost = range * weight + CLAIM_PENALTY * claimed(entry.id, f)
-            if cost < bestRange and range > AIR_ATTACK_MIN and (off < ATTACK_CONE or revenge and off < 1.5)
-                and airInReach(entry.position, p, AIR_TARGET_AGL) then
-                best, bestRange, bestReal = entry, cost, range
-                if revenge then
-                    Stats.Add("planeRevengePicks")
+            if revenge or not airOnCooldown then
+                local dx, dy, dz = entry.position.x - p.x, entry.position.y - p.y, entry.position.z - p.z
+                local range = math.sqrt(dx * dx + dy * dy + dz * dz)
+                local off = math.abs(wrapPi(math.atan2(dx, dz) - heading))
+                local inCone = revenge or not canBomb or off < ATTACK_CONE
+                local weight = revenge and 0.25 or (canBomb and 0.75 or 0.50)
+                local cost = range * weight + off * 75.0 + CLAIM_PENALTY * claimed(entry.id, f)
+                if inCone and cost < bestRange and range > AIR_ATTACK_MIN
+                    and airInReach(entry.position, p, AIR_TARGET_AGL) then
+                    best, bestRange, bestReal = entry, cost, range
+                    if revenge then
+                        Stats.Add("planeRevengePicks")
+                    end
                 end
             end
         end
     end
     -- Crewed enemy vehicles, for a plane with bombs only (guns barely scratch armour).
-    local canBomb = not f.noBombs and Clock.now >= (f.bombsEmptyUntil or 0) and bombGravity(f.vehicle, f) ~= nil
     if canBomb then
         for _, v in ipairs(Vehicles.List()) do
             local entry = groundEntry(v, bot.player.teamId)
@@ -904,6 +997,7 @@ function attackTarget(bot, f, p, heading)
         f.pickOff = math.abs(wrapPi(math.atan2(best.position.x - p.x, best.position.z - p.z) - heading))
     end
     f.target, f.targetAir, f.targetGround = best and best.id, best and best.vehicle, best and best.ground
+    f.airChaseStart = (best and best.air) and (prevAirChaseStart or Clock.now) or nil
     return best
 end
 
@@ -1060,6 +1154,489 @@ local function arcPoint(p, flatSpeed, w, track, vy, s)
         flatSpeed / w * (math.sin(track + w * s) - math.sin(track)))
 end
 
+-- Proactive 6-o'clock threat radar: returns the closest reachable enemy plane within BFM_THREAT_RANGE
+-- behind/abeam our 3-9 line whose nose points within BFM_THREAT_CONE of us, or nil.
+local function findAirThreat(bot, f, p, fwd, minAgl)
+    local middle = mapMiddle()
+    if not inPlaneArea(p, middle) then
+        return nil
+    end
+    local myId = f.vehicle.uniqueId
+    local myTeam = bot.player.teamId
+    local cosCone = math.cos(BFM_THREAT_CONE)
+    local count = 0
+    for _, plane in ipairs(Vehicles.List()) do
+        local ent = plane.entity
+        if ent and ent.isValid and ent.uniqueId ~= myId and isAirplaneEntry(plane) then
+            local entry = airEntry(ent, myTeam)
+            if entry and inPlaneArea(entry.position, middle) then
+                local rx, ry, rz = entry.position.x - p.x, entry.position.y - p.y, entry.position.z - p.z
+                local dist = math.sqrt(rx * rx + ry * ry + rz * rz)
+                if dist > 10.0 and dist < BFM_THREAT_RANGE
+                    and (count < BFM_THREAT_MAX_CHECKS or dist < threatDists[count]) then
+                    local invD = 1.0 / dist
+                    local lx, ly, lz = rx * invD, ry * invD, rz * invD
+                    local ownDot = lx * fwd.x + ly * fwd.y + lz * fwd.z
+                    local ef = ent.transform.forward
+                    local enemyAimDot = -(lx * ef.x + ly * ef.y + lz * ef.z)
+                    -- Rear hemisphere (behind 3-9 line) with enemy nose pointing at us.
+                    if ownDot < -0.18 and enemyAimDot > cosCone then
+                        local pos = count < BFM_THREAT_MAX_CHECKS and (count + 1) or count
+                        if count < BFM_THREAT_MAX_CHECKS then
+                            count = pos
+                        end
+                        while pos > 1 and dist < threatDists[pos - 1] do
+                            threatCandidates[pos] = threatCandidates[pos - 1]
+                            threatDists[pos] = threatDists[pos - 1]
+                            pos -= 1
+                        end
+                        threatCandidates[pos] = entry
+                        threatDists[pos] = dist
+                    end
+                end
+            end
+        end
+    end
+    local bestEntry = nil
+    for i = 1, count do
+        local cand = threatCandidates[i]
+        local floorAgl = cand.id == f.target and (minAgl * 0.60) or minAgl
+        if not bestEntry and heightOverGround(cand.position, true) > floorAgl then
+            bestEntry = cand
+        end
+        threatCandidates[i] = nil
+        threatDists[i] = nil
+    end
+    return bestEntry
+end
+
+-- Zero-allocation 1.5 s kinematic rollout scorer for candidate 3D maneuver directions.
+-- Scores WEZ alignment, antenna train angle, tail aspect, enemy-WEZ threat, specific energy, and terrain deck.
+local function scoreBfmRollout(px, py, pz, fx, fy, fz, spd, bpx, bpy, bpz, bvx, bvy, bvz, bax, bay, baz, bfx, bfy, bfz, mx, my, mz, wantSpd, floorY)
+    local sx, sy, sz = px, py, pz
+    local sfx, sfy, sfz = fx, fy, fz
+    local sv = math.max(spd, 52.0)
+    local ex, ey, ez = bpx, bpy, bpz
+    local evx, evy, evz = bvx, bvy, bvz
+    local dt = BFM_EML_DT
+    local maxTurn = BFM_EML_TURN_RATE * dt
+    local score = 0.0
+
+    for step = 1, 3 do
+        -- Rotate ownship forward vector toward candidate maneuver direction at realistic turn rate
+        local cA = math.clamp(sfx * mx + sfy * my + sfz * mz, -1.0, 1.0)
+        local ang = math.acos(cA)
+        if ang > 1e-3 then
+            local fr = math.min(1.0, maxTurn / ang)
+            local nx = sfx * (1.0 - fr) + mx * fr
+            local ny = sfy * (1.0 - fr) + my * fr
+            local nz = sfz * (1.0 - fr) + mz * fr
+            local nl = math.max(math.sqrt(nx * nx + ny * ny + nz * nz), 1e-4)
+            sfx, sfy, sfz = nx / nl, ny / nl, nz / nl
+        end
+        -- Kinematic energy exchange (thrust vs gravity climb/dive)
+        local aThr = (wantSpd - sv) * 0.48
+        local aGrav = -9.81 * sfy * 1.15
+        sv = math.clamp(sv + (aThr + aGrav) * dt, 48.0, 120.0)
+        sx = sx + sfx * sv * dt
+        sy = sy + sfy * sv * dt
+        sz = sz + sfz * sv * dt
+
+        -- Advance bandit along its curved turning trajectory (damped accel over 1.5 s)
+        local damp = step == 1 and 0.65 or step == 2 and 0.35 or 0.15
+        evx = evx + bax * dt * damp
+        evy = evy + bay * dt * damp
+        evz = evz + baz * dt * damp
+        local evm = math.max(math.sqrt(evx * evx + evy * evy + evz * evz), 1.0)
+        local evClamp = math.clamp(evm, 50.0, 115.0)
+        evx, evy, evz = evx * (evClamp / evm), evy * (evClamp / evm), evz * (evClamp / evm)
+        ex, ey, ez = ex + evx * dt, ey + evy * dt, ez + evz * dt
+        local efx, efy, efz = evx / evClamp, evy / evClamp, evz / evClamp
+
+        local rx, ry, rz = ex - sx, ey - sy, ez - sz
+        local dist = math.max(math.sqrt(rx * rx + ry * ry + rz * rz), 1.0)
+        local invD = 1.0 / dist
+        local lx, ly, lz = rx * invD, ry * invD, rz * invD
+
+        local ownDot = sfx * lx + sfy * ly + sfz * lz          -- +1 = nose on bandit
+        local aspectDot = efx * lx + efy * ly + efz * lz       -- +1 = on bandit's 6-o'clock
+        local enemyAimDot = -(efx * lx + efy * ly + efz * lz)  -- +1 = bandit pointing at us
+
+        -- Offensive WEZ and geometry value.
+        local rangeScore = dist < 440.0 and (1.0 - math.abs(dist - 210.0) / 340.0) or math.max(0.0, 0.35 - (dist - 440.0) * 0.0005)
+        local ownWez = (dist > 65.0 and dist < 430.0 and ownDot > 0.96) and BFM_EML_WEZ_W or 0.0
+        -- Defensive enemy-WEZ penalty to spoil enemy gun track.
+        local enemyThreat = (dist < 420.0 and enemyAimDot > 0.86) and (BFM_EML_DEF_W * ((enemyAimDot - 0.86) / 0.14) * (1.0 - dist / 460.0)) or 0.0
+        -- Anti-ramming collision penalty.
+        local ramPen = dist < 62.0 and ((62.0 - dist) * 0.12) or 0.0
+        -- Specific energy Es advantage (altitude + v^2 / 2g).
+        local esDiff = (sy - ey) + (sv * sv - evClamp * evClamp) / 19.62
+        -- Corner speed discipline bonus (peak pitch authority at BFM_CORNER_SPEED).
+        local cornerPen = math.abs(sv - BFM_CORNER_SPEED) * 0.015
+        -- Hard-deck terrain safety penalty
+        local deckPen = (sy < floorY + 95.0) and ((floorY + 95.0 - sy) * 0.15) or 0.0
+
+        local wStep = step == 1 and 0.45 or step == 2 and 0.35 or 0.20
+        score += wStep * (ownWez + BFM_EML_ATA_W * ownDot + BFM_EML_AA_W * aspectDot + 0.55 * rangeScore
+            + BFM_EML_ENG_W * math.clamp(esDiff, -220.0, 220.0) - enemyThreat - ramPen - cornerPen - deckPen)
+    end
+    return score
+end
+
+-- Zero-allocation candidate evaluator helper for computeAirBfm (no per-tick closure).
+local function tryBfmCandidate(px, py, pz, fx, fy, fz, spd, bpx, bpy, bpz, bvx, bvy, bvz, bax, bay, baz, bfx, bfy, bfz,
+    cx, cy, cz, cSpd, cMode, prevMode, floorY, bestScore, bestX, bestY, bestZ, bestSpd, bestMode)
+    local cl = math.max(math.sqrt(cx * cx + cy * cy + cz * cz), 1e-4)
+    local nx, ny, nz = cx / cl, cy / cl, cz / cl
+    local sc = scoreBfmRollout(px, py, pz, fx, fy, fz, spd,
+        bpx, bpy, bpz, bvx, bvy, bvz, bax, bay, baz, bfx, bfy, bfz,
+        nx, ny, nz, cSpd, floorY)
+    if cMode == prevMode then
+        sc += 0.22
+    end
+    if sc > bestScore then
+        return sc, nx, ny, nz, cSpd, cMode
+    end
+    return bestScore, bestX, bestY, bestZ, bestSpd, bestMode
+end
+
+-- Air-to-air tactical BFM controller: receding-horizon maneuver selection, out-of-plane gun defense,
+-- soft area containment, 2-iteration acceleration-compensated gun lead, and LOS angular-rate feedforward.
+local function computeAirBfm(bot, f, t, p, agl, middle, away, target, deltaTime)
+    trackTarget(f, target, deltaTime)
+    local tp = target.position
+    local rx, ry, rz = tp.x - p.x, tp.y - p.y, tp.z - p.z
+    local gap = math.max(math.sqrt(rx * rx + ry * ry + rz * rz), 1.0)
+    local invG = 1.0 / gap
+    local lx, ly, lz = rx * invG, ry * invG, rz * invG
+
+    local fwd, right, up = t.forward, t.right, t.up
+    local ef = (target.vehicle and target.vehicle.isValid and target.vehicle.transform)
+        and target.vehicle.transform.forward or ZERO_VEC
+    local tv = f.targetVel or ZERO_VEC
+    local ta = f.targetAccel or ZERO_VEC
+    local ov = f.velocity or (fwd * math.max(f.speed, 65.0))
+
+    local closing = -((tv.x - ov.x) * lx + (tv.y - ov.y) * ly + (tv.z - ov.z) * lz)
+    local ownDot = math.clamp(fwd.x * lx + fwd.y * ly + fwd.z * lz, -1.0, 1.0)
+    local enemyAimDot = math.clamp(-(ef.x * lx + ef.y * ly + ef.z * lz), -1.0, 1.0)
+    local enemyAta = math.acos(enemyAimDot)
+    local aspect = math.acos(math.clamp(ef.x * lx + ef.y * ly + ef.z * lz, -1.0, 1.0))
+
+    -- 2-iteration 3D ballistic and jerk-adaptive centripetal acceleration lead.
+    -- Steady turns use full BFM_ACCEL_LEAD_K; high-jerk jinking damps accel lead to 30% so aim stays centered.
+    local gun = gunLine(f.vehicle)
+    local ax, ay, az = rx, ry, rz
+    if gun then
+        local ownFwdSpd = math.max(ov.x * fwd.x + ov.y * fwd.y + ov.z * fwd.z, 0.0)
+        local rSpd = gun.speed + ownFwdSpd
+        local jerkFrac = math.clamp(((f.targetJerk or 0.0) - 35.0) / 110.0, 0.0, 1.0)
+        local effAccK = BFM_ACCEL_LEAD_K * (1.0 - 0.70 * jerkFrac)
+        local tf = gap / rSpd
+        local ak = effAccK * tf * tf
+        ax = rx + tv.x * tf + ta.x * ak
+        ay = ry + tv.y * tf + ta.y * ak
+        az = rz + tv.z * tf + ta.z * ak
+        local aimLen = math.sqrt(ax * ax + ay * ay + az * az)
+        tf = aimLen / rSpd
+        ak = effAccK * tf * tf
+        ax = rx + tv.x * tf + ta.x * ak
+        ay = ry + tv.y * tf + ta.y * ak + 0.5 * gun.gravity * tf * tf
+        az = rz + tv.z * tf + ta.z * ak
+    end
+    local aimMag = math.max(math.sqrt(ax * ax + ay * ay + az * az), 1e-4)
+    local aimX, aimY, aimZ = ax / aimMag, ay / aimMag, az / aimMag
+    local aimAta = math.acos(math.clamp(fwd.x * aimX + fwd.y * aimY + fwd.z * aimZ, -1.0, 1.0))
+
+    -- LOS angular velocity in body frame for gun-track feedforward.
+    local rvx, rvy, rvz = tv.x - ov.x, tv.y - ov.y, tv.z - ov.z
+    f.bfmLosPitchRate = math.clamp((rvx * up.x + rvy * up.y + rvz * up.z) * invG, -1.2, 1.2)
+    f.bfmLosYawRate = math.clamp((rvx * right.x + rvy * right.y + rvz * right.z) * invG, -1.2, 1.2)
+
+    -- Horizontal perpendicular vector to LOS (cross(worldUp, los) = (lz, 0, -lx))
+    local sl = math.sqrt(lx * lx + lz * lz)
+    local sx, sz = sl > 1e-3 and (lz / sl) or right.x, sl > 1e-3 and (-lx / sl) or right.z
+    local turnSign = (sx * right.x + sz * right.z) >= 0 and 1.0 or -1.0
+
+    -- Dynamic pursuit speed target:
+    --   * Turning hard (aimAta >= 0.38): corner speed (76.5 m/s) for tightest turn radius.
+    --   * Closing into WEZ (gap > 205 m, aimAta < 0.38): full throttle (105 m/s) to close on extending targets.
+    --   * Saddled on 6-o'clock (gap <= 205 m): match target speed to stay in range without overshooting.
+    local pursuitSpd = BFM_CORNER_SPEED
+    if aimAta < 0.38 then
+        if gap > 205.0 and closing < 15.0 then
+            pursuitSpd = 105.0
+        elseif gap <= 205.0 and aspect < 1.25 then
+            pursuitSpd = math.clamp(f.speed - closing * 0.85, 64.0, 94.0)
+        end
+    end
+
+    -- Immediate anti-ramming offset inside breakDist (scales with head-on closing speed so 160 m/s merges
+    -- break ~0.9 s before impact along a deterministic right-of-way side rather than turning into each other).
+    local floorY = p.y - math.min(agl, f.aheadClearance or agl)
+    local desX, desY, desZ = aimX, aimY, aimZ
+    local wantSpd = pursuitSpd
+    local mode = "pursuit"
+    local headOnFast = closing > 65.0
+    local breakDist = headOnFast and math.max(AIR_BREAK, math.min(closing * BFM_MERGE_TTC, BFM_MERGE_BREAK_MAX)) or AIR_BREAK
+
+    if gap < breakDist or Clock.now < (f.bfmBreakUntil or 0) then
+        mode = "merge"
+        if gap < breakDist then
+            f.bfmBreakUntil = Clock.now + BFM_BREAK_HOLD
+            f.bfmBreakSign = f.bfmBreakSign or (headOnFast and 1.0 or turnSign)
+        end
+        local bSign = f.bfmBreakSign or (headOnFast and 1.0 or turnSign)
+        desX = sx * (0.85 * bSign) + lx * 0.25
+        desY = 0.24
+        desZ = sz * (0.85 * bSign) + lz * 0.25
+        wantSpd = BFM_CORNER_SPEED
+    else
+        f.bfmBreakSign = nil
+        -- Hold active firing solution when already aligned inside WEZ.
+        local inActiveWez = gap < 430.0 and aimAta < 0.16 and (enemyAimDot < 0.92 or gap < 220.0)
+        if not inActiveWez then
+            -- Receding-horizon candidate selection (evaluates 1.5 s future geometry for each maneuver).
+            local bestScore = -1e9
+            local prevMode = f.bfmMode or "pursuit"
+
+            -- 1. Direct Lead-Pursuit (WEZ gun track with dynamic Boyd E-M pursuit/WEP speed)
+            bestScore, desX, desY, desZ, wantSpd, mode = tryBfmCandidate(
+                p.x, p.y, p.z, fwd.x, fwd.y, fwd.z, f.speed,
+                tp.x, tp.y, tp.z, tv.x, tv.y, tv.z, ta.x, ta.y, ta.z, ef.x, ef.y, ef.z,
+                aimX, aimY, aimZ, pursuitSpd, "pursuit", prevMode, floorY,
+                bestScore, desX, desY, desZ, wantSpd, mode)
+
+            -- 2. High Yo-Yo (trade excess closing speed for altitude & tighter turn radius)
+            if aspect < 1.55 and gap < 260.0 and closing > 10.0 then
+                bestScore, desX, desY, desZ, wantSpd, mode = tryBfmCandidate(
+                    p.x, p.y, p.z, fwd.x, fwd.y, fwd.z, f.speed,
+                    tp.x, tp.y, tp.z, tv.x, tv.y, tv.z, ta.x, ta.y, ta.z, ef.x, ef.y, ef.z,
+                    lx - ef.x * 0.30, ly - ef.y * 0.30 + 0.50, lz - ef.z * 0.30, BFM_CORNER_SPEED - 9.0, "yoyo", prevMode, floorY,
+                    bestScore, desX, desY, desZ, wantSpd, mode)
+            end
+
+            -- 3. Low Yo-Yo / Energy Recovery (only when genuinely slow below corner speed or bandit is below)
+            if agl > 240.0 and (f.speed < BFM_CORNER_SPEED - 6.0 or (gap > 260.0 and ry < -35.0)) then
+                bestScore, desX, desY, desZ, wantSpd, mode = tryBfmCandidate(
+                    p.x, p.y, p.z, fwd.x, fwd.y, fwd.z, f.speed,
+                    tp.x, tp.y, tp.z, tv.x, tv.y, tv.z, ta.x, ta.y, ta.z, ef.x, ef.y, ef.z,
+                    aimX, aimY - 0.22, aimZ, BFM_CORNER_SPEED + 6.0, "yoyo", prevMode, floorY,
+                    bestScore, desX, desY, desZ, wantSpd, mode)
+            end
+
+            -- 4. Vertical climb / oblique intercept (capped at +0.28 climb to avoid stalling under a high perch).
+            if (gap > 220.0 or ry > 45.0) and f.speed > 76.0 and agl < BFM_SOFT_CEILING - 80.0 then
+                local climbY = math.min(aimY + 0.18, 0.28)
+                bestScore, desX, desY, desZ, wantSpd, mode = tryBfmCandidate(
+                    p.x, p.y, p.z, fwd.x, fwd.y, fwd.z, f.speed,
+                    tp.x, tp.y, tp.z, tv.x, tv.y, tv.z, ta.x, ta.y, ta.z, ef.x, ef.y, ef.z,
+                    aimX, climbY, aimZ, 102.0, "pursuit", prevMode, floorY,
+                    bestScore, desX, desY, desZ, wantSpd, mode)
+            end
+
+            -- 5. Defensive out-of-plane oblique break-turn into attacker to spoil rear gun track and force overshoots.
+            local recentlyHit = f.planeHitAt ~= nil and (Clock.now - f.planeHitAt) < BFM_DEF_HOLD and ownDot < 0.35
+            local highBoomThreat = ry > 45.0 and gap < 410.0 and enemyAta < 0.38 and ownDot < 0.72
+            local rawRearThreat = (gap < BFM_THREAT_RANGE and enemyAta < BFM_THREAT_CONE and ownDot < 0.12) or highBoomThreat or recentlyHit
+            if rawRearThreat then
+                f.bfmDefendUntil = math.max(f.bfmDefendUntil or 0, Clock.now + 0.70)
+            elseif ownDot > 0.55 then
+                f.bfmDefendUntil = 0
+            end
+            local rearThreat = rawRearThreat or (Clock.now < (f.bfmDefendUntil or 0) and ownDot < 0.45)
+            if rearThreat then
+                f.bfmJinkPhase = (f.bfmJinkPhase or 0.0) + deltaTime * 3.4
+                -- Against a high diving threat: break flat or slightly under to force an overshoot;
+                -- against a co-altitude tail threat: modulate vertically to spoil 2nd-order centripetal lead.
+                local baseClimb = agl < 220.0 and 0.30 or (highBoomThreat and 0.04 or 0.12)
+                local jinkY = baseClimb + (agl > 180.0 and (highBoomThreat and 0.14 or 0.28) * math.sin(f.bfmJinkPhase) or 0.10)
+                bestScore, desX, desY, desZ, wantSpd, mode = tryBfmCandidate(
+                    p.x, p.y, p.z, fwd.x, fwd.y, fwd.z, f.speed,
+                    tp.x, tp.y, tp.z, tv.x, tv.y, tv.z, ta.x, ta.y, ta.z, ef.x, ef.y, ef.z,
+                    sx * (0.88 * turnSign) + lx * 0.26, jinkY, sz * (0.88 * turnSign) + lz * 0.26, BFM_CORNER_SPEED, "defend", prevMode, floorY,
+                    bestScore, desX, desY, desZ, wantSpd, mode)
+                bestScore, desX, desY, desZ, wantSpd, mode = tryBfmCandidate(
+                    p.x, p.y, p.z, fwd.x, fwd.y, fwd.z, f.speed,
+                    tp.x, tp.y, tp.z, tv.x, tv.y, tv.z, ta.x, ta.y, ta.z, ef.x, ef.y, ef.z,
+                    sx * (-0.88 * turnSign) + lx * 0.26, jinkY, sz * (-0.88 * turnSign) + lz * 0.26, BFM_CORNER_SPEED, "defend", prevMode, floorY,
+                    bestScore, desX, desY, desZ, wantSpd, mode)
+            end
+
+            -- 6. Defensive rolling scissors overshoot trap when a close attacker is closing fast.
+            if rearThreat and gap < BFM_SCISS_RANGE and closing > 4.0 and agl > 145.0 then
+                f.bfmScissPhase = (f.bfmScissPhase or 0.0) + deltaTime * BFM_SCISS_FREQ
+                local scSign = math.sin(f.bfmScissPhase) >= 0 and 1.0 or -1.0
+                bestScore, desX, desY, desZ, wantSpd, mode = tryBfmCandidate(
+                    p.x, p.y, p.z, fwd.x, fwd.y, fwd.z, f.speed,
+                    tp.x, tp.y, tp.z, tv.x, tv.y, tv.z, ta.x, ta.y, ta.z, ef.x, ef.y, ef.z,
+                    sx * (0.88 * scSign) + lx * 0.26, 0.28 * math.cos(f.bfmScissPhase), sz * (0.88 * scSign) + lz * 0.26, BFM_CORNER_SPEED - 14.0, "scissors", prevMode, floorY,
+                    bestScore, desX, desY, desZ, wantSpd, mode)
+            end
+        end
+    end
+
+    -- Soft inward combat-area boundary inside BFM (turns back smoothly before PLANE_AREA_RADIUS).
+    if away > BFM_SOFT_AREA_R and middle then
+        local inX, inZ = (middle.x - p.x) / math.max(away, 1.0), (middle.z - p.z) / math.max(away, 1.0)
+        local blend = math.clamp((away - BFM_SOFT_AREA_R) / 130.0, 0.0, 0.85)
+        desX = desX * (1.0 - blend) + inX * blend
+        desZ = desZ * (1.0 - blend) + inZ * blend
+    end
+
+    -- Hard-deck terrain awareness and soft ceiling inside BFM.
+    local minClear = math.min(agl, f.aheadClearance or agl)
+    if minClear < BFM_TERRAIN_DECK then
+        local floorBias = math.clamp((BFM_TERRAIN_DECK - minClear) / 60.0, 0.0, 1.0)
+        desY = math.max(desY, 0.20 + 0.55 * floorBias)
+    elseif agl > BFM_SOFT_CEILING then
+        local ceilBias = math.clamp((agl - BFM_SOFT_CEILING) / 140.0, 0.0, 1.0)
+        desY = math.min(desY, 0.10 - 0.35 * ceilBias)
+    end
+
+    local dm = math.max(math.sqrt(desX * desX + desY * desY + desZ * desZ), 1e-4)
+    desX, desY, desZ = desX / dm, desY / dm, desZ / dm
+
+    -- High-Pk dynamic air-to-air firing gate + overheat burst control
+    local fireCone = math.min(math.max(BFM_FIRE_MISS / gap, 0.020), BFM_FIRE_CONE_MAX)
+    local wantFire = gap < BFM_FIRE_RANGE and aimAta < fireCone
+    if wantFire and Clock.now < (f.burstPauseUntil or 0) then
+        wantFire = false
+    elseif wantFire then
+        f.burstStart = f.burstStart or Clock.now
+        if Clock.now - f.burstStart > BURST_MAX then
+            Stats.Add("planeBurstPauses")
+            f.burstStart, f.burstPauseUntil = nil, Clock.now + BURST_GAP
+            wantFire = false
+        end
+    else
+        f.burstStart = nil
+    end
+
+    -- State transition telemetry counters
+    if f.bfmMode ~= mode then
+        f.bfmMode = mode
+        if mode == "merge" then
+            Stats.Add("planeBfmMerge")
+        elseif mode == "defend" then
+            Stats.Add("planeBfmDefend")
+        elseif mode == "scissors" then
+            Stats.Add("planeBfmScissors")
+        elseif mode == "yoyo" then
+            Stats.Add("planeBfmYoYo")
+        else
+            Stats.Add("planeBfmPursuit")
+        end
+    end
+
+    return desX, desY, desZ, wantSpd, wantFire, mode, gun
+end
+
+-- Singularity-free 3D Body-Frame Lift-Vector Fly-by-Wire Controller for Ace BFM.
+-- Respects runtime-learned axis signs (l.roll, l.pitch, l.yaw), hard-deck anti-inversion,
+-- corner-speed throttle governor, and STALL_PROTECT_SPEED.
+local function applyAirBfmControls(f, t, a, agl, rollRate, noseUpRate, l, move, desX, desY, desZ, wantSpd, mode, deltaTime)
+    local fwd, right, up = t.forward, t.right, t.up
+    local bFwd = desX * fwd.x + desY * fwd.y + desZ * fwd.z
+    local bRight = desX * right.x + desY * right.y + desZ * right.z
+    local bUp = desX * up.x + desY * up.y + desZ * up.z
+    local ata = math.acos(math.clamp(bFwd, -1.0, 1.0))
+
+    -- Estimate body yaw rate for crisp rudder damping
+    local yawRate = 0.0
+    if f.bfmPrevFwdX and deltaTime > 1e-4 and deltaTime < 0.25 then
+        local dYaw = math.atan2(-(f.bfmPrevFwdX * right.x + f.bfmPrevFwdY * right.y + f.bfmPrevFwdZ * right.z),
+            f.bfmPrevFwdX * fwd.x + f.bfmPrevFwdY * fwd.y + f.bfmPrevFwdZ * fwd.z)
+        yawRate = math.clamp(dYaw / deltaTime, -2.0, 2.0)
+    end
+    f.bfmPrevFwdX, f.bfmPrevFwdY, f.bfmPrevFwdZ = fwd.x, fwd.y, fwd.z
+
+    local minClear = math.min(agl, f.aheadClearance or agl)
+    local skyNorm = math.sqrt(right.y * right.y + up.y * up.y)
+    local skyUp = skyNorm > 0.08 and (up.y / skyNorm) or 1.0
+    local rollCmd, pitchUp, yawRight
+    if ata > BFM_FINE_ATA then
+        -- Large-angle 3D lift-vector roll and turn pull (pitch damping fades out above 0.45 rad).
+        -- Stay upright for shallow nose-down angles or below hard deck so small pitch corrections never flip inverted.
+        f.pitchI, f.yawI = 0.0, 0.0
+        local allowInvert = minClear >= BFM_ANTI_INVERT_AGL and ata > BFM_INVERT_MIN_ATA and desY < BFM_INVERT_MAX_DESY
+        local rollUp = allowInvert and bUp or math.max(bUp, BFM_UPRIGHT_MIN_BUP)
+        local lvRollErr = math.atan2(bRight, rollUp)
+        if not allowInvert and skyNorm > 0.08 then
+            local targetBank = a.roll + lvRollErr
+            if targetBank > BFM_UPRIGHT_MAX_BANK then
+                lvRollErr = BFM_UPRIGHT_MAX_BANK - a.roll
+            elseif targetBank < -BFM_UPRIGHT_MAX_BANK then
+                lvRollErr = -BFM_UPRIGHT_MAX_BANK - a.roll
+            end
+        end
+        rollCmd = math.clamp(lvRollErr * BFM_ROLL_KP_LV - rollRate * BFM_ROLL_KD_LV, -1.0, 1.0)
+        -- Allow turn pull once lift vector is within ~68 deg of target plane.
+        local align = math.clamp(math.cos(lvRollErr) * 1.25, 0.0, 1.0)
+        local deadlock = bFwd < -0.5 and math.abs(bRight) < 0.25 and math.abs(bUp) < 0.25
+        local rawPull = deadlock and 1.0 or math.clamp(ata * BFM_PITCH_PULL, 0.25, 1.0)
+        local dampScale = math.clamp((0.45 - ata) / 0.27, 0.0, 1.0)
+        if not allowInvert and bUp < 0.0 and math.abs(bRight) < 0.35 then
+            pitchUp = math.clamp(bUp * 2.5 - noseUpRate * (BFM_PITCH_KD * dampScale), -0.45, 0.25)
+        else
+            pitchUp = math.clamp(rawPull * align - noseUpRate * (BFM_PITCH_KD * dampScale), -0.35, 1.0)
+        end
+        yawRight = math.clamp(bRight * 2.4 - yawRate * 0.28, -1.0, 1.0)
+    else
+        -- Fine WEZ gun track: keep wings upright with gentle bank alignment and LOS-rate feedforward
+        -- instead of lift-vector rolling inverted on small nose-down corrections.
+        local pErr = math.atan2(bUp, math.max(bFwd, 0.2))
+        local yErr = math.atan2(bRight, math.max(bFwd, 0.2))
+        f.pitchI = math.clamp((f.pitchI or 0.0) + pErr * deltaTime, -0.22, 0.22)
+        f.yawI = math.clamp((f.yawI or 0.0) + yErr * deltaTime, -0.26, 0.26)
+        local fineRoll = bRight * BFM_GUN_ROLL_KP
+        if skyUp < 0.45 and skyNorm > 0.08 then
+            fineRoll = math.atan2(right.y, up.y) * 2.4
+        end
+        local ffPitch = (f.bfmLosPitchRate or 0.0) * BFM_LOS_FF_GAIN
+        local ffYaw = (f.bfmLosYawRate or 0.0) * BFM_LOS_FF_GAIN
+        rollCmd = math.clamp(fineRoll - rollRate * BFM_GUN_ROLL_KD, -1.0, 1.0)
+        pitchUp = math.clamp(pErr * BFM_GUN_PITCH_KP + ffPitch + f.pitchI * 7.5 - noseUpRate * (BFM_PITCH_KD * 1.15), -1.0, 1.0)
+        yawRight = math.clamp(yErr * BFM_GUN_YAW_KP + ffYaw + f.yawI * 5.0 - yawRate * 0.30, -1.0, 1.0)
+    end
+
+    -- Hard-deck terrain protection using singularity-free sky-plane uprightness.
+    local steepDiveLow = minClear < 285.0 and fwd.y < -0.42
+    if steepDiveLow or (minClear < BFM_ANTI_INVERT_AGL and skyUp < 0.45) then
+        local levelErr = skyNorm > 0.08 and math.atan2(right.y, up.y) or 0.0
+        rollCmd = math.clamp(levelErr * 3.0 - rollRate * 0.42, -1.0, 1.0)
+        local pullGate = skyUp > 0.35 and 1.0 or math.clamp(skyUp * 1.6, 0.0, 1.0)
+        pitchUp = math.clamp(1.0 * pullGate - noseUpRate * 0.20, 0.0, 1.0)
+    elseif minClear < BFM_TERRAIN_DECK and a.pitch < 0.08 then
+        local levelErr = skyNorm > 0.08 and math.atan2(right.y, up.y) or 0.0
+        rollCmd = math.clamp(levelErr * 2.4 - rollRate * 0.42, -1.0, 1.0)
+        pitchUp = math.clamp(math.max(pitchUp, 0.85 * math.max(skyUp, 0.0)), 0.0, 1.0)
+    end
+
+    -- Anticipatory throttle governor: full throttle when climbing while holding corner speed in horizontal turns.
+    local thr = math.clamp(0.55 + (wantSpd - f.speed) * 0.05, 0.25, 1.0)
+    if mode == "scissors" then
+        thr = BFM_SCISS_THROTTLE
+    elseif fwd.y > 0.14 and f.speed < 88.0 then
+        thr = 1.0
+    end
+    if f.speed < STALL_PROTECT_SPEED then
+        local sf = math.clamp((STALL_PROTECT_SPEED - f.speed) / 12.0, 0.0, 1.0)
+        if pitchUp > 0 then
+            pitchUp *= (1.0 - 0.72 * sf)
+        end
+        if a.pitch > 0.22 then
+            pitchUp = math.min(pitchUp, -0.20 * sf)
+        end
+        thr = 1.0
+    end
+
+    move.forward = thr
+    move.roll = rollCmd * (l.roll or 1)
+    move.pitch = math.clamp(pitchUp, -1.0, 1.0) * (l.pitch or -1)
+    move.turn = math.clamp(-yawRight, -1.0, 1.0) * (l.yaw or 1)
+end
+
 -- One think while bot.flight: writes bot.move (forward = throttle, pitch, roll, turn = yaw). False when the flight is
 -- over (out of the plane, or the plane gone).
 function Flying.Update(bot, deltaTime)
@@ -1199,24 +1776,28 @@ function Flying.Update(bot, deltaTime)
     local bombDetaching = f.press ~= nil and Clock.now < (f.press.untilT - BOMB_FIRE + 0.15)
     local wantHeading = (not bombDetaching and away > ORBIT_RADIUS) and math.atan2(dx, dz) or a.heading
     local attackPitch = bombDetaching and (f.bombReleasePitch or math.clamp(a.pitch, -0.15, 0.05)) or nil
+    local wasBombLining = f.bombLining
     bot.action.fire = false
     f.bombLining = false
     -- Just hit by an enemy plane: break toward it (the turn that takes it off this plane's tail) for EVADE_TIME s, the
     -- run dropped, at the cruise's height; then it's the preferred target. The terrain pull-up below still wins.
     if f.planeHitAt and Clock.now - f.planeHitAt < 1.0 and Clock.now >= (f.evadeReady or 0) and not f.pullingUp
         and agl > EVADE_MIN_AGL and (not f.diving or agl > 150) and l.roll then
-        local by = f.planeHitBy.isValid and f.planeHitBy.transform
+        local by = f.planeHitBy and f.planeHitBy.isValid and f.planeHitBy.transform
         local bearing = by and wrapPi(math.atan2(by.trans.x - p.x, by.trans.z - p.z) - a.heading) or 1
         local side = bearing >= 0 and 1 or -1
         f.evadeUntil, f.evadeReady = Clock.now + EVADE_TIME, Clock.now + EVADE_COOLDOWN
         f.evadeHeading = a.heading + side * EVADE_TURN
-        f.revengeId, f.revengeUntil = f.planeHitBy.isValid and f.planeHitBy.uniqueId, Clock.now + REVENGE_TIME
+        if f.planeHitBy and f.planeHitBy.isValid then
+            f.revengeId, f.revengeUntil = f.planeHitBy.uniqueId, Clock.now + REVENGE_TIME
+        end
         Stats.Add("planeEvades")
         Log.Limited("plane evade", string.format("%s's %s hit by %s's plane (%s, %.0f m off, bearing %+.2f rad) - breaking %s for %.0f s, %.0f m over the ground, %.0f m/s%s",
             bot.name, f.short, f.planeHitName or "?", by and (tostring(f.planeHitBy.controllableType):match("[^/]+$") or "?") or "gone",
             by and vector.magnitude(by.trans - p) or -1, bearing, side > 0 and "right" or "left", EVADE_TIME, agl, f.speed,
             f.diving and ", dive dropped" or ""))
         f.target, f.targetAir, f.targetGround, f.diving, f.runKind, f.prevAlong = nil, nil, nil, false, nil, nil
+        f.airChaseStart = nil
         cancelPress(bot, f)
         bombDetaching = false
         attackPitch = nil
@@ -1225,10 +1806,66 @@ function Flying.Update(bot, deltaTime)
     if evading then
         wantHeading = f.evadeHeading
     end
+    -- Proactive 6-o'clock threat radar (4 Hz) or recent air-to-air hit while not evading.
+    -- Periodic radar never interrupts an active ground/bomb run or release in progress; only a fresh hit (newHit) does.
+    local bfmActive = false
+    local bfmDesX, bfmDesY, bfmDesZ, bfmWantSpd, bfmMode = 0.0, 0.0, 1.0, BFM_CORNER_SPEED, nil
+    if not evading and l.pitch and l.roll and not f.pullingUp and agl > EVADE_MIN_AGL then
+        local newHit = f.planeHitAt ~= nil and f.planeHitAt ~= f.threatHitSeen
+        local scanDue = not f.threatCheckAt or Clock.now - f.threatCheckAt >= BFM_THREAT_PERIOD
+        local onAttackRun = f.diving or wasBombLining or bombDetaching or f.press ~= nil
+            or f.targetGround ~= nil or (f.target ~= nil and not f.targetAir)
+        local allowScan = scanDue and not onAttackRun
+            and Clock.now >= (f.extendUntil or 0)
+            and Clock.now >= (f.airChaseCooldownUntil or 0)
+        if allowScan or newHit then
+            if allowScan then
+                f.threatCheckAt = Clock.now
+            end
+            if newHit then
+                f.threatHitSeen = f.planeHitAt
+            end
+            local threat = allowScan and findAirThreat(bot, f, p, t.forward, AIR_TARGET_AGL) or nil
+            if not threat and f.planeHitAt and Clock.now - f.planeHitAt < BFM_DEF_HOLD and f.planeHitBy and f.planeHitBy.isValid then
+                local hitThreat = airEntry(f.planeHitBy, bot.player.teamId)
+                local hitFloor = hitThreat and hitThreat.id == f.target and (AIR_TARGET_AGL * 0.60) or AIR_TARGET_AGL
+                if hitThreat and airInReach(hitThreat.position, p, hitFloor) then
+                    threat = hitThreat
+                end
+            end
+            if threat and f.target ~= threat.id then
+                f.target = threat.id
+                f.targetAir = threat.vehicle
+                f.targetGround = nil
+                f.diving = false
+                f.runKind = "guns"
+                f.prevAlong = nil
+                f.extendUntil = 0
+                f.airChaseStart = f.airChaseStart or Clock.now
+                cancelPress(bot, f)
+                bombDetaching = false
+                attackPitch = nil
+            end
+        end
+    end
     local activeTargetPos = nil
     if not evading and l.pitch and l.roll and Clock.now >= (f.extendUntil or 0) then
         local target = attackTarget(bot, f, p, a.heading)
-        if target then
+        if target and target.air then
+            bfmActive = true
+            activeTargetPos = target.position
+            local wantFire, gun
+            bfmDesX, bfmDesY, bfmDesZ, bfmWantSpd, wantFire, bfmMode, gun = computeAirBfm(bot, f, t, p, agl, middle, away, target, deltaTime)
+            wantHeading = math.atan2(bfmDesX, bfmDesZ)
+            if wantFire then
+                bot.action.fire = true
+                Stats.Add("planeAirGunTicks")
+                f.fireTime = (f.fireTime or 0) + deltaTime
+                if gun and f.velocity then
+                    traceShot(bot, f, p, t.forward, target, gun)
+                end
+            end
+        elseif target then
             activeTargetPos = target.position
             local tx, ty, tz = target.position.x - p.x, target.position.y + 1.0 - p.y, target.position.z - p.z
             local range = math.sqrt(tx * tx + tz * tz)
@@ -1241,7 +1878,7 @@ function Flying.Update(bot, deltaTime)
             if picked then
                 f.prevAlong = nil
                 f.bombGravity = Clock.now >= (f.bombsEmptyUntil or 0) and bombGravity(f.vehicle, f) or nil
-                f.runKind = (not target.air and not f.noBombs and f.bombGravity
+                f.runKind = (not f.noBombs and f.bombGravity
                     and (target.ground or math.random() < 0.5 or Clock.now < (f.bombLowUntil or 0))) and "bomb" or "guns"
             end
             local gravity = f.bombGravity or BOMB_GRAVITY
@@ -1335,13 +1972,12 @@ function Flying.Update(bot, deltaTime)
                     activeTargetPos = nil
                 end
             else
-            local diveMin = target.air and AIR_DIVE_MIN or DIVE_MIN
-            if not f.diving and turnError < DIVE_LINEUP and range > diveMin and truePitch > -MAX_DIVE then
+            if not f.diving and turnError < DIVE_LINEUP and range > DIVE_MIN and truePitch > -MAX_DIVE then
                 f.diving = true
                 f.gunPitchOff, f.gunHeadingOff, f.diveTrace = nil, nil, nil
                 -- (Rounds at the dive's start, to log what the run spent.)
                 f.runRounds = weaponRounds(f.vehicle)
-            elseif not f.diving and range < diveMin then
+            elseif not f.diving and range < DIVE_MIN then
                 -- Too close to line up: straight on for a while, the target kept, and come round again.
                 -- (12 s, ~1 km: shorter brings the plane round inside DIVE_MIN again.)
                 f.extendUntil = Clock.now + EXTEND_TIME
@@ -1365,19 +2001,11 @@ function Flying.Update(bot, deltaTime)
                 gun = gunLine(f.vehicle)
                 if gun and f.velocity then
                     -- (0.2 m over the feet, not the chest: rounds fly ~0.8 m higher than the nose line predicts.)
-                    local baseAim = target.position + vector.create(0, target.air and 0 or 0.2, 0) - p
+                    local baseAim = target.position + vector.create(0, 0.2, 0) - p
                     local v, n = f.velocity, t.forward
                     local roundSpeed = gun.speed + math.max(v.x * n.x + v.y * n.y + v.z * n.z, 0)
                     local flight = vector.magnitude(baseAim) / roundSpeed
-                    local accLead = (target.air and f.targetAccel) and (f.targetAccel * (0.35 * flight * flight)) or vector.create(0, 0, 0)
-                    local aim = baseAim + f.targetVel * flight + accLead
-                    -- 2nd iteration refines flight time for fast crossing / turning air targets.
-                    if target.air then
-                        flight = vector.magnitude(aim) / roundSpeed
-                        accLead = f.targetAccel and (f.targetAccel * (0.35 * flight * flight)) or vector.create(0, 0, 0)
-                        aim = baseAim + f.targetVel * flight + accLead
-                    end
-                    aim = aim + vector.create(0, 0.5 * gun.gravity * flight * flight, 0)
+                    local aim = baseAim + f.targetVel * flight + vector.create(0, 0.5 * gun.gravity * flight * flight, 0)
                     local flat = math.sqrt(aim.x * aim.x + aim.z * aim.z)
                     wantHeading = math.atan2(aim.x, aim.z)
                     turnError = math.abs(wrapPi(wantHeading - a.heading))
@@ -1405,7 +2033,7 @@ function Flying.Update(bot, deltaTime)
                 f.secondaryHeldSince = nil
             end
             local aimed = f.diving and range < FIRE_RANGE
-                and aimError < math.clamp((target.air and FIRE_MISS_AIR or FIRE_MISS) / range, FIRE_CONE, FIRE_CONE_MAX)
+                and aimError < math.clamp(FIRE_MISS / range, FIRE_CONE, FIRE_CONE_MAX)
             if aimed and Clock.now < (f.burstPauseUntil or 0) then
                 aimed = false
             elseif aimed then
@@ -1419,7 +2047,7 @@ function Flying.Update(bot, deltaTime)
             end
             if aimed then
                 bot.action.fire = true
-                Stats.Add(target.air and "planeAirGunTicks" or "planeGunTicks")
+                Stats.Add("planeGunTicks")
                 -- (Only once the slot has been held 0.6 s: earlier the switch isn't done and the main guns get counted.)
                 if f.secondary == nil and not f.secondaryProbe and f.secondaryHeldSince and Clock.now - f.secondaryHeldSince > 0.6 then
                     f.secondaryProbe = { at = Clock.now, before = weaponRounds(f.vehicle) }
@@ -1440,21 +2068,7 @@ function Flying.Update(bot, deltaTime)
                     diveAgl = math.min(agl, p.y - hit.position.y)
                 end
             end
-            -- (An enemy plane: broken off inside AIR_BREAK m, once it's well off the nose, or 4 s from meeting it.)
-            local gap = target.air and vector.magnitude(target.position - p)
-            local closing = 0
-            if target.air and f.velocity and f.targetVel then
-                local rel, dir = f.targetVel - f.velocity, (target.position - p) / math.max(gap, 1)
-                closing = -(rel.x * dir.x + rel.y * dir.y + rel.z * dir.z)
-            end
-            if target.air and f.diving and gap < EASE_RANGE and closing > EASE_CLOSING and turnError < 0.5 and f.speed > EASE_MIN_SPEED then
-                move.forward = math.clamp(1.0 - (closing - EASE_CLOSING) * 0.025, EASE_THROTTLE_MIN, 0.85)
-                Stats.Add("planeThrottleEased")
-            end
-            -- (4 s at any closing speed: AIR_BREAK alone is too short to pull out of a slow-closing dive.)
-            local passed = target.air and (gap < AIR_BREAK or turnError > 1.2 or (closing > 0 and gap < closing * 4))
-                or (not target.air and range < PULL_OUT_RANGE)
-            if f.diving and (diveAgl < math.max(PULL_OUT_AGL, sink * 3.0) or passed) then
+            if f.diving and (diveAgl < math.max(PULL_OUT_AGL, sink * 3.0) or range < PULL_OUT_RANGE) then
                 Stats.Add("planeAttackRuns")
                 if f.speed >= PULL_UP_MIN_SPEED then
                     f.recovering = true
@@ -1483,8 +2097,8 @@ function Flying.Update(bot, deltaTime)
     -- Ground ahead, or under TERRAIN_FLOOR m: wings level and climb, over everything else. Looked for along where the
     -- plane goes, not its nose (a pulled-up nose clears ground the plane still sinks into).
     local path = (f.velocity and f.speed > 20) and f.velocity / f.speed or t.forward
-    -- (7 s: a turn away at 75 m/s banked 1.0 needs a ~320 m radius.)
-    local aheadHit = RaycastManager:Raycast(p + path * 10, p + path * (10 + math.max(f.speed, 40) * 7), GROUND_FLAGS)
+    -- (7 s ahead: a gentle banked turn needs ~320 m; kept identical in BFM for hilly-map safety.)
+    local aheadHit = RaycastManager:Raycast(p + path * 10, p + path * (10 + math.max(f.speed, 40) * 7.0), GROUND_FLAGS)
     if ignoreDiveTargetGround(f, p, aheadHit) then
         aheadHit = nil
     end
@@ -1579,8 +2193,10 @@ function Flying.Update(bot, deltaTime)
         local aheadDist = aheadHit and vector.magnitude(aheadHit.position - p)
         local urgentPitch = (f.speed >= 70 and (agl < 55 or (aheadDist and aheadDist < 220))) and 0.50 or PULL_UP_PITCH
         attackPitch = f.speed < PULL_UP_MIN_SPEED and slowPitch or f.speed < 70 and 0.15 or urgentPitch
-        -- Still sinking: the dive's full-stick recovery first (a gentle pull loses too much height).
-        if f.velocity and f.velocity.y < -5 and f.speed >= PULL_UP_MIN_SPEED then
+        -- Still sinking (or steep/inverted BFM near terrain): full-stick upright recovery first (a gentle pull loses too much height).
+        if ((f.velocity and f.velocity.y < -5)
+            or (bfmActive and (agl < 135 or (aheadDist and aheadDist < 260) or t.up.y < 0.25)))
+            and f.speed >= PULL_UP_MIN_SPEED then
             f.recovering = true
         end
         -- Still blocked after 1.5 s: turn away, to the side whose ray runs farther (heading +-0.8 rad, flat, as far as the
@@ -1658,7 +2274,9 @@ function Flying.Update(bot, deltaTime)
     end
     -- Far over AGL_TARGET (measured over the highest ground ahead, not below): nose down until back, still turning gently
     -- to the goal (unchecked climbs looped planes; held straight on, they flew off the map).
-    local ceiling = not f.pullingUp and not f.diving and math.min(agl, f.aheadClearance or agl) > AGL_TARGET + CEILING_MARGIN
+    -- During active air-to-air BFM, raise ceiling margin so vertical energy maneuvers / High Yo-Yos stay unclipped.
+    local ceilMargin = bfmActive and BFM_CEILING_MARGIN or CEILING_MARGIN
+    local ceiling = not f.pullingUp and not f.diving and math.min(agl, f.aheadClearance or agl) > AGL_TARGET + ceilMargin
     if ceiling then
         if not f.overCeiling then
             Stats.Add("planeCeilings")
@@ -1678,6 +2296,7 @@ function Flying.Update(bot, deltaTime)
         and not (not f.pullingUp and f.target and targetInsideArea and math.abs(wrapPi(wantHeading - a.heading)) < 0.5)
     if outside and f.target then
         f.target, f.targetAir, f.targetGround, f.fireTime, f.bestAim, f.diving, f.runKind, f.prevAlong = nil, nil, nil, 0, nil, false, nil, nil
+        f.airChaseStart = nil
     end
     if outside then
         f.bombLining = false
@@ -1702,12 +2321,36 @@ function Flying.Update(bot, deltaTime)
     if bombDetaching and not attackPitch then
         attackPitch = f.bombReleasePitch or math.clamp(a.pitch, -0.15, 0.05)
     end
-    local safeCruise = not f.diving and not bot.action.fire and not f.press
+    local safeCruise = not f.diving and not bfmActive and not bot.action.fire and not f.press
         and not f.pullingUp and not ceiling and not outside
     VehicleRepair.UpdatePlane(bot, f, safeCruise)
     settleDrops()
     settleShots()
+    -- Refresh aheadClearance every 0.5 s for both BFM terrain deck and cruise height hold.
+    if Clock.now - (f.aheadGroundAt or 0) >= 0.5 then
+        f.aheadGroundAt = Clock.now
+        local clearance = agl
+        -- (And 0.6 rad either side: valley walls beside the plane catch escape turns.)
+        for _, side in ipairs(AHEAD_SIDES) do
+            for _, d in ipairs(TERRAIN_AHEAD) do
+                local q = p + vector.create(math.sin(a.heading + side), 0, math.cos(a.heading + side)) * d
+                local hit = RaycastManager:Raycast(vector.create(q.x, p.y + 600, q.z), vector.create(q.x, p.y - 1000, q.z), GROUND_FLAGS)
+                if hit then
+                    clearance = math.min(clearance, p.y - hit.position.y)
+                end
+            end
+        end
+        f.aheadClearance = clearance
+    end
     local headingError = wrapPi(wantHeading - a.heading)
+    local wantRoll, wantPitch = a.roll, a.pitch
+    if bfmActive and not f.pullingUp and not ceiling and not outside and not f.recovering then
+        applyAirBfmControls(f, t, a, agl, rollRate, noseUpRate, l, move, bfmDesX, bfmDesY, bfmDesZ, bfmWantSpd, bfmMode, deltaTime)
+    else
+    f.bfmPrevFwdX = nil
+    if not bfmActive then
+        f.bfmMode = nil
+    end
     -- Turning round, keep the way the turn began until under 1.0 rad: across +-pi the error's sign flips back and forth.
     if math.abs(headingError) > 1.5 then
         f.turnSide = f.turnSide or (headingError > 0 and 1 or -1)
@@ -1748,7 +2391,7 @@ function Flying.Update(bot, deltaTime)
     local fine = f.diving or f.bombLining
     -- (A longer lead on a bomb line-up: the bank lags its want ~1 s there.)
     local rollLead = f.bombLining and BOMB_ROLL_LEAD or DIVE_ROLL_LEAD
-    local wantRoll = fine and math.clamp((headingError + errorRate * rollLead) * 5.0, -bank, bank) or math.clamp(headingError * 3.0, -bank, bank)
+    wantRoll = fine and math.clamp((headingError + errorRate * rollLead) * 5.0, -bank, bank) or math.clamp(headingError * 3.0, -bank, bank)
     -- (Diagnostics for the "bomb window" line: heading error / roll / wanted roll / rudder integral, last 2 s.)
     if f.bombLining then
         if Clock.now - (f.bombTraceAt or 0) >= 0.25 then
@@ -1762,29 +2405,12 @@ function Flying.Update(bot, deltaTime)
     else
         f.bombTrace = nil
     end
-    -- The height held over the highest ground ahead (TERRAIN_AHEAD m along the heading), not only below: a climb can't
-    -- clear a mountain face once it's there. Every 0.5 s, rays down from 600 m over the plane.
-    if Clock.now - (f.aheadGroundAt or 0) >= 0.5 then
-        f.aheadGroundAt = Clock.now
-        local clearance = agl
-        -- (And 0.6 rad either side: valley walls beside the plane catch escape turns.)
-        for _, side in ipairs({ 0, -0.6, 0.6 }) do
-            for _, d in ipairs(TERRAIN_AHEAD) do
-                local q = p + vector.create(math.sin(a.heading + side), 0, math.cos(a.heading + side)) * d
-                local hit = RaycastManager:Raycast(vector.create(q.x, p.y + 600, q.z), vector.create(q.x, p.y - 1000, q.z), GROUND_FLAGS)
-                if hit then
-                    clearance = math.min(clearance, p.y - hit.position.y)
-                end
-            end
-        end
-        f.aheadClearance = clearance
-    end
     local holdHeight = math.min(agl, f.aheadClearance or agl)
     -- (Low after a bomb run that came in too high, so the next pass starts low enough to release.)
     -- (Down at the bomb run's own MAX_DESCENT x 1.5: the cruise's rate is too slow.)
     local low = Clock.now < (f.bombLowUntil or 0)
     local cruiseAgl = low and BOMB_LOW_AGL or AGL_TARGET
-    local wantPitch = attackPitch or math.clamp((cruiseAgl - holdHeight) * 0.01, -MAX_DESCENT * (low and 1.5 or 1), MAX_CLIMB)
+    wantPitch = attackPitch or math.clamp((cruiseAgl - holdHeight) * 0.01, -MAX_DESCENT * (low and 1.5 or 1), MAX_CLIMB)
     -- Slow (under SLOW_ENTER until back over SLOW_LEAVE), with SLOW_MIN_AGL m under it: trade height for speed -
     -- SLOW_NOSE down, a gentle bank and no turn pull (it bleeds speed). The pull-up and the ceiling come first.
     f.slow = f.speed < SLOW_ENTER or (f.slow and f.speed < SLOW_LEAVE)
@@ -1843,21 +2469,48 @@ function Flying.Update(bot, deltaTime)
         -- Body-frame pitch-rate damping outside gun dives (keeps gun aiming crisp while stopping porpoising/overshoots).
         pitchInput -= noseUpRate * PITCH_KD
     end
-    -- Out of a dive: roll upright first when inverted/low, then pull full positive G until climbing clear.
-    -- When f.hardTurn is active (unclimbable terrain ahead) and wings are already upright, keep the escape bank
-    -- instead of forcing wings level into the cliff face!
+    -- Out of a dive: singularity-free sky-plane roll-upright then full-stick positive-G pull-out
+    -- (near-vertical dives have cos(pitch) -> 0 where raw t.up.y approaches 0). When f.hardTurn is active
+    -- and wings are already upright, keep the escape bank instead of rolling wings level into terrain.
     if f.recovering then
-        if (f.velocity and f.velocity.y > 2) or a.pitch > 0.35 or f.diving or f.speed < PULL_UP_MIN_SPEED then
-            f.recovering = false
-        else
-            local uprightGate = math.clamp(t.up.y * 2.0, 0, 1)
-            if a.inverted and a.pitch < -0.15 then
-                pitchInput = -0.25
+        if bfmActive then
+            -- Sky-plane terrain recovery during active BFM.
+            local cliffBlocked = f.pullingUp and aheadHit ~= nil
+            local clearClimb = cliffBlocked and (f.velocity and f.velocity.y > 14 or a.pitch > 0.45)
+                or (not cliffBlocked and ((f.velocity and f.velocity.y > 4) or a.pitch > 0.35))
+            if clearClimb or f.diving or f.speed < PULL_UP_MIN_SPEED then
+                f.recovering = false
             else
-                pitchInput = 1.0 * uprightGate - noseUpRate * (PITCH_KD * 0.35)
+                local skyNorm = math.sqrt(t.right.y * t.right.y + t.up.y * t.up.y)
+                local skyUp = skyNorm > 0.08 and (t.up.y / skyNorm) or 1.0
+                local uprightGate = skyUp > 0.35 and 1.0 or math.clamp(skyUp * 1.5, 0.0, 1.0)
+                if skyUp < -0.25 and a.pitch < -0.15 and t.forward.y > -0.75 then
+                    pitchInput = -0.20
+                else
+                    pitchInput = 1.0 * uprightGate
+                end
+                if not (f.hardTurn and skyUp > 0.40 and agl > 40) then
+                    local levelErr = skyNorm > 0.08 and math.atan2(t.right.y, t.up.y) or 0.0
+                    move.roll = math.clamp(levelErr * 3.0 - rollRate * (ROLL_KD * 0.75), -1, 1) * (l.roll or 1)
+                end
+                if f.velocity and f.velocity.y < -25.0 and f.speed > 78.0 then
+                    move.forward = 0.35
+                end
             end
-            if not (f.hardTurn and t.up.y > 0.25 and agl > 40) then
-                move.roll = math.clamp(-a.roll * 2.6 - rollRate * (ROLL_KD * 0.75), -1, 1) * (l.roll or 1)
+        else
+            -- Existing CAS/cruise dive recovery (unchanged for ground strafing and cruise).
+            if (f.velocity and f.velocity.y > 2) or a.pitch > 0.35 or f.diving or f.speed < PULL_UP_MIN_SPEED then
+                f.recovering = false
+            else
+                local uprightGate = math.clamp(t.up.y * 2.0, 0, 1)
+                if a.inverted and a.pitch < -0.15 then
+                    pitchInput = -0.25
+                else
+                    pitchInput = 1.0 * uprightGate - noseUpRate * (PITCH_KD * 0.35)
+                end
+                if not (f.hardTurn and t.up.y > 0.25 and agl > 40) then
+                    move.roll = math.clamp(-a.roll * 2.6 - rollRate * (ROLL_KD * 0.75), -1, 1) * (l.roll or 1)
+                end
             end
         end
     end
@@ -1885,6 +2538,7 @@ function Flying.Update(bot, deltaTime)
         f.yawI = nil
     end
     move.turn = math.clamp(-headingError * (fine and 15.0 or 1.0) - (f.yawI or 0), -1, 1) * (l.yaw or 1)
+    end
     -- Not moving in the air: crashed into something that didn't destroy it.
     if f.speed < 3 then
         f.stallStart = f.stallStart or Clock.now
