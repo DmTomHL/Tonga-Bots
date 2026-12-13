@@ -2121,7 +2121,8 @@ local function drive(bot, deltaTime, alive)
             local surfHere = d.amphibious and Water.Surface(position) or nil
             local surfDepth = surfHere and Water.Depth(position.x, surfHere, position.z) or 0.0
             local dryBeach = d.amphibious and isDryOnMesh(position, surfHere, surfDepth)
-            local inSurf = d.amphibious and not dryBeach and inWaterHull(position, 0.7)
+            local waterHull = d.amphibious and inWaterHull(position, 0.7)
+            local inSurf = waterHull and not dryBeach
             local reswimReady = d.ashoreAt == nil or (Clock.now - d.ashoreAt >= SURF_RESWIM_COOLDOWN)
             local noOrShortRoute = state == "failed"
                 or (state == "partial" and points and (#points < 2 or (#points > 0 and flat(points[#points], d.goal) > 50)))
@@ -2137,7 +2138,7 @@ local function drive(bot, deltaTime, alive)
                     Stats.Add("amphibiansSurfReswim")
                     Log.Limited("boat course", string.format("%s's %s in surf at [%.1f, %.1f, %.1f] has no route (%s) - driving ashore",
                         bot.name, d.typeName, position.x, position.y, position.z, state))
-                elseif surfHere and position.y - surfHere < 8 then
+                elseif surfHere and not waterHull and position.y - surfHere < 8 then
                     d.forceSail, d.ashore, d.sailed, d.surfReswim, d.inTime = true, false, false, false, BOARD_WAIT
                     d.pathFailures, d.routeStuck, d.stuckTimer, d.reverseCount, d.path = 0, false, 0.0, 0, nil
                     -- The partial route ends at the deck's ramp / edge, the way off: driven to its end first.
