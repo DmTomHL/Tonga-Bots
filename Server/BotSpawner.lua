@@ -7,6 +7,7 @@ local Stats = require('Stats')
 local GameMode = require('Objectives/GameMode')
 local Points = require('Objectives/Points')
 local Sectors = require('Objectives/Sectors')
+local SquadLead = require('Objectives/SquadLead')
 local Mcoms = require('Objectives/Mcoms')
 local Airborne = require('Objectives/Airborne')
 local Vehicles = require('Vehicles')
@@ -994,6 +995,9 @@ local function spawnTransform(bot)
     local firstSectorDefender = Sectors.IsFirstSectorDefender(teamId)
     local targets, hasUrgent, hasHostile = frontlineTargets(teamId)
     local pressure = frontlinePressure(teamId, targets, hasUrgent, hasHostile, sectorMode)
+    local orderedFlag = not GameMode.HasPlantObjectives() and SquadLead.OrderedFlag and SquadLead.OrderedFlag(bot) or nil
+    local personalTargets = (orderedFlag and orderedFlag.position) and { { position = orderedFlag.position } } or targets
+    local hasOrderTarget = orderedFlag ~= nil and orderedFlag.position ~= nil
     local triedMates = {}
     local probeBudget = { left = MAX_SPAWN_MATE_PROBES }
     -- A defender whose own MCOM (or Airborne gun) is armed deploys on the squadmate nearest it, so it can reach the
@@ -1039,17 +1043,18 @@ local function spawnTransform(bot)
     local baseChance = Config.SquadSpawnChance or 0.0
     local beaconTried = false
     if shipBorne and not firstSectorDefender and baseChance > 0 and player.squadId ~= 0 then
-        local ok, where, tried = trySquadBeacon(bot, teamId, targets, hqs, true)
+        local ok, where, tried = trySquadBeacon(bot, teamId, personalTargets, hqs, true)
         beaconTried = beaconTried or tried
         if ok then
-            return nil, where, true, nil, targets
+            return nil, where, true, hasOrderTarget and { orderTarget = true } or nil, personalTargets
         end
-        local transform, mate = besideTeammate(player, true, nil, hqs, targets, nil, nil, triedMates, probeBudget)
+        local transform, mate = besideTeammate(player, true, nil, hqs, personalTargets, nil, nil, triedMates, probeBudget)
         if transform then
             bot.shipBorneAt = nil
             Stats.Add("squadSpawnsAshore")
             Log.Limited("ashore spawn", string.format("%s deploys beside %s, who got ashore", bot.name, tostring(mate)))
-            return transform, "beside squadmate " .. tostring(mate) .. " ashore", false, { ashoreOnly = hqs }, targets
+            return transform, "beside squadmate " .. tostring(mate) .. " ashore", false,
+                { ashoreOnly = hqs, orderTarget = hasOrderTarget }, personalTargets
         end
     end
     local squadTarget = math.max(baseChance, FRONTLINE_SQUAD_CHANCE_MAX)
@@ -1058,12 +1063,12 @@ local function spawnTransform(bot)
         or baseChance
     local canSquad = not firstSectorDefender and (#flags > 0 or sectorMode) and baseChance > 0
     local squadSpawn = canSquad and math.random() < effectiveSquadChance
-    -- Frontline squad beacons take priority over the squad-spawn coin flip when frontline pressure is active.
-    if canSquad and pressure > 0 and not beaconTried and player.squadId ~= 0 then
-        local ok, where, tried = trySquadBeacon(bot, teamId, targets, shipBorne and hqs or nil, true)
+    -- Frontline squad beacons take priority over the squad-spawn coin flip when frontline pressure or a human squad order is active.
+    if canSquad and (pressure > 0 or hasOrderTarget) and not beaconTried and player.squadId ~= 0 then
+        local ok, where, tried = trySquadBeacon(bot, teamId, personalTargets, shipBorne and hqs or nil, true)
         beaconTried = beaconTried or tried
         if ok then
-            return nil, where, true, nil, targets
+            return nil, where, true, hasOrderTarget and { orderTarget = true } or nil, personalTargets
         end
     end
     -- A squad spawn may go into the free gunner seat of a squadmate bot's plane in the air (the deploy screen offers a
@@ -1077,40 +1082,50 @@ local function spawnTransform(bot)
             if result == 0 then
                 bot.shipBorneAt = nil
                 Stats.Add("spawnsInPlaneSeat")
-                return nil, "a gunner seat of a squadmate's plane", true, nil, targets
+                return nil, "a gunner seat of a squadmate's plane", true, nil, personalTargets
             end
             Stats.Add("planeSeatSpawnRefused")
             Flying.GunnerSeatRefused(plane)
         end
     end
-    if squadSpawn and not beaconTried and player.squadId ~= 0 then
-        local ok, where = trySquadBeacon(bot, teamId, targets, shipBorne and hqs or nil, false)
+    if squadSpawn and pressure == 0 and not hasOrderTarget and not beaconTried and player.squadId ~= 0 then
+        local ok, where, tried = trySquadBeacon(bot, teamId, personalTargets, shipBorne and hqs or nil, false)
+        beaconTried = beaconTried or tried
         if ok then
-            return nil, where, true, nil, targets
+            return nil, where, true, nil, personalTargets
         end
     end
     if squadSpawn and not shipBorne then
-        local transform, mate = besideTeammate(player, true, nil, nil, targets, nil, nil, triedMates, probeBudget)
+        local transform, mate = besideTeammate(player, true, nil, nil, personalTargets, nil, nil, triedMates, probeBudget)
         if transform then
             bot.shipBorneAt = nil
             Stats.Add("spawnsOnSquadmate")
-            return transform, "beside squadmate " .. tostring(mate), false, nil, targets
+            return transform, "beside squadmate " .. tostring(mate), false,
+                hasOrderTarget and { orderTarget = true } or nil, personalTargets
         end
     end
-    -- Held frontline flag: also tried when a squad spawn did not succeed, preferring the flag closest to the frontline.
+    -- Under frontline pressure or a human squad order, rear beacons (> 180 m from target) only act as a fallback after squadmates.
+    if squadSpawn and (pressure > 0 or hasOrderTarget) and not beaconTried and player.squadId ~= 0 then
+        local ok, where = trySquadBeacon(bot, teamId, personalTargets, shipBorne and hqs or nil, false)
+        if ok then
+            return nil, where, true, hasOrderTarget and { orderTarget = true } or nil, personalTargets
+        end
+    end
+    -- Held frontline flag: also tried when a squad spawn did not succeed, preferring the flag closest to personalTargets.
     -- If every held flag is under fire, skip flag ranking so the fallback can use a safe HQ or safe teammate instead.
-    local wantFlag = #flags > 0 and (sectorMode or pressure > 0 or math.random(0, #flags) ~= 0)
+    local wantFlag = #flags > 0 and (sectorMode or pressure > 0 or hasOrderTarget or math.random(0, #flags) ~= 0)
     if wantFlag then
         local safeFlags = notUnderFire(flags, teamId, true)
         if #safeFlags > 0 then
-            local point, backupPoint = pickFrontlineFlag(safeFlags, targets)
+            local point, backupPoint = pickFrontlineFlag(safeFlags, personalTargets)
             local result = nativeSpawn(player, { point })
             if result == 0 then
                 Stats.Add("spawnsOnFlag")
-                if #targets > 0 then
+                if #personalTargets > 0 then
                     Stats.Add("frontlineFlagSpawns")
                 end
-                return nil, "flag " .. point.name .. " (the flag's own spawn point)", true, nil, targets
+                return nil, "flag " .. point.name .. " (the flag's own spawn point)", true,
+                    hasOrderTarget and { orderTarget = true } or nil, personalTargets
             end
             Stats.Add("nativeFlagSpawnRefused")
             Log.Limited("native flag refused", string.format("%s: native flag spawn at %s -> result %d - placing near the flag instead",
@@ -1126,7 +1141,7 @@ local function spawnTransform(bot)
                 if transform then
                     Stats.Add("spawnsNearFlag")
                     return transform, "near a captured flag", false,
-                        #targets > 0 and { pathStat = "frontlineFlagSpawns" } or nil, targets
+                        #personalTargets > 0 and { pathStat = "frontlineFlagSpawns", orderTarget = hasOrderTarget } or nil, personalTargets
                 end
             end
         end
@@ -1137,24 +1152,25 @@ local function spawnTransform(bot)
         and Points.DefenderTeam and Points.DefenderTeam() ~= 0 and teamId == Points.DefenderTeam()
     if not firstSectorDefender and baseChance > 0 then
         if #flags > 0 then
-            local transform, mate = besideTeammate(player, false, nil, nil, targets, nil, TEAMMATE_ENEMY_CLEARANCE,
+            local transform, mate = besideTeammate(player, false, nil, nil, personalTargets, nil, TEAMMATE_ENEMY_CLEARANCE,
                 triedMates, probeBudget)
             if transform then
                 Stats.Add("spawnsOnTeammate")
                 return transform, "beside teammate " .. tostring(mate), false,
-                    { enemyClearance = TEAMMATE_ENEMY_CLEARANCE }, targets
+                    { enemyClearance = TEAMMATE_ENEMY_CLEARANCE, orderTarget = hasOrderTarget }, personalTargets
             end
         elseif sectorMode and hasHostile and not breakthroughDefender and pressure > 0 and (squadSpawn or shipBorne)
             and math.random() < FRONTLINE_REINFORCE_CHANCE * pressure then
             local ashoreReq = shipBorne and hqs or nil
-            local transform, mate = besideTeammate(player, false, nil, ashoreReq, targets,
+            local transform, mate = besideTeammate(player, false, nil, ashoreReq, personalTargets,
                 FRONTLINE_REINFORCE_MAX_DIST, TEAMMATE_ENEMY_CLEARANCE, triedMates, probeBudget)
             if transform then
                 bot.shipBorneAt = nil
                 Stats.Add("spawnsOnTeammate")
                 return transform, "beside frontline teammate " .. tostring(mate), false,
-                    { ashoreOnly = ashoreReq, enemyClearance = TEAMMATE_ENEMY_CLEARANCE, targets = targets,
-                        maxFrontDist = FRONTLINE_REINFORCE_MAX_DIST, pathStat = "frontlineReinforceSpawns" }, targets
+                    { ashoreOnly = ashoreReq, enemyClearance = TEAMMATE_ENEMY_CLEARANCE, targets = personalTargets,
+                        maxFrontDist = FRONTLINE_REINFORCE_MAX_DIST, pathStat = "frontlineReinforceSpawns",
+                        orderTarget = hasOrderTarget }, personalTargets
             end
         end
     end
@@ -1175,7 +1191,8 @@ local function spawnTransform(bot)
                 end
             end
             Stats.Add(teamSpawn and "spawnsAtTeamSpawner" or "spawnsAtSpawnPoint")
-            return nil, teamSpawn and "a team spawner (no capture point)" or "a team spawn point", true, nil, targets
+            return nil, teamSpawn and "a team spawner (no capture point)" or "a team spawn point", true,
+                hasOrderTarget and { orderTarget = true } or nil, personalTargets
         end
         Stats.Add("nativeSpawnRefused")
         Log.Limited("native refused", string.format("%s: no team spawn point took the spawn (%d point(s), last result %d)",
@@ -1328,6 +1345,9 @@ function BotSpawner.SpawnSteps(bot)
     if frontTargets and #frontTargets > 0 and frontlineDistance(at, frontTargets) <= FRONTLINE_SPAWN_METRIC_DIST then
         Stats.Add("frontlineSpawns")
         Stats.Add("frontlineSpawnsTeam" .. tostring(bot.player.teamId))
+        if spawnGuard and spawnGuard.orderTarget then
+            Stats.Add("frontlineOrderSpawns")
+        end
     end
     Stats.Add("spawnClass_team" .. bot.player.teamId .. "_" .. tostring(bot.kitClass))
     Log.Limited("spawned", string.format("%s spawned on team %d at %s [%.1f, %.1f, %.1f] as %s with [%s]", bot.name,

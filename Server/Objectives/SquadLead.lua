@@ -75,6 +75,30 @@ local function leaderOf(bot)
     return soldier and soldier.isAlive and leader or nil
 end
 
+-- The live capturable non-base flag the bot's human squad leader ordered, or nil.
+function SquadLead.OrderedFlag(bot)
+    local me = bot and bot.player
+    if not me or me.squadId == 0 then
+        return nil
+    end
+    leaderOf(bot)
+    local humanLeader = bot.squadLead and bot.squadLead.leader
+    if not humanLeader or not humanLeader.isValid then
+        return nil
+    end
+    local orderKey = me.teamId .. ":" .. me.squadId
+    local ordered = orders[orderKey]
+    if not ordered then
+        return nil
+    end
+    local live = Points.Get(ordered.key)
+    if live and Points.IsCapturable(live) and not Points.IsBase(live) then
+        return live
+    end
+    orders[orderKey] = nil
+    return nil
+end
+
 -- True when the bot is locked to a valid active human squad order or following a living human leader at a flag.
 function SquadLead.HasActiveOrder(bot)
     local o = bot and bot.objective
@@ -82,20 +106,10 @@ function SquadLead.HasActiveOrder(bot)
     if not o or not me or me.squadId == 0 then
         return false
     end
+    if SquadLead.OrderedFlag(bot) then
+        return true
+    end
     local leader = leaderOf(bot)
-    local humanLeader = bot.squadLead and bot.squadLead.leader
-    if not humanLeader or not humanLeader.isValid then
-        return false
-    end
-    local orderKey = me.teamId .. ":" .. me.squadId
-    local ordered = orders[orderKey]
-    if ordered then
-        local live = Points.Get(ordered.key)
-        if live and Points.IsCapturable(live) and not Points.IsBase(live) then
-            return true
-        end
-        orders[orderKey] = nil
-    end
     if leader and o.squadLeadFlag then
         local live = Points.Get(o.squadLeadFlag)
         if live and Points.IsCapturable(live) and not Points.IsBase(live) then
