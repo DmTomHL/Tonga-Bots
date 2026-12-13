@@ -264,10 +264,11 @@ end
 -- Returns nil when no dry grounded navmesh exists inside the capture radius (shared negative cache).
 local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
     local radius = Points.Radius(p)
-    if not NavMesh:IsAvailable() then
-        return nil
-    end
     local spot = vector.create(p.position.x + offsetX * radius, p.position.y, p.position.z + offsetZ * radius)
+    -- No navmesh (none on the level, or not streamed in yet): nothing to check against, so head for the flag as main did.
+    if not NavMesh:IsAvailable() then
+        return spot
+    end
     local fc = p.key and floorCache[p.key] or nil
     local fcSame = fc ~= nil and flat(fc, p.position) < 2.0
     local roofExpired = fcSame and fc.roofBadY ~= nil and Clock.now >= (fc.roofBadUntil or 0)
