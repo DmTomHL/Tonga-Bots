@@ -898,6 +898,14 @@ end
 function attackTarget(bot, f, p, heading)
     local prevAirChaseStart = f.airChaseStart
     if f.target then
+        if f.targetAir and prevAirChaseStart and Clock.now - prevAirChaseStart >= AIR_CHASE_MAX_TIME then
+            f.target, f.targetAir, f.targetGround, f.diving, f.runKind, f.prevAlong = nil, nil, nil, false, nil, nil
+            f.airChaseStart = nil
+            f.extendUntil = Clock.now + EXTEND_TIME
+            f.airChaseCooldownUntil = Clock.now + EXTEND_TIME + AIR_CHASE_COOLDOWN
+            Stats.Add("planeAirChaseCaps")
+            return nil
+        end
         local entry = nil
         if f.targetAir then
             entry = airEntry(f.targetAir, bot.player.teamId)
@@ -912,14 +920,6 @@ function attackTarget(bot, f, p, heading)
         end
         if entry and entry.air then
             f.airChaseStart = f.airChaseStart or Clock.now
-            if Clock.now - f.airChaseStart >= AIR_CHASE_MAX_TIME then
-                f.target, f.targetAir, f.targetGround, f.diving, f.runKind, f.prevAlong = nil, nil, nil, false, nil, nil
-                f.airChaseStart = nil
-                f.extendUntil = Clock.now + EXTEND_TIME
-                f.airChaseCooldownUntil = Clock.now + EXTEND_TIME + AIR_CHASE_COOLDOWN
-                Stats.Add("planeAirChaseCaps")
-                return nil
-            end
         end
         if entry then
             return entry
@@ -983,14 +983,6 @@ function attackTarget(bot, f, p, heading)
                 best, bestRange, bestReal = entry, cost, range
             end
         end
-    end
-    if best and best.air and prevAirChaseStart and Clock.now - prevAirChaseStart >= AIR_CHASE_MAX_TIME then
-        f.target, f.targetAir, f.targetGround, f.diving, f.runKind, f.prevAlong = nil, nil, nil, false, nil, nil
-        f.airChaseStart = nil
-        f.extendUntil = Clock.now + EXTEND_TIME
-        f.airChaseCooldownUntil = Clock.now + EXTEND_TIME + AIR_CHASE_COOLDOWN
-        Stats.Add("planeAirChaseCaps")
-        return nil
     end
     if best and best.id ~= f.target then
         f.prevAlong = nil
