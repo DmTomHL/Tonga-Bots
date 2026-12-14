@@ -121,9 +121,15 @@ Events:Subscribe("Server:RoundReset", function()
     BotManager.SetRoundOver(false)
 end)
 
--- Where each side dies and who killed it (DeathLog.lua).
+-- Where each side dies and who killed it (DeathLog.lua); release a killed bot's held inputs immediately.
 DeathLog.Install(BotManager.GetBot)
-Events:Subscribe("Player:Killed", DeathLog.OnKilled)
+Events:Subscribe("Player:Killed", function(victim, ...)
+    local bot = BotManager.GetBot(victim)
+    if bot then
+        bot:OnKilled()
+    end
+    DeathLog.OnKilled(victim, ...)
+end)
 
 Events:Subscribe("Player:Created", function(player)
     BotManager.OnPlayerCreated(player)

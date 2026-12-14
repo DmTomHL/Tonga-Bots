@@ -29,6 +29,8 @@ local Bot = {}
 
 -- Within this many metres (flat) of its assigned downed teammate, a reviver keeps going with an enemy in view.
 local REVIVE_UNDER_FIRE_RANGE = 20.0
+-- Short window to defer thinking when Player:Killed arrives before the engine updates soldier.isAlive / snapshot.
+local KILL_GUARD_TIME = 0.5
 Bot.__index = Bot
 
 -- A bot around player, a player made with PlayerManager:CreatePlayer.
@@ -76,6 +78,9 @@ function Bot:ResetLife()
     self.roamGoal = nil
     self.roamTries = 0
     self.defenseLast = nil -- (Heat's DEFENSE report: a respawn is a new arrival, not a walker that went back)
+    self.killedSoldier = nil
+    self.killedGuardUntil = 0.0
+    self.inputReleased = false
     Steering.Reset(self)
     Navigator.Reset(self)
     Bounds.Reset(self)
@@ -85,7 +90,7 @@ function Bot:ResetLife()
     Driving.Forget(self)
     Flying.Forget(self)
     self.objective = Objectives.NewState(self.objective)
-    self:ApplyInput()
+    self:ReleaseInput()
 end
 
 -- A new level: everything the bot carried from life to life is dropped, then a fresh start.
@@ -117,7 +122,28 @@ function Bot:Soldier()
         return nil
     end
     local soldier = self.player.soldier
-    return soldier and soldier.isValid and soldier.isAlive and soldier or nil
+    return soldier and soldier.isValid and soldier.isAlive and not soldier.isInteractiveManDown and soldier or nil
+end
+
+function Bot:IsHoldingFire()
+    return self.sentLevels ~= nil and self.sentLevels[EntryInputActionEnum.EIAFire] == 1
+end
+
+-- Called from Player:Killed: release all inputs immediately and guard the killed soldier briefly in case the kill
+-- event arrives before the engine updates soldier.isAlive or Perception.Snapshot.
+function Bot:OnKilled()
+    local wasReleased = self.inputReleased == true
+    local holdingFire = self:IsHoldingFire()
+    self:ReleaseInput()
+    local soldier = self:IsValid() and self.player.soldier or nil
+    self.killedSoldier = soldier
+    self.killedGuardUntil = soldier and (Clock.now + KILL_GUARD_TIME) or 0.0
+    if not wasReleased or holdingFire then
+        Stats.Add("deadInputReleases")
+    end
+    if holdingFire then
+        Stats.Add("deadFireReleases")
+    end
 end
 
 -- A random walk goal: a navmesh point 20-80 m from the bot, inside the team's combat area (the navmesh runs past the
@@ -511,7 +537,12 @@ function Bot:ReleaseInput()
         end
     end
     self.wantCrouch = false
+    if self.sentLevels and not self.inputReleased then
+        -- Force a fresh EIAFire = 0 write on release transition even if cached state drifted.
+        self.sentLevels[EntryInputActionEnum.EIAFire] = nil
+    end
     self:ApplyInput()
+    self.inputReleased = true
 end
 
 -- Falling, after the think's own input: open the parachute in a long drop and roll on landing. The fall speed is the
