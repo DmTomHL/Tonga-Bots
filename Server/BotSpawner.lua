@@ -75,6 +75,7 @@ local FRONTLINE_FLAG_WEIGHT_FLOOR = 60.0 -- m: distance floor for inverse-distan
 local FRONTLINE_FLAG_SELF_FALLBACK = 400.0 -- m: fallback distance when a flag's only frontline target is itself
 local TEAMMATE_ENEMY_CLEARANCE = 20.0 -- m: min horizontal distance from living enemies for non-squad teammate spawns
 local FLAG_NEAR_ENEMY_CLEARANCE = 40.0 -- m: min enemy clearance from a flag before falling back to manual nearFlag placement
+local NEAR_FLAG_SNAP_TOLERANCE = 2.0 -- m: max horizontal navmesh snap drift around a flag during nearFlag placement
 local MCOM_DEDUP_DIST = 4.0 -- m: merge co-located ARM/DEFUSE MCOM interactions into one objective
 local MAX_MATE_TRIES = 3 -- max teammate candidates probed per besideTeammate call
 local MAX_SPAWN_MATE_PROBES = 4 -- max teammate candidates probed across all calls in one spawn
@@ -619,14 +620,18 @@ local function nearFlag(flag, others, teamId)
     for attempt = 0, 23 do
         local angle = startAngle + 2.39996 * attempt
         local radius = 4.0 + 10.0 * ((attempt * 7 + radiusSeed) % 11) / 10.0
-        local spot = NavMesh:Snap(vector.create(at.x + math.cos(angle) * radius, at.y, at.z + math.sin(angle) * radius))
-        if spot and math.abs(spot.y - at.y) <= 12.0 then
+        local sampleX = at.x + math.cos(angle) * radius
+        local sampleZ = at.z + math.sin(angle) * radius
+        local spot = NavMesh:Snap(vector.create(sampleX, at.y, sampleZ))
+        if spot and math.abs(spot.y - at.y) <= 12.0
+            and (spot.x - sampleX) ^ 2 + (spot.z - sampleZ) ^ 2 <= NEAR_FLAG_SNAP_TOLERANCE * NEAR_FLAG_SNAP_TOLERANCE then
             local crowded = false
             for _, p in ipairs(occupied) do
                 crowded = crowded or (p.x - spot.x) ^ 2 + (p.z - spot.z) ^ 2 < 1.5 * 1.5
             end
             local outsideArea = teamId and Game:IsOutsideCombatArea(spot, teamId)
-            local groundHit = (not crowded and not outsideArea)
+            local enemyNear = teamId and hasNearbyEnemy(spot, teamId, FLAG_NEAR_ENEMY_CLEARANCE)
+            local groundHit = (not crowded and not outsideArea and not enemyNear)
                 and RaycastManager:Raycast(spot + vector.create(0, 1.0, 0), spot - vector.create(0, 1.5, 0), OBSTACLE_FLAGS, SEGMENT_REACH)
                 or nil
             local spawnY = groundHit and (math.max(spot.y, groundHit.position.y) + 0.3) or nil
@@ -731,6 +736,9 @@ end
 -- refused native spawn does not drop a bot 4-14 m from an attacker capturing the flag.
 local function isFlagSafeForNearSpawn(flag, teamId)
     if not isFlagStillEligible(flag, teamId) then
+        return false
+    end
+    if flag.point and flag.point.isContested then
         return false
     end
     if flag.uniqueId ~= nil then
@@ -1129,8 +1137,8 @@ local function spawnTransform(bot)
             end
         end
     end
-    -- A team on its HQ ships with no flag yet: always on an ashore squad beacon or squadmate (else every life starts with
-    -- a long boat ride or swim). None ashore: the ships, and the bot is marked for Driving's swim. Sector modes too.
+    -- A team on its HQ ships with no flag yet: always on a squadmate who got ashore (else every life starts with a
+    -- long boat ride or swim). None ashore: squad beacons follow SquadSpawnChance, else the ships (Driving's swim).
     local shipBorne = #flags == 0 and hqAfloat(teamId, points)
     local hqs = nil
     if shipBorne then
@@ -1151,11 +1159,6 @@ local function spawnTransform(bot)
     local baseChance = Config.SquadSpawnChance or 0.0
     local beaconTried = false
     if shipBorne and not firstSectorDefender and player.squadId ~= 0 then
-        local ok, where, tried = trySquadBeacon(bot, teamId, personalTargets, hqs, true)
-        beaconTried = beaconTried or tried
-        if ok then
-            return nil, where, true, hasOrderTarget and { orderTarget = true } or nil, personalTargets
-        end
         local transform, mate = besideTeammate(player, true, nil, hqs, personalTargets, nil, nil, triedMates, probeBudget)
         if transform then
             bot.shipBorneAt = nil
