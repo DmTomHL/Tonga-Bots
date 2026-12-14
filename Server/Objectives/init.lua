@@ -27,11 +27,16 @@ local Reinforcements = require('Reinforcements')
 local Objectives = {}
 
 -- This tick's counts: assigned[team][flagKey] bots going for a flag, insideByTeam[flagKey][team] of them inside it.
-local tick = { assigned = {}, insideByTeam = {} }
+-- relief[flagKey] counts defenders, incoming[playerId] tracks contributors still on the way.
+local function newTick()
+    return { assigned = {}, insideByTeam = {}, botsById = {}, relief = {}, incoming = {}, localHelp = {} }
+end
+
+local tick = newTick()
 
 function Objectives.OnLevelLoaded()
     GameMode.SetFrontlinesPlantPhase(false)
-    tick = { assigned = {}, insideByTeam = {} }
+    tick = newTick()
     Points.Reset()
     Mcoms.Reset()
     Director.Reset()
@@ -128,6 +133,11 @@ function Objectives.BeginTick(bots, deltaTime, alive)
         end
         GameMode.SetFrontlinesPlantPhase(arming ~= 0)
     end
+    tick.alive = alive
+    table.clear(tick.botsById)
+    table.clear(tick.relief)
+    table.clear(tick.incoming)
+    table.clear(tick.localHelp)
     local plantMode = GameMode.HasPlantObjectives()
     if plantMode and not GameMode.IsFrontlines() then -- (Frontlines read them above)
         Mcoms.Update(deltaTime)
@@ -139,11 +149,10 @@ function Objectives.BeginTick(bots, deltaTime, alive)
     elseif GameMode.IsFinalStand() then
         FinalStand.Update(deltaTime)
     elseif flagMode() then
-        local botsById = {}
         for _, bot in ipairs(bots) do
-            botsById[bot.player.id] = bot
+            tick.botsById[bot.player.id] = bot
         end
-        Fortify.Update(deltaTime, alive, botsById)
+        Fortify.Update(deltaTime, alive, tick.botsById)
     end
     local assigned, insideByTeam = { {}, {} }, {}
     for _, bot in ipairs(bots) do
@@ -197,19 +206,13 @@ function Objectives.Think(bot, transform, deltaTime)
         o.escort = nil
     end
     if o.escort then
-        if o.flag.key then
-            local counts = tick.assigned[bot.player.teamId]
-            if counts and counts[o.flag.key] then
-                counts[o.flag.key] -= 1
-            end
-            o.flag.key = nil
-        end
+        Conquest.ClearFlag(bot, tick)
         o.point = nil
         return leaderGoal
     end
     if not flagMode() then
         o.point = nil
-        o.flag.key = nil
+        Conquest.ClearFlag(bot, tick)
         return nil
     end
     o.point = Conquest.Choose(bot, transform.trans, deltaTime, tick)
