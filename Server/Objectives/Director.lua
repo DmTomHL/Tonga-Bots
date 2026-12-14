@@ -203,7 +203,9 @@ local function updateTeam(team, units, objectives, logNow)
                 if f and o.directorRole == 1 and not held(f) then
                     trackAttack(u, objectives[f])
                     local progressing = Clock.now - o.directorProgressAt < 45
-                    if counts[f] < share and (hostile == 1 or progressing) then
+                    -- (Inside counts too: a staging flag between sectors isn't capturable, so the capture keep above misses it.)
+                    local inside = Points.IsInside(objectives[f], u.bot.player)
+                    if counts[f] < share and (hostile == 1 or progressing or inside) then
                         u.used = true
                         counts[f] += 1
                     end
