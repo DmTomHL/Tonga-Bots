@@ -53,6 +53,7 @@ local APPROACH_RADII = { 1.0, 1.25 } -- multiples of the capture radius on the b
 local APPROACH_ARRIVAL = 2.5 -- m, stop requesting paths at the temporary approach
 local APPROACH_PROBE_UP = 0.5 -- m above the flag offset or water surface
 local SNAP_HEIGHT_TOLERANCE = 1.6 -- m from the requested level, also the ground probe depth under a flag
+local SNAP_FLAT_TOLERANCE = 2.0 -- m from the sampled flag, patrol or support position
 local APPROACH_MIN_NORMAL = 0.65 -- minimum upward component of walkable ground
 local FLOOR_CACHE_TTL = 300.0 -- s cache lifetime for flag floor resolution and roof demotion
 local OUTER_RING_MARGIN = 1.5 -- m inward inset from capture radius when probing an outer dry shore
@@ -125,11 +126,25 @@ local function rayHits(from, to)
     return RaycastManager:Raycast(from, to, OBSTACLE_FLAGS, 0.98) ~= nil
 end
 
+local function nearSample(spot, x, z)
+    return (spot.x - x) ^ 2 + (spot.z - z) ^ 2 <= SNAP_FLAT_TOLERANCE ^ 2
+end
+
+-- A matching floor height alone can put a flag spot across a gap on a distant part of the mesh.
+local function snapNearby(x, y, z)
+    local onMesh = NavMesh:Snap(vector.create(x, y, z))
+    if onMesh and not nearSample(onMesh, x, z) then
+        Stats.Add("flagDistantSnapsRejected")
+        return nil
+    end
+    return onMesh
+end
+
 -- Check the returned height too. Spreading out from a safe floor can snap back up onto a rejected roof.
 local function snapAt(x, y, z, roofBadY)
     local onMesh = NavMesh:Snap(vector.create(x, y, z))
     if not onMesh or (roofBadY and onMesh.y >= roofBadY - ROOF_SKIP_DY)
-        or math.abs(onMesh.y - y) > SNAP_HEIGHT_TOLERANCE or math.sqrt((onMesh.x - x) ^ 2 + (onMesh.z - z) ^ 2) > 2.0
+        or math.abs(onMesh.y - y) > SNAP_HEIGHT_TOLERANCE or not nearSample(onMesh, x, z)
         or BadGoals.Near(onMesh) or Water.IsDeep(onMesh) then
         return nil
     end
@@ -280,7 +295,7 @@ local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
     local roofBadUntil = roofBadY and fc.roofBadUntil or nil
     if fcSame and fc.failed then
         if not roofExpired and fc.badVersion == BadGoals.version and (Clock.now - fc.at) < NO_SURFACE_RETRY then
-            local personal = NavMesh:Snap(vector.create(spot.x, p.position.y + 0.5, spot.z))
+            local personal = snapNearby(spot.x, p.position.y + 0.5, spot.z)
             if personal and not Water.IsDeep(personal) and not BadGoals.Near(personal)
                 and math.abs(personal.y - p.position.y) <= 2.5
                 and (not roofBadY or personal.y < roofBadY - ROOF_SKIP_DY) then
@@ -364,7 +379,7 @@ local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
         end
         drop += 1.5
     end
-    local snapped = NavMesh:Snap(vector.create(spot.x, p.position.y + 0.5, spot.z))
+    local snapped = snapNearby(spot.x, p.position.y + 0.5, spot.z)
     if snapped and BadGoals.Near(snapped) then
         local belowY = BadGoals.BelowY and BadGoals.BelowY(snapped) or nil
         if belowY then
@@ -441,6 +456,7 @@ function Conquest.NewState()
         offsetX = 0.0, offsetZ = 0.0, -- its own spot in the zone (fractions of the radius)
         goal = nil, goalFor = nil, -- the resolved spot and the flag it belongs to
         approach = nil, -- temporary waypoint while waiting for a dry capture floor
+        failedApproaches = {}, -- failed floor records for this bot, keyed by flag
         badGoalRepickAt = 0.0,
         badGoalVersion = -1,
         badFlankVersion = -1,
@@ -473,8 +489,17 @@ local function available(bot)
         and (not bot.order or bot.order.kind == "objective")
 end
 
+-- An unsuccessful bank approach should not pull this bot back from its next assignment every other tick.
+-- A teammate can still try another approach. Finding a floor replaces the shared record for both of them.
+local function waitingForFloor(bot, point)
+    local failed = bot.objective.flag.failedApproaches[point.key]
+    return failed and failed == floorCache[point.key] and failed.badVersion == BadGoals.version
+        and Clock.now - failed.at < NO_SURFACE_RETRY and flat(failed, point.position) < 2.0
+        and (not failed.roofBadY or Clock.now < failed.roofBadUntil) and not Points.IsInside(point, bot.player)
+end
+
 local function responding(bot, point, feet)
-    if not available(bot) then
+    if not available(bot) or waitingForFloor(bot, point) then
         return false
     end
     local flag = bot.objective.flag
@@ -519,7 +544,7 @@ local function reliefCount(point, tick)
                         tick.incoming[entry.id] = key
                     end
                 elseif not tick.localHelp[key] and flat(point.position, entry.position) <= NEAR_RESCUE_RANGE
-                    and canDivert(bot, Points.Get(target), entry.position) then
+                    and canDivert(bot, Points.Get(target), entry.position) and not waitingForFloor(bot, point) then
                     -- Give local volunteers this snapshot to respond before a distant bot takes their slot.
                     tick.localHelp[key] = true
                 end
@@ -606,7 +631,7 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
                 local d = flat(p.position, feet)
                 local nearby = d <= NEAR_RESCUE_RANGE
                 if d < rescueDistance and (nearby or ((counts and counts[p.key]) or 0) < RESCUE_LIMIT)
-                    and tick.alive and Perception.Find(tick.alive, bot.player.id)
+                    and not waitingForFloor(bot, p) and tick.alive and Perception.Find(tick.alive, bot.player.id)
                     and reliefCount(p, tick) < RESCUE_LIMIT
                     and (nearby or not tick.localHelp[p.key]) then
                     rescue, rescueDistance = p, d
@@ -813,8 +838,8 @@ local function pickSupportSpot(flag, p, feet)
     for _ = 1, 8 do
         local angle = math.random() * TWO_PI
         local fraction = 1.25 + 0.35 * math.random()
-        local onMesh = NavMesh:Snap(vector.create(p.position.x + math.cos(angle) * fraction * radius, feet.y + 1.0,
-            p.position.z + math.sin(angle) * fraction * radius))
+        local onMesh = snapNearby(p.position.x + math.cos(angle) * fraction * radius, feet.y + 1.0,
+            p.position.z + math.sin(angle) * fraction * radius)
         if onMesh and math.abs(onMesh.y - feet.y) <= 4.0 and not Water.IsDeep(onMesh) then
             local taken = false
             for _, other in ipairs(patrolSpots) do
@@ -899,7 +924,7 @@ local function pickPatrolSpot(bot, flag, p, feet, inside, defensive)
             local otherFloor = (botIndoors and dy > 2.0) or (not botIndoors and dy > math.max(2.2, horiz * 0.35))
             if inside and otherFloor then
                 -- A spot on another floor: that spot on the bot's own level instead (or skip it).
-                local onMesh = NavMesh:Snap(vector.create(p.position.x + offsetX * radius, feet.y + 0.5, p.position.z + offsetZ * radius))
+                local onMesh = snapNearby(p.position.x + offsetX * radius, feet.y + 0.5, p.position.z + offsetZ * radius)
                 if not onMesh or math.abs(onMesh.y - feet.y) > 1.6 or Water.IsDeep(onMesh) then
                     skips += 1
                     usable = false
@@ -997,6 +1022,7 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
             flag.badGoalRepickAt = 0
         end
         flag.goal = resolveGoal(p, flag.offsetX, flag.offsetZ, bot.player and bot.player.id or nil, feet.y)
+        flag.failedApproaches[p.key] = nil
         flag.approach = nil
         flag.goalFor = p.key
         flag.badGoalVersion = BadGoals.version
@@ -1040,6 +1066,15 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
             end
             flag.approach = nil
             flag.timer = 0
+        end
+        if not inside and not flag.approach then
+            local failed = floorCache[p.key]
+            if failed and failed.failed and flag.failedApproaches[p.key] ~= failed then
+                flag.failedApproaches[p.key] = failed
+                if flag.rescuing then
+                    Stats.Add("flagRescuesWithoutApproach")
+                end
+            end
         end
         if Steering.Hold then
             Steering.Hold(bot)

@@ -1148,6 +1148,8 @@ function Steering.Reset(bot)
         water.exitSurfaceY = nil
         water.exitTime = 0.0
         water.exitStartDist = 0.0
+        water.exitBest = math.huge
+        water.exitProgressTime = 0.0
         water.exitJumps = 0
         water.exitJumpAt = 0.0
         water.exitWetAt = nil

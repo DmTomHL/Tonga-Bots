@@ -33,8 +33,11 @@ local CROSSING_ARRIVAL = 6.0 -- m from destination to switch back to a local cli
 local CROSSING_HANDOFF = 1.0 -- s to retain the stall deadline across short interruptions
 local SWIM_GRACE = 5.0 -- s to keep trying a ledge if the swim state drops out
 local EXIT_SEARCH_INTERVAL = 1.0 -- s between exit sweeps, including after crossing cancellation
-local EXIT_MIN_TIME = 8.0 -- s to try a nearby ledge
+local EXIT_MIN_TIME = 8.0 -- s minimum total budget, separate from stalled approaches and failed climbs
 local EXIT_CLIMB_TIME = 4.0 -- s allowed to climb after the swim
+local EXIT_JUMP_RANGE = 2.0 -- m horizontally from the ledge
+local EXIT_MIN_PROGRESS = 1.0 -- m closer to the selected ledge to renew the approach
+local EXIT_STALL_TIME = 5.0 -- s of steering without progress before the first vault
 local EXIT_PROBE_HEIGHTS = { 0.5, 1.2 } -- m above ledge
 local EXIT_SWIM_SPEED = 1.4          -- m/s conservative swim speed for distance-scaled exit timeout
 local EXIT_MESH_RADIUS = 4.5 -- m horizontal tolerance for a local bank (accepts quay steps off street mesh, rejects reefs)
@@ -44,6 +47,7 @@ local EXIT_SETTLE_TIME = 0.60 -- s to confirm a wet landing or bridge a brief ga
 local EXIT_STEEP_JUMPS = 3 -- attempts against a high lip before trying another exit
 local EXIT_JUMP_SETTLE = 0.75 -- s for the last vault to take effect before giving up
 local EXIT_RETRY = 15.0 -- s before trying a failed ledge again
+local EXIT_SPOT_RADIUS = 2.8 -- m around an unsuccessful approach
 local EXIT_WALL_RADIUS = 5.0 -- m along a high bank to avoid retrying the same failed climb
 local EXIT_LOWER_STEP = 0.25 -- m lower than a failed wall to count as a different bank
 local LANDING_TOLERANCE = 2.5 -- m from the selected exit to count a landing on that bank
@@ -173,8 +177,7 @@ local function isBadExit(state, x, landY, z)
             local bad = ring[i]
             if bad and Clock.now < bad.retryAt then
                 local spot = bad.spot
-                local radius = bad.steep and EXIT_WALL_RADIUS or 2.8
-                if (x - spot.x) ^ 2 + (z - spot.z) ^ 2 < radius ^ 2 and math.abs(landY - spot.y) < EXIT_HEIGHT_BAND
+                if (x - spot.x) ^ 2 + (z - spot.z) ^ 2 < bad.radius ^ 2 and math.abs(landY - spot.y) < EXIT_HEIGHT_BAND
                     and (not bad.steep or landY > spot.y - EXIT_LOWER_STEP) then
                     return true
                 end
@@ -493,7 +496,7 @@ end
 function Water.NewState()
     return { swimming = false, swimTime = 0.0, sampleTimer = 0.0, lastSwimAt = -1e9, lastDryY = nil,
         exit = nil, exitSurfaceY = nil, exitTime = 0.0, exitStartDist = 0.0, exitJumps = 0, exitSearch = 0.0,
-        exitJumpAt = 0.0, exitWetAt = nil, badExits = nil, badExitIdx = 0,
+        exitBest = math.huge, exitProgressTime = 0.0, exitJumpAt = 0.0, exitWetAt = nil, badExits = nil, badExitIdx = 0,
         exitGoal = nil, exitFrom = nil, landings = nil, landingGoal = nil,
         interruptedGoal = nil, interruptedUntil = 0.0,
         crossing = false, crossingGoal = nil, missedShoreGoal = nil, crossingWetAt = nil, crossingSurfaceY = nil,
@@ -506,6 +509,8 @@ local function clearExit(water)
     water.exitGoal = nil
     water.exitSurfaceY = nil
     water.exitStartDist = 0.0
+    water.exitBest = math.huge
+    water.exitProgressTime = 0.0
     water.exitJumpAt = 0.0
     water.exitWetAt = nil
 end
@@ -821,8 +826,16 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
         end
         local climbedOut = not inWater or (onExitLedge and not recentlyWet)
         local exitLimit = math.max(EXIT_MIN_TIME, (water.exitStartDist or 0) / EXIT_SWIM_SPEED + EXIT_CLIMB_TIME)
+        -- Use steering time so a pause in control does not expire an otherwise reachable bank.
+        if flatToExit <= water.exitBest - EXIT_MIN_PROGRESS then
+            water.exitBest = flatToExit
+            water.exitProgressTime = water.exitTime
+        end
+        local inRange = flatToExit < EXIT_JUMP_RANGE
+        local stalled = wetNow and not inRange and water.exitJumps == 0
+            and water.exitTime - water.exitProgressTime >= EXIT_STALL_TIME
         local steep = exit.y - feet.y > EXIT_STEEP_RISE
-        local failedClimb = steep and flatToExit < 2.0 and water.exitJumps >= EXIT_STEEP_JUMPS
+        local failedClimb = steep and inRange and water.exitJumps >= EXIT_STEEP_JUMPS
             and Clock.now - water.exitJumpAt >= EXIT_JUMP_SETTLE
         if climbedOut then
             if not oob and flatToExit <= LANDING_TOLERANCE and water.exitFrom
@@ -843,7 +856,7 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
             Log.Limited("swim out", string.format("%s climbed out of the water at [%.1f, %.1f, %.1f] after %.1f s (%d jumps, %s)", bot.name,
                 feet.x, feet.y, feet.z, water.exitTime, water.exitJumps, not inWater and "out elsewhere" or "up on the exit's height"))
             return nil
-        elseif failedClimb or water.exitTime > exitLimit then
+        elseif stalled or failedClimb or water.exitTime > exitLimit then
             clearExit(water)
             -- Never blacklist a valid swim exit if the bot reached the ledge and is no longer swimming.
             if not isSwimming and flatToExit <= 1.6 and feet.y >= exit.y - 0.30 then
@@ -853,12 +866,16 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
                 local bidx = ((water.badExitIdx or 0) % EXIT_HISTORY_SIZE) + 1
                 local bad = water.badExits[bidx] or {}
                 bad.spot = exit
+                -- Reserve the wider exclusion for a wall reached by the swimmer. A lower step can still work.
                 bad.steep = steep
+                bad.radius = steep and (inRange or water.exitJumps > 0) and EXIT_WALL_RADIUS or EXIT_SPOT_RADIUS
                 bad.retryAt = Clock.now + EXIT_RETRY
                 water.badExits[bidx] = bad
                 water.badExitIdx = bidx
                 if failedClimb then
                     Stats.Add("swimSteepClimbsFailed")
+                elseif stalled then
+                    Stats.Add("swimExitStalls")
                 end
                 Stats.Add("swimExitsGivenUp")
                 Log.Limited("swim give up", string.format("%s: no way out of the water at [%.1f, %.1f, %.1f] after %.0f s (%.1f m from it, %d jumps) - trying another",
@@ -911,6 +928,8 @@ function Water.Steer(bot, water, feet, goal, deltaTime)
     end
     local exitDist = flatDistance(exit, feet)
     water.exit, water.exitTime, water.exitStartDist, water.exitJumps = exit, 0.0, exitDist, 0
+    water.exitBest = exitDist
+    water.exitProgressTime = 0.0
     water.exitGoal = dest
     water.exitFrom = feet
     water.exitSurfaceY = surface
@@ -928,7 +947,7 @@ function Water.ExitJump(water, feet, facing)
         return false
     end
     local toExit = math.sqrt((exit.x - feet.x) ^ 2 + (exit.z - feet.z) ^ 2)
-    if toExit < 2.0 and facing > 0.7 then
+    if toExit < EXIT_JUMP_RANGE and facing > 0.7 then
         water.exitJumps += 1
         water.exitJumpAt = Clock.now
         Stats.Add("swimExitVaults")
