@@ -637,6 +637,9 @@ function Bot:SetLevel(action, value)
 end
 
 function Bot:ApplyInput()
+    if self.inputReleased then
+        return
+    end
     local input, move = self.input, self.move
     if not self.sentLevels then
         self.sentLevels = {}
