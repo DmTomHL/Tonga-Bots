@@ -22,11 +22,18 @@ local Driving = require('Movement/Driving')
 local onLand = Water.OnLand
 
 -- Ashore: on land and 60 m+ from every one of the team's HQ points (`hqs`) - ships' decks have soldier navmesh too.
-local function ashore(position, hqs)
+local function nearAnyHq(position, hqs)
     for _, hq in ipairs(hqs) do
         if (hq.x - position.x) ^ 2 + (hq.z - position.z) ^ 2 < 60 * 60 then
-            return false
+            return true
         end
+    end
+    return false
+end
+
+local function ashore(position, hqs)
+    if nearAnyHq(position, hqs) then
+        return false
     end
     return onLand(position)
 end
@@ -61,13 +68,13 @@ local FRONTLINE_SATURATION_CAP = 16 -- max saturation divisor on large multi-fla
 local FRONTLINE_CONTESTED_BONUS = 0.35 -- pressure added when an active objective is contested, armed, or recently lost
 local FRONTLINE_SECTOR_BONUS = 0.35 -- pressure added in sector modes while hostile objectives remain
 local FRONTLINE_SQUAD_CHANCE_MAX = 0.85 -- max squad-spawn probability under full frontline pressure
-local FRONTLINE_REINFORCE_CHANCE = 0.65 -- max probability to reinforce a safe frontline teammate in sector attacks with no spawn flags
-local FRONTLINE_REINFORCE_MAX_DIST = 120.0 -- m: max distance from an active objective for non-squad frontline reinforcement
 local FRONTLINE_BEACON_MAX_DIST = 180.0 -- m: max distance from an active objective for priority squad-beacon deploy
 local FRONTLINE_SPAWN_METRIC_DIST = 140.0 -- m: max distance from an active objective counted as a frontline spawn
 local FRONTLINE_MATE_SPREAD = 25.0 -- m: distance band for choosing randomly among the two frontmost teammate candidates
-local FRONTLINE_FLAG_SPREAD = 45.0 -- m: distance band for choosing randomly among the two frontmost safe flags
+local FRONTLINE_FLAG_WEIGHT_FLOOR = 60.0 -- m: distance floor for inverse-distance weighted random across safe flags
+local FRONTLINE_FLAG_SELF_FALLBACK = 400.0 -- m: fallback distance when a flag's only frontline target is itself
 local TEAMMATE_ENEMY_CLEARANCE = 20.0 -- m: min horizontal distance from living enemies for non-squad teammate spawns
+local FLAG_NEAR_ENEMY_CLEARANCE = 40.0 -- m: min enemy clearance from a flag before falling back to manual nearFlag placement
 local MCOM_DEDUP_DIST = 4.0 -- m: merge co-located ARM/DEFUSE MCOM interactions into one objective
 local MAX_MATE_TRIES = 3 -- max teammate candidates probed per besideTeammate call
 local MAX_SPAWN_MATE_PROBES = 4 -- max teammate candidates probed across all calls in one spawn
@@ -82,12 +89,14 @@ local function compareByDistance(a, b)
     return a.distance < b.distance
 end
 
-local function frontlineDistance(position, targets)
+local function frontlineDistance(position, targets, skipKey)
     local best = math.huge
     for i = 1, #targets do
-        local d = flatDist(position, targets[i].position)
-        if d < best then
-            best = d
+        if not skipKey or targets[i].key ~= skipKey then
+            local d = flatDist(position, targets[i].position)
+            if d < best then
+                best = d
+            end
         end
     end
     return best
@@ -147,7 +156,7 @@ local function frontlineTargets(teamId)
             if not secured or threatened then
                 hasHostile = hasHostile or not secured
                 hasUrgent = hasUrgent or p.contested or threatened or Points.RecentlyLost(p, teamId)
-                table.insert(targets, { position = p.position })
+                table.insert(targets, { position = p.position, key = p.key })
             end
         end
     end
@@ -616,7 +625,8 @@ local function nearFlag(flag, others, teamId)
             for _, p in ipairs(occupied) do
                 crowded = crowded or (p.x - spot.x) ^ 2 + (p.z - spot.z) ^ 2 < 1.5 * 1.5
             end
-            local groundHit = not crowded
+            local outsideArea = teamId and Game:IsOutsideCombatArea(spot, teamId)
+            local groundHit = (not crowded and not outsideArea)
                 and RaycastManager:Raycast(spot + vector.create(0, 1.0, 0), spot - vector.create(0, 1.5, 0), OBSTACLE_FLAGS, SEGMENT_REACH)
                 or nil
             local spawnY = groundHit and (math.max(spot.y, groundHit.position.y) + 0.3) or nil
@@ -666,18 +676,29 @@ local function nativeSpawn(player, points)
     return result
 end
 
--- Validates a final spawn spot against combat bounds, ashore requirement, enemy clearance, and max frontline distance.
-local function spawnSpotAllowed(position, teamId, ashoreOnly, enemyClearance, targets, maxFrontDist)
+-- Cheap pre-raycast gate for candidate spawn spots (combat area, HQ distance, enemy clearance, frontline range).
+local function spotPrecheckAllowed(position, teamId, ashoreOnly, enemyClearance, targets, maxFrontDist)
     if Game:IsOutsideCombatArea(position, teamId) then
         return false
     end
-    if ashoreOnly and not ashore(position, ashoreOnly) then
+    if ashoreOnly and nearAnyHq(position, ashoreOnly) then
         return false
     end
     if enemyClearance and hasNearbyEnemy(position, teamId, enemyClearance) then
         return false
     end
     if maxFrontDist and targets and #targets > 0 and frontlineDistance(position, targets) > maxFrontDist then
+        return false
+    end
+    return true
+end
+
+-- Final post-raycast check once groundY / navmesh Y is resolved (re-checks 3D combat area and ashore navmesh).
+local function spotFinalAllowed(position, teamId, ashoreOnly)
+    if Game:IsOutsideCombatArea(position, teamId) then
+        return false
+    end
+    if ashoreOnly and not ashore(position, ashoreOnly) then
         return false
     end
     return true
@@ -697,11 +718,29 @@ local function isFlagStillEligible(flag, teamId)
             return false
         end
     end
-    if flag.uniqueId ~= nil and Points.Get then
+    if flag.uniqueId ~= nil then
         local live = Points.Get(flag.uniqueId)
         if live and (not live.enabled or not Points.Secured(live, teamId)) then
             return false
         end
+    end
+    return true
+end
+
+-- Manual nearFlag placement is skipped if the flag is contested, threatened, or has any enemy within 40 m so a
+-- refused native spawn does not drop a bot 4-14 m from an attacker capturing the flag.
+local function isFlagSafeForNearSpawn(flag, teamId)
+    if not isFlagStillEligible(flag, teamId) then
+        return false
+    end
+    if flag.uniqueId ~= nil then
+        local live = Points.Get(flag.uniqueId)
+        if live and (live.contested or Points.Threatened(live, teamId)) then
+            return false
+        end
+    end
+    if flag.position and hasNearbyEnemy(flag.position, teamId, FLAG_NEAR_ENEMY_CLEARANCE) then
+        return false
     end
     return true
 end
@@ -834,7 +873,8 @@ local function besideTeammate(player, squadOnly, atArmed, ashoreOnly, targets, m
                 for _, p in ipairs(occupied) do
                     crowded = crowded or (p.x - x) ^ 2 + (p.z - z) ^ 2 < 1.2 * 1.2
                 end
-                if not crowded then
+                if not crowded
+                    and spotPrecheckAllowed(vector.create(x, at.y, z), player.teamId, ashoreOnly, enemyClearance, targets, maxFrontDist) then
                     local wall = RaycastManager:RaycastHits(OBSTACLE_FLAGS, chest, vector.create(x, at.y + 1.3, z), SEGMENT_REACH)
                     local groundHit = wall == false
                         and RaycastManager:Raycast(vector.create(x, at.y + 1.3, z), vector.create(x, at.y - 2.0, z), OBSTACLE_FLAGS, SEGMENT_REACH)
@@ -845,7 +885,7 @@ local function besideTeammate(player, squadOnly, atArmed, ashoreOnly, targets, m
                         and (spot.x - x) ^ 2 + (spot.z - z) ^ 2 <= 0.6 * 0.6 and not Water.IsDeep(spot) then
                         local spawnY = math.max(spot.y, groundY) + 0.3
                         local candidatePos = vector.create(x, spawnY, z)
-                        if spawnSpotAllowed(candidatePos, player.teamId, ashoreOnly, enemyClearance, targets, maxFrontDist)
+                        if spotFinalAllowed(candidatePos, player.teamId, ashoreOnly)
                             and RaycastManager:RaycastHits(OBSTACLE_FLAGS, candidatePos, vector.create(x, spawnY + 1.8, z), PROBE_REACH) == false then
                             -- Always place above both the physical ground hit and navmesh (never use stale mate at.y on slopes/stairs).
                             transform.trans = candidatePos
@@ -863,8 +903,9 @@ end
 -- Where a bot spawns, in this order:
 --  - squad spawn: a coin flip once the team holds a flag (always allowed in sector modes), boosted by frontline pressure;
 --    never for first-sector defenders;
---  - flag spawn: the frontmost safe held flag via its own spawner, else (not Rush) a placed spot near it;
---  - neither: beside a safe frontline teammate (in flag modes or sector-mode attacks under frontline pressure);
+--  - flag spawn: weighted random over safe held flags biased toward the frontline (or the human-ordered flag first),
+--    else (not Rush, and only when the flag has no enemy within 40 m and is not threatened) a placed spot near it;
+--  - neither: beside a safe teammate in flag modes;
 --  - else the team's own spawn points through the engine, each in turn.
 -- Returns the transform (nil when the engine already spawned the soldier, spawned = true), where it is, and an optional
 -- spot-validation guard table for awayFromOthers.
@@ -904,22 +945,66 @@ local function notUnderFire(points, teamId, allowEmpty)
     return points
 end
 
--- Picks the frontmost safe held flag (and an optional backup) closest to active frontline targets.
-local function pickFrontlineFlag(safeFlags, targets)
-    if #safeFlags <= 1 or #targets == 0 then
-        return safeFlags[math.random(#safeFlags)], nil
+local function drawWeightedFlag(entries, skipIndex)
+    local total = 0.0
+    for i = 1, #entries do
+        if i ~= skipIndex then
+            total += entries[i].weight
+        end
     end
-    local ranked = {}
+    if total <= 0.0 then
+        return nil, nil
+    end
+    local roll = math.random() * total
+    local acc = 0.0
+    local lastIdx = nil
+    for i = 1, #entries do
+        if i ~= skipIndex then
+            lastIdx = i
+            acc += entries[i].weight
+            if roll <= acc then
+                return entries[i].flag, i
+            end
+        end
+    end
+    return lastIdx and entries[lastIdx].flag or nil, lastIdx
+end
+
+-- Picks a safe held flag (and a distinct backup) using inverse-distance weighted random over all safe flags so
+-- front flags are favored without piling the whole team onto 1-2 flags. An explicit human squad order wins first.
+-- Excludes each flag's own key from frontlineDistance so a threatened own flag is not artificially ranked at 0 m.
+local function pickFrontlineFlag(safeFlags, targets, orderedFlagKey)
+    if #safeFlags <= 1 then
+        return safeFlags[1], nil
+    end
+    if #targets == 0 and not orderedFlagKey then
+        local firstIdx = math.random(#safeFlags)
+        local secondIdx = math.random(#safeFlags - 1)
+        if secondIdx >= firstIdx then
+            secondIdx += 1
+        end
+        return safeFlags[firstIdx], safeFlags[secondIdx]
+    end
+    local entries = {}
+    local orderedIdx = nil
     for i = 1, #safeFlags do
         local f = safeFlags[i]
-        local d = f.position and frontlineDistance(f.position, targets) or math.huge
-        ranked[i] = { flag = f, distance = d }
+        if orderedFlagKey ~= nil and f.uniqueId == orderedFlagKey then
+            orderedIdx = i
+        end
+        local d = (f.position and #targets > 0) and frontlineDistance(f.position, targets, f.uniqueId) or math.huge
+        if d == math.huge then
+            d = FRONTLINE_FLAG_SELF_FALLBACK
+        end
+        entries[i] = { flag = f, weight = 1.0 / (FRONTLINE_FLAG_WEIGHT_FLOOR + d) }
     end
-    table.sort(ranked, compareByDistance)
-    if #ranked >= 2 and ranked[2].distance <= ranked[1].distance + FRONTLINE_FLAG_SPREAD and math.random(2) == 2 then
-        return ranked[2].flag, ranked[1].flag
+    if orderedIdx then
+        local backup = drawWeightedFlag(entries, orderedIdx)
+        return entries[orderedIdx].flag, backup
     end
-    return ranked[1].flag, ranked[2] and ranked[2].flag or nil
+    local first, firstIdx = drawWeightedFlag(entries, nil)
+    local second = drawWeightedFlag(entries, firstIdx)
+    return first, second
 end
 
 -- Returns the distance to the closest valid non-refused squad beacon (or math.huge if none exists).
@@ -1018,8 +1103,8 @@ local function spawnTransform(bot)
     local firstSectorDefender = Sectors.IsFirstSectorDefender(teamId)
     local targets, hasUrgent, hasHostile = frontlineTargets(teamId)
     local pressure = frontlinePressure(teamId, targets, hasUrgent, hasHostile, sectorMode)
-    local orderedFlag = not GameMode.HasPlantObjectives() and SquadLead.OrderedFlag and SquadLead.OrderedFlag(bot) or nil
-    local personalTargets = (orderedFlag and orderedFlag.position) and { { position = orderedFlag.position } } or targets
+    local orderedFlag = not GameMode.HasPlantObjectives() and SquadLead.OrderedFlag(bot) or nil
+    local personalTargets = (orderedFlag and orderedFlag.position) and { { position = orderedFlag.position, key = orderedFlag.key } } or targets
     local hasOrderTarget = orderedFlag ~= nil and orderedFlag.position ~= nil
     local triedMates = {}
     local probeBudget = { left = MAX_SPAWN_MATE_PROBES }
@@ -1065,7 +1150,7 @@ local function spawnTransform(bot)
     end
     local baseChance = Config.SquadSpawnChance or 0.0
     local beaconTried = false
-    if shipBorne and not firstSectorDefender and baseChance > 0 and player.squadId ~= 0 then
+    if shipBorne and not firstSectorDefender and player.squadId ~= 0 then
         local ok, where, tried = trySquadBeacon(bot, teamId, personalTargets, hqs, true)
         beaconTried = beaconTried or tried
         if ok then
@@ -1086,8 +1171,8 @@ local function spawnTransform(bot)
         or baseChance
     local canSquad = not firstSectorDefender and (#flags > 0 or sectorMode) and baseChance > 0
     local squadSpawn = canSquad and math.random() < effectiveSquadChance
-    -- Frontline squad beacons take priority over the squad-spawn coin flip when frontline pressure or a human squad order is active.
-    if canSquad and (pressure > 0 or hasOrderTarget) and not beaconTried and player.squadId ~= 0 then
+    -- Frontline squad beacons follow SquadSpawnChance so a squad's whole wave does not pile onto one beacon.
+    if squadSpawn and (pressure > 0 or hasOrderTarget) and not beaconTried and player.squadId ~= 0 then
         local ok, where, tried = trySquadBeacon(bot, teamId, personalTargets, shipBorne and hqs or nil, true)
         beaconTried = beaconTried or tried
         if ok then
@@ -1155,14 +1240,22 @@ local function spawnTransform(bot)
             return nil, where, true, hasOrderTarget and { orderTarget = true } or nil, personalTargets
         end
     end
-    -- Held frontline flag: also tried when a squad spawn did not succeed, preferring the flag closest to personalTargets.
-    -- If every held flag is under fire, skip flag ranking so the fallback can use a safe HQ or safe teammate instead.
+    -- Held frontline flag: also tried when a squad spawn did not succeed, using distance-weighted random across safe
+    -- flags (or the human-ordered flag first). If every held flag is under fire, skip flag ranking so the fallback
+    -- can use a safe HQ or safe teammate instead.
     local wantFlag = #flags > 0 and (sectorMode or pressure > 0 or hasOrderTarget or math.random(0, #flags) ~= 0)
     if wantFlag then
         local safeFlags = notUnderFire(flags, teamId, true)
         if #safeFlags > 0 then
-            local point, backupPoint = pickFrontlineFlag(safeFlags, personalTargets)
+            local orderedFlagKey = orderedFlag and orderedFlag.key or nil
+            local point, backupPoint = pickFrontlineFlag(safeFlags, personalTargets, orderedFlagKey)
             local result = nativeSpawn(player, { point })
+            if result ~= 0 and backupPoint and isFlagStillEligible(backupPoint, teamId) then
+                local backupResult = nativeSpawn(player, { backupPoint })
+                if backupResult == 0 then
+                    point, result = backupPoint, 0
+                end
+            end
             if result == 0 then
                 Stats.Add("spawnsOnFlag")
                 if #personalTargets > 0 then
@@ -1176,10 +1269,10 @@ local function spawnTransform(bot)
                 bot.name, point.name, result))
             if not GameMode.IsRush() then
                 local transform = nil
-                if isFlagStillEligible(point, teamId) then
+                if isFlagSafeForNearSpawn(point, teamId) then
                     transform = nearFlag(point, others, teamId)
                 end
-                if not transform and backupPoint and isFlagStillEligible(backupPoint, teamId) then
+                if not transform and backupPoint and isFlagSafeForNearSpawn(backupPoint, teamId) then
                     transform = nearFlag(backupPoint, others, teamId)
                 end
                 if transform then
@@ -1190,33 +1283,14 @@ local function spawnTransform(bot)
             end
         end
     end
-    -- Safe frontline teammate reinforcement: in flag modes when flag spawn was skipped/unavailable, or in sector-mode
-    -- attacks (excluding Breakthrough defenders across all sectors) with no held spawn flags under frontline pressure.
-    local breakthroughDefender = GameMode.Current and GameMode.Current() == "Breakthrough"
-        and Points.DefenderTeam and Points.DefenderTeam() ~= 0 and teamId == Points.DefenderTeam()
-    if not firstSectorDefender and baseChance > 0 then
-        if #flags > 0 then
-            local transform, mate = besideTeammate(player, false, nil, nil, personalTargets, nil, TEAMMATE_ENEMY_CLEARANCE,
-                triedMates, probeBudget)
-            if transform then
-                Stats.Add("spawnsOnTeammate")
-                return transform, "beside teammate " .. tostring(mate), false,
-                    { enemyClearance = TEAMMATE_ENEMY_CLEARANCE, orderTarget = hasOrderTarget }, personalTargets
-            end
-        elseif sectorMode and hasHostile and not breakthroughDefender and pressure > 0 and (squadSpawn or shipBorne)
-            and math.random() < FRONTLINE_REINFORCE_CHANCE * pressure then
-            -- Keep cross-squad sector reinforcement gated on team frontline targets (never triggered around a calm ordered back-flag).
-            local ashoreReq = shipBorne and hqs or nil
-            local transform, mate = besideTeammate(player, false, nil, ashoreReq, targets,
-                FRONTLINE_REINFORCE_MAX_DIST, TEAMMATE_ENEMY_CLEARANCE, triedMates, probeBudget)
-            if transform then
-                bot.shipBorneAt = nil
-                Stats.Add("spawnsOnTeammate")
-                return transform, "beside frontline teammate " .. tostring(mate), false,
-                    { ashoreOnly = ashoreReq, enemyClearance = TEAMMATE_ENEMY_CLEARANCE, targets = targets,
-                        maxFrontDist = FRONTLINE_REINFORCE_MAX_DIST, pathStat = "frontlineReinforceSpawns",
-                        orderTarget = hasOrderTarget }, personalTargets
-            end
+    -- Safe teammate fallback in flag modes when flag spawn was skipped or unavailable (not gated on SquadSpawnChance).
+    if not firstSectorDefender and #flags > 0 then
+        local transform, mate = besideTeammate(player, false, nil, nil, personalTargets, nil, TEAMMATE_ENEMY_CLEARANCE,
+            triedMates, probeBudget)
+        if transform then
+            Stats.Add("spawnsOnTeammate")
+            return transform, "beside teammate " .. tostring(mate), false,
+                { enemyClearance = TEAMMATE_ENEMY_CLEARANCE, orderTarget = hasOrderTarget }, personalTargets
         end
     end
     -- No capture point gives the team a spot: the level's own team spawners (modes that spawn without flags).
@@ -1288,7 +1362,10 @@ local function awayFromOthers(transform, selfId, teamId, guard)
         for i = 0, 7 do
             local angle = 0.785398 * i + 0.3 * ring
             local x, z = at.x + math.cos(angle) * radius, at.z + math.sin(angle) * radius
-            if not crowded(x, z) then
+            if not crowded(x, z)
+                and (not teamId or spotPrecheckAllowed(vector.create(x, at.y, z), teamId,
+                    guard and guard.ashoreOnly or nil, guard and guard.enemyClearance or nil,
+                    guard and guard.targets or nil, guard and guard.maxFrontDist or nil)) then
                 -- Require clear line of sight from chest, real physical ground within +-1.0 m, dry surface, combat bounds,
                 -- any active spawn guard (enemy clearance / frontline range / ashore), and headroom.
                 local wall = RaycastManager:RaycastHits(OBSTACLE_FLAGS, chest, vector.create(x, at.y + 1.2, z), SEGMENT_REACH)
@@ -1299,9 +1376,7 @@ local function awayFromOthers(transform, selfId, teamId, guard)
                 if groundY and math.abs(groundY - at.y) <= 1.0 and not Water.IsDeep(vector.create(x, groundY, z)) then
                     local spawnY = groundY + 0.25
                     local candidatePos = vector.create(x, spawnY, z)
-                    local allowed = not teamId or spawnSpotAllowed(candidatePos, teamId,
-                        guard and guard.ashoreOnly or nil, guard and guard.enemyClearance or nil,
-                        guard and guard.targets or nil, guard and guard.maxFrontDist or nil)
+                    local allowed = not teamId or spotFinalAllowed(candidatePos, teamId, guard and guard.ashoreOnly or nil)
                     if allowed and RaycastManager:RaycastHits(OBSTACLE_FLAGS, candidatePos, vector.create(x, spawnY + 1.8, z), PROBE_REACH) == false then
                         transform.trans = candidatePos
                         Stats.Add("spawnsSeparated")
