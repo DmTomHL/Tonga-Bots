@@ -498,8 +498,59 @@ local PATH_END_NEAR_DIST = 4.5 -- m goal distance below which end-of-path uses t
 local PATH_END_NEAR_RETRY = 1.25 -- s retry cooldown when reaching end of path near the goal
 local PATH_END_RETRY = 0.45 -- s retry cooldown when reaching end of a partial path farther from the goal
 
--- Level generation incremented on Level:Loaded so per-bot level state (failedDoors, floorLock*, areaBypass*) resets cleanly.
+-- Level generation incremented on Level:Loaded so per-bot level state (failedDoors, usedDoors, floorLock*, areaBypass*) resets cleanly.
 local levelGen = 0
+local DOOR_USED_COOLDOWN = 20.0 -- s same-goal cooldown after completing a door exit
+local DOOR_USED_GOAL_CHANGE = 8.0 -- m of horizontal goal drift allowed after crossing
+local DOOR_INFO_RADIUS = 0.5 -- m around the selected door for its facing
+local DOOR_PLANE_EPSILON = 1e-4 -- m to exclude points on the plane
+local DOOR_SAFE_REACH = 0.5 -- m, minimum clearance after a 1.5 m projection and at most 1 m of snap
+local DOOR_APPROACH_RADIUS = 0.8 -- m from the doorway to steer at the far side
+local doorIgnoreScratch = {}
+
+local function pruneUsedDoors(nav, goal)
+    local used = nav.usedDoors
+    local now = Clock.now
+    for id, rec in pairs(used) do
+        if now >= rec.untilTime or flatDistance(goal, rec.goal) > DOOR_USED_GOAL_CHANGE then
+            used[id] = nil
+        end
+    end
+    if not next(used) then
+        nav.usedDoors = nil
+    end
+end
+
+local function clearDoorIgnoreSet()
+    for id in pairs(doorIgnoreScratch) do
+        doorIgnoreScratch[id] = nil
+    end
+end
+
+-- FindExit reads the combined deadlines synchronously. Keep each bot's two cooldowns independent.
+local function doorIgnoreSet(nav)
+    local failed = nav.failedDoors
+    if failed then
+        for id, untilTime in pairs(failed) do
+            if Clock.now >= untilTime then
+                failed[id] = nil
+            end
+        end
+    end
+    if not nav.usedDoors then
+        return failed
+    end
+    clearDoorIgnoreSet()
+    for id, rec in pairs(nav.usedDoors) do
+        doorIgnoreScratch[id] = rec.untilTime
+    end
+    if failed then
+        for id, untilTime in pairs(failed) do
+            doorIgnoreScratch[id] = math.max(doorIgnoreScratch[id] or 0, untilTime)
+        end
+    end
+    return doorIgnoreScratch
+end
 
 -- Per-bot navigation state.
 local function newState()
@@ -519,7 +570,7 @@ local function newState()
         laneIndex = 0,
         lanePath = nil,
         laneTarget = nil,
-        doorExit = nil, -- walking out through a door: { door, point, timer, fromStuck } (Doors.FindExit)
+        doorExit = nil, -- active approach and crossing of a door selected by Doors.FindExit
         doorExitCheck = 0.0, -- next off-navmesh check while there is no path
         doorExitWanted = false, -- long-stuck just now (Steering): look for a door within 6 m, with a path too
         levelGen = levelGen,
@@ -527,7 +578,10 @@ local function newState()
 end
 
 local function clearLevelState(nav)
+    nav.doorExit = nil
+    nav.doorExitCheck = 0.0
     nav.failedDoors = nil
+    nav.usedDoors = nil
     nav.routeBans = nil
     nav.floorLockTimer = 0
     nav.floorLockCount = 0
@@ -554,6 +608,7 @@ end
 function Navigator.ResetMarks()
     recentMarks = {}
     trappedUntil = {}
+    clearDoorIgnoreSet()
     levelGen += 1
     LocalNav.Reset()
 end
@@ -579,7 +634,7 @@ function Navigator.Reset(bot)
     nav.liveGoal = nil
     nav.deadEndGoal = nil
     nav.stuck = false
-    nav.doorExit, nav.doorExitWanted = nil, false
+    nav.doorExitWanted = false
     nav.route, nav.routeWant = nil, nil
     clearLevelState(nav)
 end
@@ -816,8 +871,8 @@ local function updateLane(nav, waypoint, team)
 end
 
 -- Starts a door exit: out through a reachable door within `range` with navmesh past it. True when one was picked.
-local function startDoorExit(bot, nav, feet, range, fromStuck)
-    local exit, why = Doors.FindExit(feet, range, nav.failedDoors)
+local function startDoorExit(bot, nav, feet, goal, range, fromStuck)
+    local exit, why = Doors.FindExit(feet, range, doorIgnoreSet(nav))
     if not exit then
         if fromStuck then
             Log.Limited("door exit none", string.format("%s: long-stuck at [%.1f, %.1f, %.1f] - no door exit: %s", bot.name, feet.x, feet.y, feet.z, why))
@@ -825,6 +880,15 @@ local function startDoorExit(bot, nav, feet, range, fromStuck)
         return false
     end
     exit.timer, exit.fromStuck = 12.0, fromStuck
+    exit.goal = goal
+    -- A sideways snap can move the landing point off the door normal.
+    local info = Doors.NearestInfo(exit.door, DOOR_INFO_RADIUS)
+    if info and info.id == exit.id then
+        local dot = (exit.point.x - exit.door.x) * info.fx + (exit.point.z - exit.door.z) * info.fz
+        local side = dot > 0 and 1 or -1
+        exit.crossX = info.fx * side
+        exit.crossZ = info.fz * side
+    end
     exit.bestDist = flatDistance(exit.door, feet)
     exit.noProgressTimer = 0.0
     nav.doorExit = exit
@@ -835,10 +899,9 @@ local function startDoorExit(bot, nav, feet, range, fromStuck)
     return true
 end
 
--- A door exit under way: to the door, then through it to the navmesh point past it; done there, stalled for 4.5 s, or
--- after 12 s, then a new path from where the bot stands. Failed doors are blacklisted for 60 s so bots never loop on a
--- wall-blocked door in an adjacent room. True while it steers the bot.
-local function followDoorExit(bot, nav, transform, feet, deltaTime)
+-- Approach the doorway, cross it, then retry the path. A stall or timeout blocks that door for 60 s
+-- across all goals. A successful crossing only blocks an immediate return for the same goal.
+local function followDoorExit(bot, nav, transform, feet, goal, deltaTime)
     local exit = nav.doorExit
     if not exit then
         return false
@@ -851,10 +914,21 @@ local function followDoorExit(bot, nav, transform, feet, deltaTime)
     else
         exit.noProgressTimer = (exit.noProgressTimer or 0.0) + deltaTime
     end
-    local stalled = exit.noProgressTimer >= 4.5 and toExit >= 1.5
-    if toExit < 1 or exit.timer <= 0 or stalled then
-        if toExit < 1 then
+    -- Coincident doors can have different normals. Without a matching ID, only the landing's inner radius is safe.
+    local crossed = toExit < DOOR_SAFE_REACH
+    if exit.crossX then
+        local depth = (feet.x - exit.door.x) * exit.crossX + (feet.z - exit.door.z) * exit.crossZ
+        crossed = depth > DOOR_PLANE_EPSILON
+    end
+    local reached = crossed and toExit < 1
+    local stalled = exit.noProgressTimer >= 4.5 and (toExit >= 1.5 or not crossed)
+    if reached or exit.timer <= 0 or stalled then
+        if reached then
             Stats.Add(exit.fromStuck and "stuckDoorExitsDone" or "doorExitsDone")
+            if exit.id and flatDistance(goal, exit.goal) <= DOOR_USED_GOAL_CHANGE then
+                nav.usedDoors = nav.usedDoors or {}
+                nav.usedDoors[exit.id] = { untilTime = Clock.now + DOOR_USED_COOLDOWN, goal = goal }
+            end
         else
             if exit.id then
                 nav.failedDoors = nav.failedDoors or {}
@@ -865,15 +939,26 @@ local function followDoorExit(bot, nav, transform, feet, deltaTime)
             startEscapeMove(bot, feet)
         end
         Log.Limited("door exit end", string.format("%s: door exit at [%.1f, %.1f] %s, %.1f m from the point past it", bot.name,
-            exit.door.x, exit.door.z, toExit < 1 and "done - through it" or (stalled and "stalled after 4.5 s" or "given up after 12 s"), toExit))
+            exit.door.x, exit.door.z, reached and "done - through it" or (stalled and "stalled after 4.5 s" or "given up after 12 s"), toExit))
         nav.doorExit = nil
         nav.retryTimer = 0 -- a new path from the navmesh, now
         nav.stuck = true
         return false
     end
-    local target = (toDoor > 0.8 and toDoor < toExit) and exit.door or exit.point
+    -- A sideways push can move the bot off centre before it clears the doorway.
+    local aimThrough = crossed or toDoor <= DOOR_APPROACH_RADIUS
+    if not exit.crossX then
+        -- With coincident doors, keep aiming through only while the landing leads away from the centre.
+        if exit.atDoor and not aimThrough then
+            local dx = feet.x - exit.door.x
+            local dz = feet.z - exit.door.z
+            aimThrough = dx * (exit.point.x - feet.x) + dz * (exit.point.z - feet.z) > 0
+        end
+        exit.atDoor = aimThrough
+    end
+    local target = aimThrough and exit.point or exit.door
     bot.steer.steerGoalY = target.y
-    Steering.Steer(bot, transform, target, deltaTime, false, false)
+    Steering.Steer(bot, transform, target, deltaTime, false, false, nil)
     return true
 end
 
@@ -894,6 +979,7 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         clearLevelState(nav)
     end
     local feet = transform.trans
+    local callerGoal = goal
     -- A goal in or by the game's water, or one bots couldn't reach, onto ground toward the bot (Water.DryGoal).
     goal = Water.DryGoal(bot, feet, goal)
     local team = bot.player and bot.player.teamId
@@ -908,6 +994,10 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         nav.areaBypassRetries = 0
         nav.areaBypassGoal = nil
         nav.areaBypassCooldown = 0
+    end
+    -- Internal route corrections can move the waypoint far from an unchanged objective.
+    if nav.usedDoors then
+        pruneUsedDoors(nav, callerGoal)
     end
 
     -- Manage active concave combat-area bypass waypoint (routes around OOB indentations instead of stalling at the edge).
@@ -1093,17 +1183,17 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         if nav.doorExitWanted and not nav.doorExit and not wetMove then
             nav.doorExitWanted = false
             markTrapped(bot, 15.0)
-            startDoorExit(bot, nav, feet, 6.0, true)
+            startDoorExit(bot, nav, feet, callerGoal, 6.0, true)
         end
         if not wetMove and not nav.doorExit and nav.doorExitCheck <= 0 and goalDistance > 10 then
             nav.doorExitCheck = 2.0
             local onMesh = NavMesh:Snap(feet)
             local offMesh = not onMesh or math.abs(onMesh.y - feet.y) > 1.5 or flatDistance(onMesh, feet) > 1.0
             if offMesh or nav.failed >= 1 then
-                startDoorExit(bot, nav, feet, 8.0, false)
+                startDoorExit(bot, nav, feet, callerGoal, 8.0, false)
             end
         end
-        if followDoorExit(bot, nav, transform, feet, deltaTime) then
+        if followDoorExit(bot, nav, transform, feet, callerGoal, deltaTime) then
             return
         end
         -- An empty path can aim straight back across the border, even after the swim crossing was cancelled.
@@ -1155,10 +1245,10 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     -- Long-stuck with a path: out through a door within 6 m with navmesh past it; that exit overrides the path.
     if nav.doorExitWanted and not nav.doorExit then
         nav.doorExitWanted = false
-        startDoorExit(bot, nav, feet, 6.0, true)
+        startDoorExit(bot, nav, feet, callerGoal, 6.0, true)
     end
     if nav.doorExit and nav.doorExit.fromStuck then
-        if followDoorExit(bot, nav, transform, feet, deltaTime) then
+        if followDoorExit(bot, nav, transform, feet, callerGoal, deltaTime) then
             return
         end
     else
