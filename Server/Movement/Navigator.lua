@@ -494,6 +494,7 @@ end
 
 local GOAL_MOVED_REPATH = 6.0
 local WAYPOINT_REACH = 1.6
+local FLOOR_MISMATCH_DY = 1.85 -- m vertical gap treated as a different floor (matches LocalNav / Steering)
 local PATH_END_NEAR_DIST = 4.5 -- m goal distance below which end-of-path uses the longer retry cooldown
 local PATH_END_NEAR_RETRY = 1.25 -- s retry cooldown when reaching end of path near the goal
 local PATH_END_RETRY = 0.45 -- s retry cooldown when reaching end of a partial path farther from the goal
@@ -836,9 +837,10 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints)
 end
 
 -- This bot's own lane: the waypoint shifted sideways by its lane offset (up to +-3 m) where that is navmesh and open, so
--- bots on the same path don't walk it in single file.
+-- bots on the same path don't walk it in single file. Skipped on stairs and on the final waypoint so end-of-path reach
+-- always converges on the real waypoint instead of stopping on an offset point outside WAYPOINT_REACH.
 local function updateLane(nav, waypoint, team)
-    if nav.onStairs then
+    if nav.onStairs or nav.index == #nav.path then
         nav.laneTarget = nil
         return
     end
@@ -1268,7 +1270,7 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         local wpFlat = flatDistance(activeWp, feet)
         local wpDy = math.abs(activeWp.y - feet.y)
         local flatLimit = nav.onStairs and 0.5 or 2.2
-        local dyLimit = nav.onStairs and 1.05 or 1.85
+        local dyLimit = nav.onStairs and 1.05 or FLOOR_MISMATCH_DY
         if wpFlat < flatLimit and wpDy > dyLimit then
             nav.floorLockTimer = (nav.floorLockTimer or 0) + deltaTime
             if nav.floorLockTimer >= 0.75 then
@@ -1319,7 +1321,7 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     end
 
     local waypoint = nav.path[nav.index]
-    if nav.index == #nav.path and flatDistance(waypoint, feet) < WAYPOINT_REACH and math.abs(waypoint.y - feet.y) <= 1.85 then
+    if nav.index == #nav.path and flatDistance(waypoint, feet) < WAYPOINT_REACH and math.abs(waypoint.y - feet.y) <= FLOOR_MISMATCH_DY then
         -- End of a (partial) path: straight for the goal, with a brief retry cooldown so bots already inside the
         -- goal's arrival radius do not spam A* every tick. If this path was truncated at a concave OOB line,
         -- request a lateral in-bounds bypass instead of walking straight into Bounds.
@@ -1345,6 +1347,11 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
 
     updateLane(nav, waypoint, team)
     steerGoal = LocalNav.CornerLeadTarget(nav, feet, nav.laneTarget or waypoint)
+    -- Fall back to the raw waypoint if a lane or corner substitute sits on another floor relative to feet;
+    -- otherwise Steering can pause at < 0.5 m waiting for a floor-lock repath that Navigator never starts.
+    if steerGoal ~= waypoint and math.abs(steerGoal.y - feet.y) > FLOOR_MISMATCH_DY then
+        steerGoal = waypoint
+    end
     steerToGoal(bot, transform, goal, steerGoal, deltaTime, allowSprint, NavMesh:IsAvailable(), moving)
 end
 
