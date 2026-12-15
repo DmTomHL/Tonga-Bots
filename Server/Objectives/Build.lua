@@ -97,6 +97,19 @@ local MIN_DISTANCE = 0.9 -- a builder this near a small piece's base stands in i
 -- ... and no further than this (further out the eye is near the tool's 3 m ray length).
 local MAX_DISTANCE = 1.8
 local MAX_HEIGHT = 2.0  -- ... and within this of its height (not a floor away)
+local STAND_FAIL_COOLDOWN = 2.0 -- s initial backoff after all 12 stand-spot probes fail
+local STAND_FAIL_MAX_COOLDOWN = 8.0 -- s max backoff on consecutive stand-spot failures in place
+local STAND_FAIL_MOVE_DIST = 3.0 -- m horizontal bot move that triggers an immediate stand-spot retry
+local STAND_BASE_MOVE_DIST = 0.5 -- m piece base move that invalidates a cached stand-spot failure
+local MAX_STAND_PROBES_PER_TICK = 24 -- max snap/sight probe pairs spent by ResolveStandSpot per tick
+
+local scanTickAt = nil
+local scanTickProbes = 0
+
+function Build.Reset()
+    scanTickAt = nil
+    scanTickProbes = 0
+end
 
 -- Whether a builder at `feet` is where it builds a small piece from (flat distance `fromBase`): MIN_DISTANCE to
 -- MAX_DISTANCE out, on the piece's own level.
@@ -139,20 +152,88 @@ function Build.ToolCanBuild(piece, team)
     return not piece.isBuildLocked and (buildTeam == 0 or buildTeam == team)
 end
 
--- A navmesh spot `distance` m from the piece's base, on the bot's side first (`turn` rad round from it), with a clear
--- line from the eye to it.
-function Build.StandSpot(base, feet, distance, turn)
+-- Probes up to 12 navmesh spots `distance` m from `base` (starting from the bot's side + `turn`) with a clear eye line.
+-- Returns (spot, probesUsed).
+local function probeStandSpot(base, feet, distance, turn)
     local start = math.atan2(feet.z - base.z, feet.x - base.x) + (turn or 0)
+    local probes = 0
     for k = 0, 11 do
+        probes += 1
         local bearing = start + (k % 2 == 0 and 1 or -1) * math.floor((k + 1) / 2) * 0.524
         local p = vector.create(base.x + math.cos(bearing) * distance, base.y, base.z + math.sin(bearing) * distance)
         local snapped = NavMesh:Snap(p)
         if snapped and math.abs(snapped.y - base.y) < 2.0 and math.sqrt((snapped.x - p.x) ^ 2 + (snapped.z - p.z) ^ 2) < 0.8
             and RaycastManager:Raycast(snapped + vector.create(0, 1.6, 0), base + vector.create(0, 0.8, 0), SIGHT_FLAGS, 0.9) == nil then
-            return snapped
+            return snapped, probes
         end
     end
-    return nil
+    return nil, probes
+end
+
+-- A navmesh spot `distance` m from the piece's base, on the bot's side first (`turn` rad round from it), with a clear
+-- line from the eye to it.
+function Build.StandSpot(base, feet, distance, turn)
+    local spot = probeStandSpot(base, feet, distance, turn)
+    return spot
+end
+
+-- Resolves and caches `job.stand` with per-job failure backoff and a shared per-tick probe budget so permanently
+-- blocked pieces do not scan all 12 bearings every tick. Immediately retries on piece/distance/soldier change, base
+-- shift, >= STAND_FAIL_MOVE_DIST bot movement, or backoff expiry. Returns (spot, status) where status is
+-- "ok", "cached", "deferred", or "blocked".
+function Build.ResolveStandSpot(job, pieceKey, base, feet, distance, soldier)
+    if job.stand then
+        return job.stand, "ok"
+    end
+    local fail = job.standFail
+    if fail then
+        local sameContext = fail.pieceKey == pieceKey and fail.distance == distance and fail.soldier == soldier
+            and (base.x - fail.baseX) ^ 2 + (base.z - fail.baseZ) ^ 2 < STAND_BASE_MOVE_DIST * STAND_BASE_MOVE_DIST
+            and math.abs(base.y - fail.baseY) < STAND_BASE_MOVE_DIST
+        if sameContext then
+            local moved = (feet.x - fail.feetX) ^ 2 + (feet.z - fail.feetZ) ^ 2 >= STAND_FAIL_MOVE_DIST * STAND_FAIL_MOVE_DIST
+            if not moved and Clock.now >= fail.at and Clock.now < fail.untilAt then
+                Stats.Add("buildStandSpotCacheSkips")
+                return nil, "cached"
+            end
+            if moved then
+                fail.delay = nil
+            end
+        else
+            job.standFail = nil
+            fail = nil
+        end
+    end
+    if scanTickAt ~= Clock.now then
+        scanTickAt = Clock.now
+        scanTickProbes = 0
+    end
+    if scanTickProbes >= MAX_STAND_PROBES_PER_TICK then
+        Stats.Add("buildStandSpotBudgetDefers")
+        return nil, "deferred"
+    end
+    local spot, probes = probeStandSpot(base, feet, distance, nil)
+    scanTickProbes += probes
+    if spot then
+        job.stand = spot
+        job.standFail = nil
+        return spot, "ok"
+    end
+    local delay = (fail and fail.delay) and math.min(STAND_FAIL_MAX_COOLDOWN, fail.delay * 2.0) or STAND_FAIL_COOLDOWN
+    if not fail then
+        fail = {}
+        job.standFail = fail
+    end
+    fail.pieceKey = pieceKey
+    fail.distance = distance
+    fail.soldier = soldier
+    fail.baseX, fail.baseY, fail.baseZ = base.x, base.y, base.z
+    fail.feetX, fail.feetZ = feet.x, feet.z
+    fail.at = Clock.now
+    fail.delay = delay
+    fail.untilAt = Clock.now + delay
+    Stats.Add("buildStandSpotBlocked")
+    return nil, "blocked"
 end
 
 -- Whether the eye at `feet` sees 0.6 m over the piece's base through see-through hits only (the build tool's own

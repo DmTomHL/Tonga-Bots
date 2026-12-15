@@ -70,6 +70,7 @@ end
 function Outpost.Reset()
     towers, jobs, surveyed, lastOwner, progress, plantTargets = {}, {}, {}, {}, {}, { {}, {} }
     refreshTimer, scanTimer, stateTimer = 0.0, 0.0, 0.0
+    Build.Reset()
 end
 
 function Outpost.IsHoldingInteract(bot)
@@ -472,6 +473,7 @@ local function assign(alive)
                 local samePiece = same and job.kind == "build"
                 jobs[entry.id] = { kind = job.kind, fort = job.fort, supply = job.supply, tower = job.tower, piece = job.piece, interaction = job.interaction, at = job.at,
                     stand = samePiece and old.stand or nil,
+                    standFail = samePiece and old.standFail or nil,
                     glanceAt = samePiece and old.glanceAt or nil,
                     gainAt = samePiece and old.gainAt or nil,
                     lastHealth = samePiece and old.lastHealth or nil,
@@ -688,10 +690,14 @@ function Outpost.Move(bot, transform, deltaTime)
         job.gainAt = Clock.now
         Stats.Add("outpostFortSideMoves")
     end
-    job.stand = job.stand or standSpot(base, feet, standDistance)
+    local standStatus = "ok"
+    if not job.stand then
+        local spot, status = Build.ResolveStandSpot(job, piece.uniqueId or piece, base, feet, standDistance, soldier)
+        standStatus = spot and "ok" or status
+    end
     -- A small piece with no stand spot (none on the navmesh within 2 m of its height with a clear view): out of reach -
     -- skipped now, not after STALL_TIME of building at nothing.
-    if job.fort and not job.stand then
+    if job.fort and not job.stand and standStatus == "blocked" then
         local p = progress[piece.uniqueId]
         if p then
             p.skipUntil, p.builtOn = Clock.now + SKIP_TIME, nil
