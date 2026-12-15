@@ -8,6 +8,7 @@ local Stats = require('../Stats')
 local Steering = require('../Movement/Steering')
 local LocalNav = require('../Movement/LocalNav')
 local Navigator = require('../Movement/Navigator')
+local Water = require('../Movement/Water')
 local BadGoals = require('../Movement/BadGoals')
 local Vehicles = require('../Vehicles')
 local Perception = require('../Combat/Perception')
@@ -47,6 +48,16 @@ local FLANK_HIGH_CHOKE = 0.70 -- choke influence threshold for elevated flank pr
 local FLANK_HIGH_THREAT = 0.75 -- threat influence threshold for elevated flank probability
 local FLANK_HIGH_PROB = 0.78 -- flank probability under high corridor pressure
 local FLANK_BASE_PROB = 0.50 -- baseline flank probability
+local NO_SURFACE_RETRY = 15.0 -- s shared negative-cache TTL when a flag has no dry navmesh
+local APPROACH_RADII = { 1.0, 1.25 } -- multiples of the capture radius on the bot's side of the flag
+local APPROACH_ARRIVAL = 2.5 -- m, stop requesting paths at the temporary approach
+local APPROACH_PROBE_UP = 0.5 -- m above the flag offset or water surface
+local SNAP_HEIGHT_TOLERANCE = 1.6 -- m from the requested level, also the ground probe depth under a flag
+local SNAP_FLAT_TOLERANCE = 2.0 -- m from the sampled flag, patrol or support position
+local APPROACH_MIN_NORMAL = 0.65 -- minimum upward component of walkable ground
+local FLOOR_CACHE_TTL = 300.0 -- s cache lifetime for flag floor resolution and roof demotion
+local OUTER_RING_MARGIN = 1.5 -- m inward inset from capture radius when probing an outer dry shore
+local OUTER_RING_MAX = 13.5 -- m max outer-ring radius probed inside large water-centered flags
 
 -- Spots bots picked lately on and around flags ({ x, y, z, at }, the newest 64): patrol and support picks keep apart.
 local patrolSpots = {}
@@ -115,10 +126,26 @@ local function rayHits(from, to)
     return RaycastManager:Raycast(from, to, OBSTACLE_FLAGS, 0.98) ~= nil
 end
 
--- Navmesh right at (x, y, z): within 1.6 m up or down and 2 m sideways, else nil. Skips surfaces on the bad-goal list.
-local function snapAt(x, y, z)
+local function nearSample(spot, x, z)
+    return (spot.x - x) ^ 2 + (spot.z - z) ^ 2 <= SNAP_FLAT_TOLERANCE ^ 2
+end
+
+-- A matching floor height alone can put a flag spot across a gap on a distant part of the mesh.
+local function snapNearby(x, y, z)
     local onMesh = NavMesh:Snap(vector.create(x, y, z))
-    if not onMesh or math.abs(onMesh.y - y) > 1.6 or math.sqrt((onMesh.x - x) ^ 2 + (onMesh.z - z) ^ 2) > 2.0 or BadGoals.Near(onMesh) then
+    if onMesh and not nearSample(onMesh, x, z) then
+        Stats.Add("flagDistantSnapsRejected")
+        return nil
+    end
+    return onMesh
+end
+
+-- Check the returned height too. Spreading out from a safe floor can snap back up onto a rejected roof.
+local function snapAt(x, y, z, roofBadY)
+    local onMesh = NavMesh:Snap(vector.create(x, y, z))
+    if not onMesh or (roofBadY and onMesh.y >= roofBadY - ROOF_SKIP_DY)
+        or math.abs(onMesh.y - y) > SNAP_HEIGHT_TOLERANCE or not nearSample(onMesh, x, z)
+        or BadGoals.Near(onMesh) or Water.IsDeep(onMesh) then
         return nil
     end
     return onMesh
@@ -176,8 +203,10 @@ local function goalUnreachable(bot, feet, goal, belowY)
         local fc = floorCache[flag.key]
         if fc and fc.topY and math.abs(goal.y - fc.topY) <= ROOF_DEMOTE_DY then
             fc.roofBadY = goal.y
+            fc.roofBadUntil = Clock.now + FLOOR_CACHE_TTL
             fc.topY = belowY
             fc.lowerY = belowY
+            fc.anchor = nil
             fc.at = Clock.now
             Stats.Add("flagRoofDemoted")
         end
@@ -202,11 +231,23 @@ BadGoals.OnBadGoal = goalUnreachable
 Steering.OnLongStuck = longStuck
 
 -- Spreads a resolved flag surface so bots never stack onto 1 millimetre point on narrow viaducts/platforms.
-local function spreadOnSurface(p, surface, offsetX, offsetZ, radius)
+local function spreadOnSurface(p, surface, offsetX, offsetZ, radius, roofBadY)
     local sx, sz = p.position.x + offsetX * radius, p.position.z + offsetZ * radius
-    local hit = snapAt(sx, surface.y + 0.5, sz)
+    local hit = snapAt(sx, surface.y + 0.5, sz, roofBadY)
     if hit then
         return hit
+    end
+    -- Outer-shore surface (flag center is deep water): spread gently near the verified shore anchor instead of
+    -- re-probing the watery center.
+    if flat(surface, p.position) > 8.5 then
+        local olen = math.sqrt(offsetX * offsetX + offsetZ * offsetZ)
+        local ux = olen > 1e-3 and (offsetX / olen) or 1.0
+        local uz = olen > 1e-3 and (offsetZ / olen) or 0.0
+        local shore = snapAt(surface.x + ux * 2.0, surface.y + 0.5, surface.z + uz * 2.0, roofBadY)
+        if shore and flat(shore, p.position) <= radius then
+            return shore
+        end
+        return surface
     end
     -- Narrow deck/bridge: probe shortened offsets on the same elevation before falling back to `surface`.
     local baseAng = math.atan2(offsetZ, offsetX)
@@ -215,7 +256,7 @@ local function spreadOnSurface(p, surface, offsetX, offsetZ, radius)
         local step = SPREAD_STEPS[i]
         local a = baseAng + step[1]
         local r = baseR * step[2]
-        local alt = snapAt(p.position.x + math.cos(a) * r, surface.y + 0.5, p.position.z + math.sin(a) * r)
+        local alt = snapAt(p.position.x + math.cos(a) * r, surface.y + 0.5, p.position.z + math.sin(a) * r, roofBadY)
         if alt then
             return alt
         end
@@ -223,78 +264,187 @@ local function spreadOnSurface(p, surface, offsetX, offsetZ, radius)
     return surface
 end
 
+-- A demotion supplies a height, not a walkable spot. Share it only after a fresh snap on that floor.
+local function cachedFloorSpot(fc, center, spot, y, roofBadY)
+    local surface = snapAt(spot.x, y + 0.5, spot.z, roofBadY) or snapAt(center.x, y + 0.5, center.z, roofBadY)
+    if surface and not fc.anchor and y == fc.topY and math.abs(surface.y - y) <= SNAP_HEIGHT_TOLERANCE then
+        fc.anchor = surface
+    end
+    return surface
+end
+
 -- The walkable spot on a flag's own level. The flag's transform is its marker, 4-11 m up, so scan down in 1.5 m steps
 -- and take the first navmesh found (a bridge deck before the ground below). When a lower floor has been online-verified
 -- to capture (via Points.IsInside), ~35% of bots (or those arriving from below) split onto the lower floor to stop jams.
+-- Returns nil when no dry grounded navmesh exists inside the capture radius (shared negative cache).
 local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
     local radius = Points.Radius(p)
     local spot = vector.create(p.position.x + offsetX * radius, p.position.y, p.position.z + offsetZ * radius)
+    -- No navmesh (none on the level, or not streamed in yet): nothing to check against, so head for the flag as main did.
     if not NavMesh:IsAvailable() then
         return spot
     end
     local fc = p.key and floorCache[p.key] or nil
-    if fc and (Clock.now - fc.at) < 300.0 and flat(fc, p.position) < 2.0 then
-        if fc.lowerY then
+    local fcSame = fc ~= nil and flat(fc, p.position) < 2.0
+    local roofExpired = fcSame and fc.roofBadY ~= nil and Clock.now >= (fc.roofBadUntil or 0)
+    if roofExpired then
+        fc.roofBadY = nil
+        fc.roofBadUntil = nil
+    end
+    local roofBadY = (fcSame and fc.roofBadY ~= nil and Clock.now < (fc.roofBadUntil or 0)) and fc.roofBadY or nil
+    local roofBadUntil = roofBadY and fc.roofBadUntil or nil
+    if fcSame and fc.failed then
+        if not roofExpired and fc.badVersion == BadGoals.version and (Clock.now - fc.at) < NO_SURFACE_RETRY then
+            local personal = snapNearby(spot.x, p.position.y + 0.5, spot.z)
+            if personal and not Water.IsDeep(personal) and not BadGoals.Near(personal)
+                and math.abs(personal.y - p.position.y) <= 2.5
+                and (not roofBadY or personal.y < roofBadY - ROOF_SKIP_DY) then
+                floorCache[p.key] = { x = p.position.x, z = p.position.z, topY = personal.y, anchor = personal,
+                    lowerY = nil, roofBadY = roofBadY, roofBadUntil = roofBadUntil, failed = false,
+                    badVersion = BadGoals.version, at = Clock.now }
+                return personal
+            end
+            return nil
+        end
+    elseif fcSame and (Clock.now - fc.at) < FLOOR_CACHE_TTL then
+        if fc.lowerY and fc.lowerY ~= fc.topY then
             local wantLower = (botId and (botId % 3 == 0)) or (feetY ~= nil and feetY < fc.lowerY + 1.8)
             if wantLower then
-                local lowSpot = snapAt(spot.x, fc.lowerY + 0.5, spot.z)
-                    or snapAt(p.position.x, fc.lowerY + 0.5, p.position.z)
+                local lowSpot = cachedFloorSpot(fc, p.position, spot, fc.lowerY, roofBadY)
                 if lowSpot then
-                    return spreadOnSurface(p, lowSpot, offsetX, offsetZ, radius)
+                    return spreadOnSurface(p, lowSpot, offsetX, offsetZ, radius, roofBadY)
                 end
             end
         end
-        -- Fast path: reuse cached topY surface (1 NavMesh:Snap instead of rescanning 10 vertical levels x 17 snaps!)
+        -- Fast path: reuse cached topY surface (or outer dry shore anchor) instead of rescanning every vertical level.
         if fc.topY then
-            local topSpot = snapAt(spot.x, fc.topY + 0.5, spot.z)
-                or snapAt(p.position.x, fc.topY + 0.5, p.position.z)
+            local topSpot = cachedFloorSpot(fc, p.position, spot, fc.topY, roofBadY)
+            if not topSpot and fc.anchor and math.abs(fc.anchor.y - fc.topY) <= SNAP_HEIGHT_TOLERANCE
+                and (not roofBadY or fc.anchor.y < roofBadY - ROOF_SKIP_DY)
+                and not BadGoals.Near(fc.anchor) and not Water.IsDeep(fc.anchor) then
+                topSpot = fc.anchor
+            end
             if topSpot then
-                return spreadOnSurface(p, topSpot, offsetX, offsetZ, radius)
+                return spreadOnSurface(p, topSpot, offsetX, offsetZ, radius, roofBadY)
             end
         end
     end
-    local roofBadY = (fc and (Clock.now - fc.at) < 300.0 and flat(fc, p.position) < 2.0) and fc.roofBadY or nil
+    local outerRing = radius > 9.0 and math.min(radius - OUTER_RING_MARGIN, OUTER_RING_MAX) or nil
     local drop = -0.5
     while drop <= 13.0 do
         local y = p.position.y - drop
         if not roofBadY or y < roofBadY - ROOF_SKIP_DY then
-            local surface = snapAt(p.position.x, y, p.position.z)
+            local surface = snapAt(p.position.x, y, p.position.z, roofBadY)
             local ring = 3.0
             while not surface and ring <= 8.0 do
                 for k = 0, 7 do
                     local angle = 0.785398 * k
-                    surface = snapAt(p.position.x + math.cos(angle) * ring, y, p.position.z + math.sin(angle) * ring)
+                    surface = snapAt(p.position.x + math.cos(angle) * ring, y, p.position.z + math.sin(angle) * ring, roofBadY)
                     if surface then
                         break
                     end
                 end
                 ring += 2.5
             end
-            if surface and (not roofBadY or surface.y < roofBadY - ROOF_SKIP_DY) then
-                if p.key then
-                    local rec = floorCache[p.key]
-                    if not rec or (Clock.now - rec.at) >= 300.0 or flat(rec, p.position) > 2.0 then
-                        floorCache[p.key] = { x = p.position.x, z = p.position.z, topY = surface.y, lowerY = nil, roofBadY = nil, at = Clock.now }
-                    elseif not rec.roofBadY and surface.y > rec.topY then
-                        rec.topY = surface.y
+            if not surface and outerRing and outerRing > 8.5 then
+                for k = 0, 7 do
+                    local angle = 0.785398 * k
+                    surface = snapAt(p.position.x + math.cos(angle) * outerRing, y, p.position.z + math.sin(angle) * outerRing, roofBadY)
+                    if surface then
+                        break
                     end
                 end
-                return spreadOnSurface(p, surface, offsetX, offsetZ, radius)
+            end
+            if surface then
+                if p.key then
+                    local rec = floorCache[p.key]
+                    if not rec or rec.failed or (Clock.now - rec.at) >= FLOOR_CACHE_TTL or flat(rec, p.position) > 2.0 then
+                        floorCache[p.key] = { x = p.position.x, z = p.position.z, topY = surface.y, anchor = surface,
+                            lowerY = nil, roofBadY = roofBadY, roofBadUntil = roofBadUntil, failed = false,
+                            badVersion = BadGoals.version, at = Clock.now }
+                    elseif not roofBadY and surface.y > rec.topY then
+                        rec.topY = surface.y
+                        rec.anchor = surface
+                    elseif not rec.anchor or math.abs(rec.anchor.y - rec.topY) > SNAP_HEIGHT_TOLERANCE
+                        or (roofBadY and rec.anchor.y >= roofBadY - ROOF_SKIP_DY)
+                        or BadGoals.Near(rec.anchor) or Water.IsDeep(rec.anchor) then
+                        if not rec.lowerY and not roofBadY then
+                            rec.topY = surface.y
+                        end
+                        rec.anchor = math.abs(surface.y - rec.topY) <= SNAP_HEIGHT_TOLERANCE and surface or nil
+                    end
+                end
+                return spreadOnSurface(p, surface, offsetX, offsetZ, radius, roofBadY)
             end
         end
         drop += 1.5
     end
-    local snapped = NavMesh:Snap(vector.create(spot.x, p.position.y + 0.5, spot.z))
+    local snapped = snapNearby(spot.x, p.position.y + 0.5, spot.z)
     if snapped and BadGoals.Near(snapped) then
         local belowY = BadGoals.BelowY and BadGoals.BelowY(snapped) or nil
         if belowY then
-            local lower = snapAt(spot.x, belowY + 0.5, spot.z) or snapAt(p.position.x, belowY + 0.5, p.position.z)
+            local lower = snapAt(spot.x, belowY + 0.5, spot.z, roofBadY)
+                or snapAt(p.position.x, belowY + 0.5, p.position.z, roofBadY)
             if lower then
                 return lower
             end
         end
+    elseif snapped and not Water.IsDeep(snapped) and math.abs(snapped.y - p.position.y) <= 2.5
+        and (not roofBadY or snapped.y < roofBadY - ROOF_SKIP_DY) then
+        if p.key then
+            floorCache[p.key] = { x = p.position.x, z = p.position.z, topY = snapped.y, anchor = snapped,
+                lowerY = nil, roofBadY = roofBadY, roofBadUntil = roofBadUntil, failed = false,
+                badVersion = BadGoals.version, at = Clock.now }
+        end
+        return snapped
     end
-    return snapped or spot
+    if p.key then
+        floorCache[p.key] = { x = p.position.x, z = p.position.z, roofBadY = roofBadY, roofBadUntil = roofBadUntil,
+            failed = true, badVersion = BadGoals.version, at = Clock.now }
+    end
+    return nil
+end
+
+local function bankAtHeight(center, dx, dz, y, team, roofBadY, outerFirst)
+    for i = 1, #APPROACH_RADII do
+        local scale = APPROACH_RADII[outerFirst and #APPROACH_RADII + 1 - i or i]
+        local spot = snapAt(center.x + dx * scale, y, center.z + dz * scale, roofBadY)
+        if spot and not Game:IsOutsideCombatArea(spot, team) then
+            return spot
+        end
+    end
+    return nil
+end
+
+-- A missing navmesh sample need not mean missing ground. Try the bot's original spot, then the near bank.
+-- Neither a ray hit nor a spot outside the zone proves a capture floor for other bots.
+local function flagApproach(p, flag, feet, radius, team, roofBadY)
+    local x = p.position.x + flag.offsetX * radius
+    local z = p.position.z + flag.offsetZ * radius
+    local from = vector.create(x, p.position.y + APPROACH_PROBE_UP, z)
+    local to = vector.create(x, p.position.y - SNAP_HEIGHT_TOLERANCE, z)
+    local hit = RaycastManager:Raycast(from, to, OBSTACLE_FLAGS, 0.98)
+    if hit and hit.normal.y >= APPROACH_MIN_NORMAL and not Water.IsDeep(hit.position)
+        and (not roofBadY or hit.position.y < roofBadY - ROOF_SKIP_DY)
+        and not BadGoals.Near(hit.position) and not Game:IsOutsideCombatArea(hit.position, team) then
+        return hit.position
+    end
+    if not NavMesh:IsAvailable() then
+        return nil
+    end
+    local distance = flat(feet, p.position)
+    local dx = distance > 0 and (feet.x - p.position.x) * radius / distance or radius
+    local dz = distance > 0 and (feet.z - p.position.z) * radius / distance or 0
+    local sameLevel = bankAtHeight(p.position, dx, dz, feet.y, team, roofBadY, false)
+    if sameLevel then
+        return sameLevel
+    end
+    -- A bot on a hill may be far above both banks. Try the waterline from the outside in, away from the wet edge.
+    local surface = Water.Surface(p.position)
+    if surface and math.abs(feet.y - (surface + APPROACH_PROBE_UP)) > SNAP_HEIGHT_TOLERANCE then
+        return bankAtHeight(p.position, dx, dz, surface + APPROACH_PROBE_UP, team, roofBadY, true)
+    end
+    return nil
 end
 
 -- Per-bot flag state (bot.objective.flag), reset each life.
@@ -305,6 +455,8 @@ function Conquest.NewState()
         rescuing = false,
         offsetX = 0.0, offsetZ = 0.0, -- its own spot in the zone (fractions of the radius)
         goal = nil, goalFor = nil, -- the resolved spot and the flag it belongs to
+        approach = nil, -- temporary waypoint while waiting for a dry capture floor
+        failedApproaches = {}, -- failed floor records for this bot, keyed by flag
         badGoalRepickAt = 0.0,
         badGoalVersion = -1,
         badFlankVersion = -1,
@@ -337,8 +489,17 @@ local function available(bot)
         and (not bot.order or bot.order.kind == "objective")
 end
 
+-- An unsuccessful bank approach should not pull this bot back from its next assignment every other tick.
+-- A teammate can still try another approach. Finding a floor replaces the shared record for both of them.
+local function waitingForFloor(bot, point)
+    local failed = bot.objective.flag.failedApproaches[point.key]
+    return failed and failed == floorCache[point.key] and failed.badVersion == BadGoals.version
+        and Clock.now - failed.at < NO_SURFACE_RETRY and flat(failed, point.position) < 2.0
+        and (not failed.roofBadY or Clock.now < failed.roofBadUntil) and not Points.IsInside(point, bot.player)
+end
+
 local function responding(bot, point, feet)
-    if not available(bot) then
+    if not available(bot) or waitingForFloor(bot, point) then
         return false
     end
     local flag = bot.objective.flag
@@ -383,7 +544,7 @@ local function reliefCount(point, tick)
                         tick.incoming[entry.id] = key
                     end
                 elseif not tick.localHelp[key] and flat(point.position, entry.position) <= NEAR_RESCUE_RANGE
-                    and canDivert(bot, Points.Get(target), entry.position) then
+                    and canDivert(bot, Points.Get(target), entry.position) and not waitingForFloor(bot, point) then
                     -- Give local volunteers this snapshot to respond before a distant bot takes their slot.
                     tick.localHelp[key] = true
                 end
@@ -470,7 +631,7 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
                 local d = flat(p.position, feet)
                 local nearby = d <= NEAR_RESCUE_RANGE
                 if d < rescueDistance and (nearby or ((counts and counts[p.key]) or 0) < RESCUE_LIMIT)
-                    and tick.alive and Perception.Find(tick.alive, bot.player.id)
+                    and not waitingForFloor(bot, p) and tick.alive and Perception.Find(tick.alive, bot.player.id)
                     and reliefCount(p, tick) < RESCUE_LIMIT
                     and (nearby or not tick.localHelp[p.key]) then
                     rescue, rescueDistance = p, d
@@ -502,8 +663,12 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
         flag.timer = 0
     end
 
+    -- Proximity alone can lock a bot to the wrong side of a flooded flag, even after the approach failed.
+    local missing = current and not flag.goal and not flag.approach and flag.goalFor == current.key and floorCache[current.key]
+    local noApproach = missing and missing.failed and flat(missing, current.position) < 2.0
+        and Clock.now < flag.badGoalRepickAt and not o.squadLeadFlag and not Points.IsInside(current, bot.player)
     if current then
-        local onPoint = flat(current.position, feet) < Points.Radius(current) * 1.5
+        local onPoint = not noApproach and flat(current.position, feet) < Points.Radius(current) * 1.5
         if not Points.Secured(current, team) then
             -- Irregular zones can extend well past the estimated radius.
             local orderedAway = o.squadLeadFlag and current.key ~= o.squadLeadFlag
@@ -559,10 +724,14 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
         Stats.Add("threatFromSpotted")
     end
 
-    local function choose(attack)
+    local function choose(attack, knownFloor)
         local best, bestCost = nil, math.huge
         for _, p in ipairs(points) do
-            if (not Points.Secured(p, team)) == attack and Points.IsCapturable(p) and not Points.IsBase(p) then
+            local fc = knownFloor and floorCache[p.key]
+            local eligible = not knownFloor or (p.key ~= current.key and fc and fc.anchor and flat(fc, p.position) < 2.0
+                and Clock.now - fc.at < FLOOR_CACHE_TTL and not BadGoals.Near(fc.anchor) and not Water.IsDeep(fc.anchor)
+                and not Game:IsOutsideCombatArea(fc.anchor, team))
+            if eligible and (not Points.Secured(p, team)) == attack and Points.IsCapturable(p) and not Points.IsBase(p) then
                 local cost = flat(p.position, feet) + TEAMMATE_PENALTY * assigned(p) + math.random() * 15
                 if Points.Threatened(p, team) then
                     cost *= 0.5 -- under attack: defenders go there first
@@ -589,12 +758,17 @@ function Conquest.Choose(bot, feet, deltaTime, tick)
         why = o.directorRole == 2 and "guard (director)" or o.directorRole == 3 and "patrol (director)" or "attack (director)"
         Stats.Add("directorChoices")
     end
+    if not chosen and noApproach then
+        -- Respect orders and keep the same role. Switch only to another flag with a known dry floor.
+        chosen = choose(not Points.Secured(current, team), true) or current
+        why = chosen == current and "waiting for a dry approach" or "dry approach to another flag"
+    end
     if not chosen then
-        chosen = choose(not defends)
+        chosen = choose(not defends, false)
         why = chosen and (defends and "defend (own pick, garrison role)" or "attack (own pick)")
     end
     if not chosen then
-        chosen = choose(defends) -- nothing of that kind: the other
+        chosen = choose(defends, false) -- nothing of that kind: the other
         why = chosen and (defends and "attack (nothing to defend)" or "defend (nothing to attack)")
     end
     if not chosen then
@@ -649,7 +823,8 @@ function Conquest.Hint(bot, p)
         local angle = (id * 2.39996) % (2 * math.pi)
         local dist = spread * (0.35 + (id * 0.618 % 1) * 0.65)
         local spot = vector.create(center.x + math.cos(angle) * dist, center.y, center.z + math.sin(angle) * dist)
-        o.captureSpot = NavMesh:Snap(spot) or center
+        local snapped = NavMesh:Snap(spot)
+        o.captureSpot = (snapped and not Water.IsDeep(snapped)) and snapped or center
         o.captureKey = p.key
         o.captureGoal = resolvedGoal
     end
@@ -663,9 +838,9 @@ local function pickSupportSpot(flag, p, feet)
     for _ = 1, 8 do
         local angle = math.random() * TWO_PI
         local fraction = 1.25 + 0.35 * math.random()
-        local onMesh = NavMesh:Snap(vector.create(p.position.x + math.cos(angle) * fraction * radius, feet.y + 1.0,
-            p.position.z + math.sin(angle) * fraction * radius))
-        if onMesh and math.abs(onMesh.y - feet.y) <= 4.0 then
+        local onMesh = snapNearby(p.position.x + math.cos(angle) * fraction * radius, feet.y + 1.0,
+            p.position.z + math.sin(angle) * fraction * radius)
+        if onMesh and math.abs(onMesh.y - feet.y) <= 4.0 and not Water.IsDeep(onMesh) then
             local taken = false
             for _, other in ipairs(patrolSpots) do
                 taken = taken or (other.at + 15 > Clock.now and math.sqrt((other.x - onMesh.x) ^ 2 + (other.z - onMesh.z) ^ 2) < 4.0)
@@ -740,53 +915,58 @@ local function pickPatrolSpot(bot, flag, p, feet, inside, defensive)
         local fraction = 0.7 * math.sqrt(math.random())
         local offsetX, offsetZ = math.cos(angle) * fraction, math.sin(angle) * fraction
         local spot = resolveGoal(p, offsetX, offsetZ)
-        local usable = true
-        local dy = math.abs(spot.y - feet.y)
-        local horiz = flat(spot, feet)
-        local otherFloor = (botIndoors and dy > 2.0) or (not botIndoors and dy > math.max(2.2, horiz * 0.35))
-        if inside and otherFloor then
-            -- A spot on another floor: that spot on the bot's own level instead (or skip it).
-            local onMesh = NavMesh:Snap(vector.create(p.position.x + offsetX * radius, feet.y + 0.5, p.position.z + offsetZ * radius))
-            if not onMesh or math.abs(onMesh.y - feet.y) > 1.6 then
-                skips += 1
-                usable = false
-            else
-                spot = onMesh
+        local usable = spot ~= nil and not Water.IsDeep(spot)
+        if not spot then
+            skips += 1
+        else
+            local dy = math.abs(spot.y - feet.y)
+            local horiz = flat(spot, feet)
+            local otherFloor = (botIndoors and dy > 2.0) or (not botIndoors and dy > math.max(2.2, horiz * 0.35))
+            if inside and otherFloor then
+                -- A spot on another floor: that spot on the bot's own level instead (or skip it).
+                local onMesh = snapNearby(p.position.x + offsetX * radius, feet.y + 0.5, p.position.z + offsetZ * radius)
+                if not onMesh or math.abs(onMesh.y - feet.y) > 1.6 or Water.IsDeep(onMesh) then
+                    skips += 1
+                    usable = false
+                else
+                    spot = onMesh
+                    usable = true
+                end
             end
-        end
-        if usable then
-            local indoors = rayHits(spot + vector.create(0, 2, 0), spot + vector.create(0, 12, 0))
-            local score = indoors and 10 or 0
-            -- On the bad-goal list: practically excluded.
-            if BadGoals.Near(spot) then
-                score += 25
-            end
-            for _, other in ipairs(patrolSpots) do
-                -- A spot a bot got long-stuck reaching (marked into the future): practically excluded.
-                if other.at > Clock.now + 5 and math.sqrt((other.x - spot.x) ^ 2 + (other.z - spot.z) ^ 2) < 3 and math.abs(other.y - spot.y) < 3 then
+            if usable then
+                local indoors = rayHits(spot + vector.create(0, 2, 0), spot + vector.create(0, 12, 0))
+                local score = indoors and 10 or 0
+                -- On the bad-goal list: practically excluded.
+                if BadGoals.Near(spot) then
                     score += 25
                 end
-                -- Keep picks apart (defenders further) so bots don't jam each other.
-                if other.at + (defensive and 18 or 8) > Clock.now and math.sqrt((other.x - spot.x) ^ 2 + (other.z - spot.z) ^ 2) < (defensive and 5 or 4)
-                    and math.abs(other.y - spot.y) < 3 then
-                    score += defensive and 6 or 3
+                for _, other in ipairs(patrolSpots) do
+                    -- A spot a bot got long-stuck reaching (marked into the future): practically excluded.
+                    if other.at > Clock.now + 5 and math.sqrt((other.x - spot.x) ^ 2 + (other.z - spot.z) ^ 2) < 3 and math.abs(other.y - spot.y) < 3 then
+                        score += 25
+                    end
+                    -- Keep picks apart (defenders further) so bots don't jam each other.
+                    if other.at + (defensive and 18 or 8) > Clock.now and math.sqrt((other.x - spot.x) ^ 2 + (other.z - spot.z) ^ 2) < (defensive and 5 or 4)
+                        and math.abs(other.y - spot.y) < 3 then
+                        score += defensive and 6 or 3
+                    end
                 end
-            end
-            local cover, windowSpot = false, false
-            if defensive then
-                local change
-                spot, change, cover, windowSpot = defenseScore(spot, flag.threat, indoors)
-                score += change
-            end
-            score += math.random() * 0.5
-            if score < bestScore then
-                bestScore, bestSpot, bestCover, bestWindow = score, spot, cover, windowSpot
-                flag.offsetX, flag.offsetZ = offsetX, offsetZ
+                local cover, windowSpot = false, false
+                if defensive then
+                    local change
+                    spot, change, cover, windowSpot = defenseScore(spot, flag.threat, indoors)
+                    score += change
+                end
+                score += math.random() * 0.5
+                if score < bestScore then
+                    bestScore, bestSpot, bestCover, bestWindow = score, spot, cover, windowSpot
+                    flag.offsetX, flag.offsetZ = offsetX, offsetZ
+                end
             end
         end
     end
     flag.defenseCover = defensive and bestCover
-    if defensive then
+    if defensive and bestSpot then
         Stats.Add("defenseSpots")
         if bestCover then
             Stats.Add("defenseCover")
@@ -800,9 +980,11 @@ local function pickPatrolSpot(bot, flag, p, feet, inside, defensive)
             flag.patrolTimer))
     end
     flag.patrolSkips = skips
-    flag.goal = bestSpot
-    flag.goalFor = p.key
-    notePatrolSpot(bestSpot)
+    if bestSpot then
+        flag.goal = bestSpot
+        flag.goalFor = p.key
+        notePatrolSpot(bestSpot)
+    end
 end
 
 -- Walk into the flag's zone, then hold it. Writes the bot's movement and view for this tick.
@@ -814,9 +996,12 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
     -- The game's players-inside list decides whether the bot is capturing; our spot may be on a floor it doesn't need.
     local inside = Points.IsInside(p, bot.player)
     local radius = Points.Radius(p)
+    local inWater = (bot.steer and bot.steer.water and bot.steer.water.swimming == true)
+        or Water.InWater(feet.x, feet.y, feet.z)
     local fc = p.key and floorCache[p.key] or nil
-    local fcFresh = fc and (Clock.now - fc.at) < 300.0 and flat(fc, p.position) < 2.0
-    local staleRoofGoal = fcFresh and fc.roofBadY and flag.goal and flag.goal.y >= fc.roofBadY - ROOF_SKIP_DY
+    local sameFlag = fc ~= nil and flat(fc, p.position) < 2.0
+    local roofBadActive = sameFlag and fc.roofBadY ~= nil and Clock.now < (fc.roofBadUntil or 0)
+    local staleRoofGoal = roofBadActive and flag.goal and flag.goal.y >= fc.roofBadY - ROOF_SKIP_DY
     local goalBad = false
     if flag.goalFor == p.key and flag.goal and Clock.now >= (flag.badGoalRepickAt or 0)
         and flag.badGoalVersion ~= BadGoals.version then
@@ -824,6 +1009,7 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
         goalBad = BadGoals.Near(flag.goal)
     end
     local needRepick = flag.goalFor ~= p.key
+        or (not flag.goal and ((sameFlag and not fc.failed and NavMesh:IsAvailable()) or Clock.now >= (flag.badGoalRepickAt or 0)))
         or ((staleRoofGoal or goalBad) and Clock.now >= (flag.badGoalRepickAt or 0))
     if needRepick then
         if flag.goalFor == p.key then
@@ -832,16 +1018,33 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
             flag.offsetX = math.cos(angle) * fraction
             flag.offsetZ = math.sin(angle) * fraction
             flag.badGoalRepickAt = Clock.now + BAD_GOAL_REPICK_COOLDOWN
+        else
+            flag.badGoalRepickAt = 0
         end
         flag.goal = resolveGoal(p, flag.offsetX, flag.offsetZ, bot.player and bot.player.id or nil, feet.y)
+        flag.failedApproaches[p.key] = nil
+        flag.approach = nil
         flag.goalFor = p.key
         flag.badGoalVersion = BadGoals.version
-        Log.Limited("flag goal", string.format("%s flag %s at y %.1f -> goal [%.1f, %.1f, %.1f] (%.1f m below the flag marker)", bot.name,
-            p.name, p.position.y, flag.goal.x, flag.goal.y, flag.goal.z, p.position.y - flag.goal.y))
+        if flag.goal then
+            Log.Limited("flag goal", string.format("%s flag %s at y %.1f -> goal [%.1f, %.1f, %.1f] (%.1f m below the flag marker)", bot.name,
+                p.name, p.position.y, flag.goal.x, flag.goal.y, flag.goal.z, p.position.y - flag.goal.y))
+        else
+            flag.badGoalRepickAt = Clock.now + NO_SURFACE_RETRY
+            Stats.Add("flagNoDrySurface")
+            if not inside or inWater then
+                flag.approach = flagApproach(p, flag, feet, radius, team, roofBadActive and fc.roofBadY or nil)
+                if flag.approach then
+                    Stats.Add("flagApproaches")
+                else
+                    flag.timer = 0
+                end
+            end
+        end
     end
-    -- Online two-floor learning: if a bot is verified INSIDE the capture zone on a lower level >= 3 m below topY,
+    -- Online two-floor learning: if a bot is verified INSIDE the capture zone on a dry lower level >= 3 m below topY,
     -- record that lower floor so subsequent squads can split across both floors without choking a single staircase.
-    if inside and p.key then
+    if inside and not inWater and not Water.IsDeep(feet) and p.key then
         local fc = floorCache[p.key]
         if fc and fc.topY and flat(fc, p.position) < 2.0 and feet.y <= fc.topY - 3.0 and feet.y >= fc.topY - 11.0 then
             if not fc.lowerY then
@@ -852,12 +1055,38 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
         end
     end
     local goal = flag.goal
+    if not goal then
+        if flag.approach and (not inside or inWater) then
+            local blocked = flag.badGoalVersion ~= BadGoals.version and BadGoals.Near(flag.approach)
+            flag.badGoalVersion = BadGoals.version
+            if not blocked and flat(flag.approach, feet) > APPROACH_ARRIVAL
+                and not Game:IsOutsideCombatArea(flag.approach, team) then
+                Navigator.NavigateTo(bot, transform, flag.approach, deltaTime, true, false)
+                return
+            end
+            flag.approach = nil
+            flag.timer = 0
+        end
+        if not inside and not flag.approach then
+            local failed = floorCache[p.key]
+            if failed and failed.failed and flag.failedApproaches[p.key] ~= failed then
+                flag.failedApproaches[p.key] = failed
+                if flag.rescuing then
+                    Stats.Add("flagRescuesWithoutApproach")
+                end
+            end
+        end
+        if Steering.Hold then
+            Steering.Hold(bot)
+        end
+        return
+    end
     local distance = flat(goal, feet)
     local centreDistance = flat(p.position, feet)
 
     -- Enough teammates inside an unsecured flag (MaxCaptureMultiplier): only park close extra bots briefly on a wider
-    -- perimeter (never trap bots outside an already-owned flag or 3 radii away getting farmed from elevated bridges).
-    if not inside and not Points.Secured(p, team) then
+    -- perimeter (never trap bots in water, outside an already-owned flag, or 3 radii away).
+    if not inWater and not inside and not Points.Secured(p, team) then
         local mates = tick.insideByTeam[p.key] and tick.insideByTeam[p.key][team] or 0
         if mates >= p.maxCapture and centreDistance < radius * 1.8 then
             flag.supportTimer -= deltaTime
@@ -887,26 +1116,38 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
     end
     flag.supportFor = nil
 
-    -- Under or over the goal on another level: give bots 8 s to find stairs up onto elevated bridges (e.g. elevated
-    -- railways) before resolving the mismatch; widen horizontal match zone so bots under a multi-floor flag never stall.
+    -- Under or over the goal on another level: flatten to feet.y only when actually capturing on dry ground (inside);
+    -- when not inside (e.g. under a high bridge or in a river below a flag), never pretend the bot arrived below it —
+    -- repick a fresh bridge/approach spot after 8 s on dry land, and keep swimming out when in water.
     local sameLevel = math.abs(feet.y - goal.y) < 3
     local mismatchRange = math.max(5.0, radius * 0.40)
-    if not sameLevel and distance < mismatchRange then
+    if not sameLevel and distance < mismatchRange and not inWater then
         local stuckBoost = (bot.nav and bot.nav.stuck) and 2.0 or 1.0
         flag.levelMismatchTimer += deltaTime * stuckBoost
-        if flag.levelMismatchTimer > (inside and 2.5 or 8.0) then
+        if inside and not Water.IsDeep(feet) and flag.levelMismatchTimer > 2.5 then
             flag.goal = vector.create(goal.x, feet.y, goal.z)
             goal = flag.goal
             flag.levelMismatchTimer = 0
             sameLevel = true
+        elseif not inside and flag.levelMismatchTimer > 8.0 then
+            local angle = math.random() * TWO_PI
+            local fraction = 0.4 * math.sqrt(math.random())
+            flag.offsetX = math.cos(angle) * fraction
+            flag.offsetZ = math.sin(angle) * fraction
+            flag.goalFor = nil
+            flag.levelMismatchTimer = 0
+            if bot.nav then
+                bot.nav.stuck = true
+            end
+            Stats.Add("flagLevelRepicks")
         end
     else
         flag.levelMismatchTimer = 0
     end
     -- Before arriving the centre region counts too; while patrolling the bot walks to each spot.
     local arrived = distance <= 2.5 or (not flag.patrolling and centreDistance <= radius * 0.3)
-    -- Inside the capture area, a patrol spot on another floor isn't worth the stairs: stay on this level.
-    if inside and not flag.patrolling then
+    -- Inside the capture area on dry ground, a patrol spot on another floor isn't worth the stairs: stay on this level.
+    if inside and not inWater and not flag.patrolling then
         flag.patrolling = true
         flag.patrolTimer = 0
         flag.goal = feet
@@ -987,7 +1228,7 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
             return
         end
     end
-    if (not sameLevel and not inside) or (sameLevel and not arrived) then
+    if inWater or (not sameLevel and not inside) or (sameLevel and not arrived) then
         flag.holdTimer = 0
         bot.objective.activity = string.format("%s %s (%.0f m)", Points.Secured(p, team) and "to defend" or "to capture", p.name, centreDistance)
         -- Sprint on the way in; walk while moving round inside the zone.
