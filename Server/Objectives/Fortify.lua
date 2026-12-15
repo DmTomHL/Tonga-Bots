@@ -479,7 +479,11 @@ function Fortify.Move(bot, transform, deltaTime)
         Stats.Add("fortifySideMoves")
     end
     if not job.stand then
-        Build.ResolveStandSpot(job, piece.uniqueId or piece, base, feet, STAND_DISTANCE, soldier)
+        local _, standStatus = Build.ResolveStandSpot(job, piece.uniqueId or piece, base, feet, STAND_DISTANCE, soldier)
+        if standStatus == "deferred" then
+            o.activity = "waiting for build spot"
+            return true
+        end
     end
     local stand = job.stand or base
     local d = flat(feet, stand)

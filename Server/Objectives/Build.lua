@@ -153,21 +153,23 @@ function Build.ToolCanBuild(piece, team)
 end
 
 -- Probes up to 12 navmesh spots `distance` m from `base` (starting from the bot's side + `turn`) with a clear eye line.
--- Returns (spot, probesUsed).
-local function probeStandSpot(base, feet, distance, turn)
+-- When `maxProbes` is set, stops after that many bearings and reports whether all 12 were checked.
+-- Returns (spot, probesUsed, exhausted).
+local function probeStandSpot(base, feet, distance, turn, maxProbes)
     local start = math.atan2(feet.z - base.z, feet.x - base.x) + (turn or 0)
+    local limit = maxProbes and math.min(12, maxProbes) or 12
     local probes = 0
-    for k = 0, 11 do
+    for k = 0, limit - 1 do
         probes += 1
         local bearing = start + (k % 2 == 0 and 1 or -1) * math.floor((k + 1) / 2) * 0.524
         local p = vector.create(base.x + math.cos(bearing) * distance, base.y, base.z + math.sin(bearing) * distance)
         local snapped = NavMesh:Snap(p)
         if snapped and math.abs(snapped.y - base.y) < 2.0 and math.sqrt((snapped.x - p.x) ^ 2 + (snapped.z - p.z) ^ 2) < 0.8
             and RaycastManager:Raycast(snapped + vector.create(0, 1.6, 0), base + vector.create(0, 0.8, 0), SIGHT_FLAGS, 0.9) == nil then
-            return snapped, probes
+            return snapped, probes, true
         end
     end
-    return nil, probes
+    return nil, probes, limit == 12
 end
 
 -- A navmesh spot `distance` m from the piece's base, on the bot's side first (`turn` rad round from it), with a clear
@@ -197,7 +199,8 @@ function Build.ResolveStandSpot(job, pieceKey, base, feet, distance, soldier)
                 return nil, "cached"
             end
             if moved then
-                fail.delay = nil
+                job.standFail = nil
+                fail = nil
             end
         else
             job.standFail = nil
@@ -208,16 +211,21 @@ function Build.ResolveStandSpot(job, pieceKey, base, feet, distance, soldier)
         scanTickAt = Clock.now
         scanTickProbes = 0
     end
-    if scanTickProbes >= MAX_STAND_PROBES_PER_TICK then
+    local remaining = MAX_STAND_PROBES_PER_TICK - scanTickProbes
+    if remaining <= 0 then
         Stats.Add("buildStandSpotBudgetDefers")
         return nil, "deferred"
     end
-    local spot, probes = probeStandSpot(base, feet, distance, nil)
+    local spot, probes, exhausted = probeStandSpot(base, feet, distance, nil, remaining)
     scanTickProbes += probes
     if spot then
         job.stand = spot
         job.standFail = nil
         return spot, "ok"
+    end
+    if not exhausted then
+        Stats.Add("buildStandSpotBudgetDefers")
+        return nil, "deferred"
     end
     local delay = (fail and fail.delay) and math.min(STAND_FAIL_MAX_COOLDOWN, fail.delay * 2.0) or STAND_FAIL_COOLDOWN
     if not fail then

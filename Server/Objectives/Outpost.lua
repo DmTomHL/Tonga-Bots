@@ -695,6 +695,10 @@ function Outpost.Move(bot, transform, deltaTime)
         local spot, status = Build.ResolveStandSpot(job, piece.uniqueId or piece, base, feet, standDistance, soldier)
         standStatus = spot and "ok" or status
     end
+    if not job.stand and standStatus == "deferred" then
+        o.activity = string.format("waiting to build tower %s", job.tower.name)
+        return true
+    end
     -- A small piece with no stand spot (none on the navmesh within 2 m of its height with a clear view): out of reach -
     -- skipped now, not after STALL_TIME of building at nothing.
     if job.fort and not job.stand and standStatus == "blocked" then
