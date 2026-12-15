@@ -260,6 +260,9 @@ local DRIVE_ON_AFTER = 6.0
 local SWIM_AFTER = 50.0
 local SWIM_SHIP_RANGE = 80.0
 local SWIM_GIVE_UP = 420.0 -- (long swims of 500 m+ at ~2 m/s)
+local SURF_RESWIM_COOLDOWN = 4.0 -- s after landing ashore before a failed/partial route may re-enter surfReswim
+local SURF_RESWIM_MIN_DIST = 6.0 -- m a surfReswim must travel from its start before landing at the point
+local SURF_RESWIM_MIN_TIME = 2.0 -- s a surfReswim runs before dryOnMesh may declare it landed again
 
 -- A hull at the water surface (origin 4.5 m under to 2.8 m over it): afloat. Ocean swells can dip an LVT 3+ m in a
 -- trough OR heave it 2+ m on a wave crest while still far out at sea. (Not by navmesh: a flooded well deck has navmesh.)
@@ -281,6 +284,12 @@ local function inWaterHull(position, minDepth)
         return true
     end
     return position.y < surface - 0.15 or (not onLand(position) and afloat(position))
+end
+
+-- True when an amphibian is on walkable dry or shallow beach NavMesh (shared by ashore and reswim checks so the two
+-- thresholds do not overlap into a tick-by-tick surfReswim/ashore loop).
+local function isDryOnMesh(position, waterSurf, waterDepth)
+    return onLand(position) and (not waterSurf or (waterDepth < 0.7 and position.y >= waterSurf - 0.35))
 end
 
 -- Scans one bearing (ux, uz) from `from` out to `maxDist` for the first walkable beach past deep water
@@ -1976,8 +1985,14 @@ local function drive(bot, deltaTime, alive)
                     math.deg(math.atan2(v.velocityX, v.velocityZ)), math.deg(d.sailError or 0), d.exitPoint and 1 or 0))
             end
             local toLanding = d.landing and flat(position, d.landing) or math.huge
-            local awayFromShip = d.surfReswim == true or (d.sailFrom ~= nil
-                and flat(position, d.sailFrom) > math.min(SWIM_SHIP_RANGE, math.max(25.0, flat(d.sailFrom, d.landing or d.sailFrom) * 0.6)))
+            local awayFromShip
+            if d.surfReswim == true then
+                awayFromShip = (d.sailFrom ~= nil and flat(position, d.sailFrom) >= SURF_RESWIM_MIN_DIST)
+                    or (d.sailStart ~= nil and Clock.now - d.sailStart >= SURF_RESWIM_MIN_TIME)
+            else
+                awayFromShip = d.sailFrom ~= nil
+                    and flat(position, d.sailFrom) > math.min(SWIM_SHIP_RANGE, math.max(25.0, flat(d.sailFrom, d.landing or d.sailFrom) * 0.6))
+            end
             local waterSurf = Water.Surface(position)
             local waterDepth = waterSurf and Water.Depth(position.x, waterSurf, position.z) or 0.0
             local shallowOrLand = (not waterSurf) or onLand(position) or waterDepth < 1.2
@@ -1987,7 +2002,7 @@ local function drive(bot, deltaTime, alive)
             local aground = d.reverseCount >= 1 and (onLand(position) or (toLanding < 45 and (not waterSurf or waterDepth < 2.2)))
             -- Boats unload within LANDED (15 m) so infantry wade ashore; amphibians stay in sailing mode until
             -- actually on dry/shallow beach NavMesh rather than stopping 10-15 m offshore floating in surf.
-            local dryOnMesh = onLand(position) and (not waterSurf or (waterDepth < 0.7 and position.y >= waterSurf - 0.35))
+            local dryOnMesh = isDryOnMesh(position, waterSurf, waterDepth)
             local landed
             if d.amphibious then
                 landed = d.sailed and awayFromShip and (ashore or (dryOnMesh and toLanding < LANDED) or (aground and (onLand(position) or waterDepth < 0.9)))
@@ -2100,13 +2115,19 @@ local function drive(bot, deltaTime, alive)
         local state, points = NavMesh:TakePath(d.request)
         if state ~= "pending" then
             d.request = 0
-            -- An amphibian in surf/water with no NavMesh route immediately sails straight onto dry beach (no deck drop
-            -- and no 15 s wait); on a ship deck or island shoreline with a cross-water goal, enters forceSail deck drop.
+            -- An amphibian in deeper surf/water (not already on dry/shallow beach NavMesh) with no NavMesh route
+            -- sails straight onto dry beach after SURF_RESWIM_COOLDOWN; on a ship deck or shoreline with a cross-water
+            -- goal, enters forceSail deck drop.
             local surfHere = d.amphibious and Water.Surface(position) or nil
-            local inSurf = d.amphibious and inWaterHull(position, 0.7)
+            local surfDepth = surfHere and Water.Depth(position.x, surfHere, position.z) or 0.0
+            local dryBeach = d.amphibious and isDryOnMesh(position, surfHere, surfDepth)
+            local waterHull = d.amphibious and inWaterHull(position, 0.7)
+            local inSurf = waterHull and not dryBeach
+            local reswimReady = d.ashoreAt == nil or (Clock.now - d.ashoreAt >= SURF_RESWIM_COOLDOWN)
             local noOrShortRoute = state == "failed"
                 or (state == "partial" and points and (#points < 2 or (#points > 0 and flat(points[#points], d.goal) > 50)))
-            local canReswim = inSurf or (not d.sailed) or (d.ashoreAt ~= nil and Clock.now - d.ashoreAt > 15.0 and flat(position, d.goal) > 80.0)
+            local canReswim = (inSurf and reswimReady) or (not d.sailed)
+                or (d.ashoreAt ~= nil and Clock.now - d.ashoreAt > 15.0 and flat(position, d.goal) > 80.0)
             local switchedToSail = false
             if d.amphibious and d.ashore and canReswim and not d.forceSail and noOrShortRoute then
                 if inSurf then
@@ -2117,7 +2138,7 @@ local function drive(bot, deltaTime, alive)
                     Stats.Add("amphibiansSurfReswim")
                     Log.Limited("boat course", string.format("%s's %s in surf at [%.1f, %.1f, %.1f] has no route (%s) - driving ashore",
                         bot.name, d.typeName, position.x, position.y, position.z, state))
-                elseif surfHere and position.y - surfHere < 8 then
+                elseif surfHere and not waterHull and position.y - surfHere < 8 then
                     d.forceSail, d.ashore, d.sailed, d.surfReswim, d.inTime = true, false, false, false, BOARD_WAIT
                     d.pathFailures, d.routeStuck, d.stuckTimer, d.reverseCount, d.path = 0, false, 0.0, 0, nil
                     -- The partial route ends at the deck's ramp / edge, the way off: driven to its end first.
