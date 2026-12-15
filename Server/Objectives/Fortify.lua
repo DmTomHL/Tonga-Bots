@@ -68,6 +68,7 @@ function Fortify.Reset()
     stations, wirePieces, jobs, progress, released, releasedSpots = {}, {}, {}, {}, {}, {}
     refreshTimer, scanTimer, wireMarkTimer = 0.0, 0.0, 0.0
     surveyed = false
+    Build.Reset()
 end
 
 local function flat(a, b)
@@ -477,7 +478,13 @@ function Fortify.Move(bot, transform, deltaTime)
         job.sideAt = Clock.now
         Stats.Add("fortifySideMoves")
     end
-    job.stand = job.stand or Build.StandSpot(base, feet, STAND_DISTANCE)
+    if not job.stand then
+        local _, standStatus = Build.ResolveStandSpot(job, piece.uniqueId or piece, base, feet, STAND_DISTANCE, soldier)
+        if standStatus == "deferred" then
+            o.activity = "waiting for build spot"
+            return true
+        end
+    end
     local stand = job.stand or base
     local d = flat(feet, stand)
     -- In reach only with a clear eye line (checked twice a second); blocked at the stand spot itself: try the next side.
