@@ -29,6 +29,7 @@ local Bot = {}
 
 -- Within this many metres (flat) of its assigned downed teammate, a reviver keeps going with an enemy in view.
 local REVIVE_UNDER_FIRE_RANGE = 20.0
+local SWIM_IDLE_INPUT = 0.1 -- maximum combined forward and strafe input for a swim exit from rest
 Bot.__index = Bot
 
 -- A bot around player, a player made with PlayerManager:CreatePlayer.
@@ -126,7 +127,7 @@ local function pickRoamGoal(feet, teamId)
     local angle = math.random() * 2 * math.pi
     local distance = 20 + math.random() * 60
     local goal = NavMesh:Snap(feet + vector.create(math.cos(angle) * distance, 2, math.sin(angle) * distance))
-    if goal and Bounds.IsOutside(goal, teamId) then
+    if goal and (Bounds.IsOutside(goal, teamId) or Water.IsDeep(goal)) then
         Stats.Add("roamGoalsOutside")
         return nil
     end
@@ -238,6 +239,7 @@ function Bot:Update(deltaTime, soldier, alive)
         self:ApplyInput()
         return
     end
+    self.steer.moveDecision = nil
     start = Perf.Start()
     local goal = self:OrderGoal(transform, deltaTime)
     Perf.Stop("orderGoal", start)
@@ -304,7 +306,8 @@ function Bot:Update(deltaTime, soldier, alive)
     -- Who has the bot this tick (the idle report). Outside the combat area comes first (so Steering.Steer runs at most
     -- once per tick); otherwise combat, a vehicle, low ammo to a supplier, the objective, the hunt, else it stands.
     local branch
-    if Bounds.IsOutsideOnFoot(self) and mode ~= "owned" then
+    local outside = Bounds.IsOutsideOnFoot(self)
+    if outside and mode ~= "owned" then
         if (mode == "order" or mode == nil) and objectiveOrder and not self.passive and GameMode.HasSectors()
             and not GameMode.IsRushLike() and Sectors.UpdateRetreat(self, transform, deltaTime) then
             branch = "retreat"
@@ -349,8 +352,20 @@ function Bot:Update(deltaTime, soldier, alive)
     else
         branch = "nothing"
     end
+    -- Zero input can also mean a deliberate stop at the boundary or a steer that reached its exit.
+    if not self.steer.moveDecision and not self.passive and not outside
+        and mode ~= "owned" and not (self.combat and self.combat.targetVisible)
+        and math.abs(move.forward) + math.abs(move.strafe) <= SWIM_IDLE_INPUT
+        and (self.steer.water.swimming or Water.InWater(feet.x, feet.y, feet.z)) then
+        local escapeGoal = (self.nav and self.nav.goal) or goal or (self.bounds and self.bounds.lastInside) or feet
+        Steering.Steer(self, transform, escapeGoal, deltaTime, true, false, nil)
+        branch = "swim exit"
+        Stats.Add("waterHoldEscapes")
+    end
     local separationStart = Perf.Start()
-    self:ApplySeparation(transform, alive)
+    if self.steer.moveDecision ~= "boundaryHold" then
+        self:ApplySeparation(transform, alive)
+    end
     Perf.Stop("separation", separationStart)
     self:UpdateFall(transform, deltaTime)
     -- Periodic combat-area check (Bounds.SteerBack handled movement above when already outside).

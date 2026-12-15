@@ -560,6 +560,9 @@ end
 
 function Navigator.Reset(bot)
     clearTrapped(bot)
+    if bot and bot.steer and bot.steer.water and Water.CancelCrossing then
+        Water.CancelCrossing(bot.steer.water)
+    end
     local nav = bot.nav
     if nav and nav.request ~= 0 then
         NavMesh:CancelPath(nav.request)
@@ -573,6 +576,7 @@ function Navigator.Reset(bot)
     nav.request, nav.requestFrom = 0, nil
     nav.path, nav.index = {}, 1
     nav.goal = nil
+    nav.liveGoal = nil
     nav.deadEndGoal = nil
     nav.stuck = false
     nav.doorExit, nav.doorExitWanted = nil, false
@@ -677,7 +681,7 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints)
             Stats.Add("pathsPartial")
             Stats.Add("pathsPartialDeadEnd")
             -- (No obstacle lifting here: the marks near the bot are what its stuck handling just placed.)
-            if nav.failed >= 2 then
+            if nav.failed >= 2 and not (bot.steer.water and (bot.steer.water.crossing or bot.steer.water.swimming)) then
                 markTrapped(bot, 15.0)
                 local escaped, kind = startEscapeMove(bot, feet)
                 if escaped and kind == "crumb" then
@@ -749,7 +753,9 @@ local function takeFinished(bot, nav, feet, goal, state, waypoints)
             Log.Limited("lifted", string.format("%s: no path from [%.1f, %.1f, %.1f] - lifting %d blocked obstacle cell(s) near it",
                 bot.name, feet.x, feet.y, feet.z, lifted))
             nav.retryTimer = 0
-        elseif onMesh and not Water.IsDeep(onMesh) and bot.steer.backtrackTimer <= 0 and (nav.meshRecoverCooldown or 0) <= 0 then
+        elseif onMesh and not Water.IsDeep(onMesh) and bot.steer.backtrackTimer <= 0 and (nav.meshRecoverCooldown or 0) <= 0
+            and not (bot.steer.water and (bot.steer.water.swimming or bot.steer.water.crossing))
+            and not Water.InWater(feet.x, feet.y, feet.z) then
             if nav.failed >= 2 then
                 markTrapped(bot, 15.0)
             end
@@ -869,6 +875,15 @@ local function followDoorExit(bot, nav, transform, feet, deltaTime)
     bot.steer.steerGoalY = target.y
     Steering.Steer(bot, transform, target, deltaTime, false, false)
     return true
+end
+
+-- Only a fixed navigation destination can drive a crossing, including while a path request is pending.
+local function steerToGoal(bot, transform, goal, waypoint, deltaTime, allowSprint, trustPath, moving)
+    local nav = bot.nav
+    nav.liveGoal = not moving and goal or nil
+    bot.steer.steerGoalY = waypoint.y
+    Steering.Steer(bot, transform, waypoint, deltaTime, allowSprint, trustPath, nil)
+    nav.liveGoal = nil
 end
 
 -- Moves the bot toward `goal` (a vector) for this tick. `transform` is the soldier's worldTransform. `moving`: the goal
@@ -1045,9 +1060,13 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     if #nav.path == 0 then
         nav.onStairs = false
         bot.steer.onStairs = false
+        -- The feet can enter deep water between swim samples. A pending path must still steer at the destination.
+        local waiting = nav.request ~= 0 and nav.waitTimer < 1.5 and goalDistance > 8
+        local wetMove = bot.steer.water and (bot.steer.water.swimming or bot.steer.water.crossing
+            or (waiting and Water.InWater(feet.x, feet.y, feet.z)))
         -- Walking straight at a near goal with no path yet: take a window on the straight line, once per goal.
         if (SHORTCUTS or bot.passive) and goalDistance < 14 and nav.windowCheckedGoal ~= nav.goal and bot.steer.windowTimer <= 0
-            and not bot.steer.water.swimming then
+            and not wetMove then
             nav.windowCheckedGoal = nav.goal
             local wall, dx, dz, key, window = Windows.Across(feet, goal)
             if wall then
@@ -1060,9 +1079,9 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
                     Windows.Explain(feet, goal)))
             end
         end
-        -- Waiting for a path: hold for up to 1.5 s (walking straight at a far goal meanwhile sent bots into houses), then
-        -- walk straight at the goal.
-        if nav.request ~= 0 and nav.waitTimer < 1.5 and goalDistance > 8 then
+        -- Waiting for a path: hold for up to 1.5 s on dry land (walking straight at a far goal meanwhile sent bots
+        -- into houses), then walk straight at the goal; swimmers/crossers keep swimming instead of treading water.
+        if waiting and not wetMove then
             nav.waitTimer += deltaTime
             bot.steer.progressMark = nil
             Stats.Add("pathWaitTicks")
@@ -1071,12 +1090,12 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         -- Off the navmesh with no path, or the last search failed: out through the nearest door with navmesh past it,
         -- not straight at the goal (into a fence or a house wall).
         nav.doorExitCheck -= deltaTime
-        if nav.doorExitWanted and not nav.doorExit then
+        if nav.doorExitWanted and not nav.doorExit and not wetMove then
             nav.doorExitWanted = false
             markTrapped(bot, 15.0)
             startDoorExit(bot, nav, feet, 6.0, true)
         end
-        if not nav.doorExit and nav.doorExitCheck <= 0 and goalDistance > 10 then
+        if not wetMove and not nav.doorExit and nav.doorExitCheck <= 0 and goalDistance > 10 then
             nav.doorExitCheck = 2.0
             local onMesh = NavMesh:Snap(feet)
             local offMesh = not onMesh or math.abs(onMesh.y - feet.y) > 1.5 or flatDistance(onMesh, feet) > 1.0
@@ -1087,25 +1106,41 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         if followDoorExit(bot, nav, transform, feet, deltaTime) then
             return
         end
-        -- After an area cut reduced the path to 0 waypoints, do not sprint blindly across the OOB line toward the goal
-        -- (caused repeated out-of-bounds ping-pong and Deserter deaths on concave Airborne boundaries).
-        if (nav.areaCutTimer or 0) > 0 and nav.areaCutAt ~= nil and team ~= nil and not Game:IsOutsideCombatArea(feet, team) then
+        -- An empty path can aim straight back across the border, even after the swim crossing was cancelled.
+        local cutAt = nav.areaCutTimer > 0 and nav.areaCutAt
+        if not cutAt and wetMove and bot.bounds and Clock.now < (bot.steer.water.oobCrossingUntil or 0) then
+            cutAt = bot.bounds.outsideAt
+        end
+        if cutAt and team ~= nil and not Game:IsOutsideCombatArea(feet, team) then
             local gdx, gdz = goal.x - feet.x, goal.z - feet.z
             local gd = math.sqrt(gdx * gdx + gdz * gdz)
             if gd > 0.5 then
                 local stepAhead = vector.create(feet.x + gdx / gd * AREA_CUT_STEP_AHEAD, feet.y, feet.z + gdz / gd * AREA_CUT_STEP_AHEAD)
                 if Game:IsOutsideCombatArea(stepAhead, team) then
                     Stats.Add("navAreaCutNoSprint")
-                    local ax, az = feet.x - nav.areaCutAt.x, feet.z - nav.areaCutAt.z
+                    nav.areaCutAt = cutAt
+                    local ax, az = feet.x - cutAt.x, feet.z - cutAt.z
                     local ad = math.sqrt(ax * ax + az * az)
                     if ad > 0.2 then
                         local safeBack = vector.create(feet.x + ax / ad * AREA_CUT_BACK_STEP, feet.y, feet.z + az / ad * AREA_CUT_BACK_STEP)
                         if not Game:IsOutsideCombatArea(safeBack, team) then
                             bot.steer.steerGoalY = feet.y
-                            Steering.Steer(bot, transform, safeBack, deltaTime, false, false)
+                            Steering.Steer(bot, transform, safeBack, deltaTime, false, false, nil)
                             nav.areaBypassWanted = true
                             return
                         end
+                    end
+                    -- Both steps leave the area. Let swimmers still search for and follow an in-bounds bank exit;
+                    -- only hold and suppress separation when no in-bounds exit or trail backtrack is available.
+                    if wetMove or (not waiting and Water.InWater(feet.x, feet.y, feet.z)) then
+                        bot.steer.steerGoalY = feet.y
+                        Steering.Steer(bot, transform, feet, deltaTime, false, false, nil)
+                        if not bot.steer.water.exit and bot.steer.backtrackTimer <= 0 then
+                            bot.steer.moveDecision = "boundaryHold"
+                            Steering.Hold(bot)
+                        end
+                        nav.areaBypassWanted = true
+                        return
                     end
                     Steering.Hold(bot)
                     nav.areaBypassWanted = true
@@ -1113,8 +1148,7 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
                 end
             end
         end
-        bot.steer.steerGoalY = goal.y
-        Steering.Steer(bot, transform, goal, deltaTime, allowSprint, false)
+        steerToGoal(bot, transform, goal, goal, deltaTime, allowSprint, false, moving)
         return
     end
     nav.waitTimer = 0
@@ -1207,8 +1241,7 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         nav.retryTimer = goalDistance < PATH_END_NEAR_DIST and PATH_END_NEAR_RETRY or PATH_END_RETRY
         nav.onStairs = false
         bot.steer.onStairs = false
-        bot.steer.steerGoalY = goal.y
-        Steering.Steer(bot, transform, goal, deltaTime, allowSprint, false)
+        steerToGoal(bot, transform, goal, goal, deltaTime, allowSprint, false, moving)
         return
     end
 
@@ -1222,8 +1255,7 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
 
     updateLane(nav, waypoint, team)
     steerGoal = LocalNav.CornerLeadTarget(nav, feet, nav.laneTarget or waypoint)
-    bot.steer.steerGoalY = steerGoal.y
-    Steering.Steer(bot, transform, steerGoal, deltaTime, allowSprint, NavMesh:IsAvailable())
+    steerToGoal(bot, transform, goal, steerGoal, deltaTime, allowSprint, NavMesh:IsAvailable(), moving)
 end
 
 -- Timed for TEST PERF ("navigator", Steering included).
