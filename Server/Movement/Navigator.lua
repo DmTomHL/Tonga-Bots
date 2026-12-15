@@ -945,11 +945,18 @@ local function followDoorExit(bot, nav, transform, feet, goal, deltaTime)
         nav.stuck = true
         return false
     end
-    -- A distant snap can leave the doorway closer than the landing even after the bot passes it.
-    if crossed or toDoor <= DOOR_APPROACH_RADIUS then
-        exit.atDoor = true
+    -- A sideways push can move the bot off centre before it clears the doorway.
+    local aimThrough = crossed or toDoor <= DOOR_APPROACH_RADIUS
+    if not exit.crossX then
+        -- With coincident doors, keep aiming through only while the landing leads away from the centre.
+        if exit.atDoor and not aimThrough then
+            local dx = feet.x - exit.door.x
+            local dz = feet.z - exit.door.z
+            aimThrough = dx * (exit.point.x - feet.x) + dz * (exit.point.z - feet.z) > 0
+        end
+        exit.atDoor = aimThrough
     end
-    local target = (not exit.atDoor and toDoor < toExit) and exit.door or exit.point
+    local target = aimThrough and exit.point or exit.door
     bot.steer.steerGoalY = target.y
     Steering.Steer(bot, transform, target, deltaTime, false, false, nil)
     return true
