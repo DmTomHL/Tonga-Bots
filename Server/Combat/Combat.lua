@@ -350,9 +350,15 @@ local function fight(bot, combat, soldier, me, target, deltaTime, alive)
         return "hold"
     end
     Stats.Add("fightTicks")
-    Firing.Update(bot, combat, bot.action, soldier, target, aim, live, info, deltaTime, getBot)
-    if Melee.IsLocked(bot) then
-        return "hold"
+    if AntiTank.PuttingAwayLauncher and AntiTank.PuttingAwayLauncher(bot, soldier) then
+        bot.action.fire = false
+        bot.action.zoom = false
+        clearZoom(combat)
+    else
+        Firing.Update(bot, combat, bot.action, soldier, target, aim, live, info, deltaTime, getBot)
+        if Melee.IsLocked(bot) then
+            return "hold"
+        end
     end
     -- Plant / defuse modes, own objective armed within 120 m: keep moving to it while fighting, or the fuse runs out.
     local armed = GameMode.HasPlantObjectives() and Mcoms.NearestArmedOwn(me.team, me.feet, 120) or nil
@@ -484,6 +490,11 @@ local function watchLastSeen(bot, combat, soldier, me, alive, deltaTime)
     local justLost = combat.lostTargetId ~= nil and Clock.now - combat.lostTargetAt < 1.2
     if not justLost then
         combat.suppressFireTime = 0
+        return true
+    end
+    if AntiTank.PuttingAwayLauncher and AntiTank.PuttingAwayLauncher(bot, soldier) then
+        action.fire = false
+        action.zoom = false
         return true
     end
     if not (combat.gunAutomatic and not combat.lowAmmo and distance > 8 and distance < 60 and facing > 0.995

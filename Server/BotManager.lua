@@ -11,6 +11,7 @@ local BotNames = require('BotNames')
 local TankDeploys = require('TankDeploys')
 local Perception = require('Combat/Perception')
 local ShotTracer = require('Combat/ShotTracer')
+local AntiTank = require('Combat/AntiTank')
 local Objectives = require('Objectives')
 local Revive = require('Revive')
 local Perf = require('Perf')
@@ -513,6 +514,7 @@ function BotManager.OnLevelLoaded()
     PlaneRecorder.Reset()
     Log.ResetLimits()
     ShotTracer.Reset()
+    AntiTank.Reset()
     levelStart = Clock.now
     summaryTimer = 0.0
     -- A level change clears every kit selection, so each bot picks a kit again; nothing a bot carried is kept, and the
