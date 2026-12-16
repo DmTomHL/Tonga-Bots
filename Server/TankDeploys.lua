@@ -14,8 +14,8 @@ local TankGun = require('Combat/TankGun')
 local TankDeploys = {}
 
 local TANKS_PER_TEAM = 3
--- Pacific Storm exposes several groups of spawners without a sector's pilot limit.
-local PACIFIC_STORM_PLANE_LIMIT = 3 -- Breakthrough pilot slots per team, including humans
+-- Sector modes expose every sector's plane spawners at once without a per-sector pilot limit.
+local SECTOR_PLANE_LIMIT = 3 -- Breakthrough / Frontlines / Rush pilot slots per team, including humans
 local planeSlotsByTeam = { [1] = 0, [2] = 0 }
 
 local PILOT_KITS = { "Gameplay/Kits/GERPilot", "Gameplay/Kits/UKPilot", "Gameplay/Kits/JPNPilot", "Gameplay/Kits/USPacificPilot" }
@@ -45,6 +45,7 @@ local pending = {}        -- bot -> "tank" / "plane" while its deploy is under w
 local pendingAA = {}      -- bot -> true while an AA tank deploy is under way (cleared after Driving.Adopt)
 local deployedAATanks = {} -- vehicle uniqueId -> teamId (counts uncrewed/abandoned AA tanks until destroyed)
 local presentAAIds = {}   -- scratch set for pruning destroyed deployedAATanks entries
+local planeTypeCache = {} -- controllableType -> bool (memoizes isPlane on the 64-player loop)
 local occupied            -- (below)
 local collect, start      -- (below)
 local lastSpawners = nil
@@ -54,13 +55,23 @@ local levelStart = 0.0 -- (Clock.now at the level load: the refusal log's "s int
 
 function TankDeploys.Reset()
     spawners, scanTimer, refused, pauseUntil, pending, pendingAA, deployedAATanks, seenSpawners = {}, 0.0, {}, {}, {}, {}, {}, {}
+    planeTypeCache = {}
     lastSpawners = nil
     planeSlotsByTeam = { [1] = 0, [2] = 0 }
     levelStart = Clock.now
 end
 
 local function isPlane(typeName)
-    return (typeName or ""):lower():find("airplane", 1, true) ~= nil
+    if not typeName or typeName == "" or typeName == "?" then
+        return false
+    end
+    local cached = planeTypeCache[typeName]
+    if cached ~= nil then
+        return cached
+    end
+    local res = typeName:lower():find("airplane", 1, true) ~= nil
+    planeTypeCache[typeName] = res
+    return res
 end
 
 local function isHalftrack(typeName)
@@ -148,7 +159,10 @@ local function planesOpenFor(team, continuing)
         free -= 1
     end
     for bot, kind in pairs(pending) do
-        if bot ~= continuing and kind == "plane" and bot.player.isValid and bot.player.teamId == team then
+        if not bot.player.isValid then
+            pending[bot] = nil
+            pendingAA[bot] = nil
+        elseif bot ~= continuing and kind == "plane" and bot.player.teamId == team then
             free -= 1
         end
     end
@@ -191,6 +205,7 @@ local function rescan(deltaTime)
         entity = iterator:Next()
     end
     local count = { [1] = 0, [2] = 0 }
+    local openCount = { [1] = 0, [2] = 0 }
     for _, spawner in ipairs(spawners) do
         if spawner.isValid then
             local asSpawn = SpawnEntity(spawner)
@@ -200,22 +215,24 @@ local function rescan(deltaTime)
                 for _, name in ipairs(spawner:GetVehicleBundles(team) or {}) do
                     if allowedPlane(name) then
                         count[team] += 1
+                        if asSpawn.isEnabled and spawner.canGiveVehicle then
+                            openCount[team] += 1
+                        end
                         break
                     end
                 end
             end
         end
     end
-    local level = Game:GetMapName() or ""
     local owned1, owned2 = count[1], count[2]
-    if level:match("([^/]+)$") == "MP_TropicIslands" and GameMode.Current() == "Breakthrough" then
+    if GameMode.HasSectors() then
         for team = 1, 2 do
-            count[team] = math.min(count[team], PACIFIC_STORM_PLANE_LIMIT)
+            count[team] = math.min(count[team], SECTOR_PLANE_LIMIT)
         end
     end
     if count[1] ~= planeSlotsByTeam[1] or count[2] ~= planeSlotsByTeam[2] then
-        Log.Notice(string.format("plane slots: team 1 has %d, team 2 has %d (owned spawners %d/%d)",
-            count[1], count[2], owned1, owned2))
+        Log.Notice(string.format("plane slots: team 1 has %d, team 2 has %d (owned %d/%d, open %d/%d)",
+            count[1], count[2], owned1, owned2, openCount[1], openCount[2]))
     end
     planeSlotsByTeam = count
     if #spawners ~= lastSpawners then
@@ -337,7 +354,7 @@ function TankDeploys.Wanted(bot, isBot)
     end
     isBotFn = isBot -- Begin checks the tank count again.
     return #spawners > 0 and (pauseUntil[team] or 0) < Clock.now
-        and (botTanks(team, isBot) < TANKS_PER_TEAM or planesOpenFor(team, nil))
+        and (botTanks(team, isBot) < TANKS_PER_TEAM or (isBot ~= nil and planesOpenFor(team, nil)))
 end
 
 -- Starts a tank deploy for a dead bot: the tanker kit, a spawner and a bundle. True when one is under way
@@ -389,17 +406,17 @@ function collect(team, kind, playerId)
             local holder = spawner.reservedBy
             local reservedOther = holder ~= nil and (not holder.isValid or holder.id ~= playerId)
             local alreadyClaimed = claimed[spawner.uniqueId] == true
-            local isDisabled = (asSpawn ~= nil and not asSpawn.isEnabled)
-                or (kind == "plane" and (not asSpawn or asSpawn.team ~= team))
+            local wrongTeam = kind == "plane" and (not asSpawn or asSpawn.team ~= team)
+            local isDisabled = asSpawn ~= nil and not asSpawn.isEnabled
             local isWalled = at ~= nil and Driving.Walled(at)
             local isOccupied = false
             -- (A plane's spawner isn't tested for a parked vehicle: other planes stand by on airfields.)
             if not isRefused and not planeLost and not reservedOther and not alreadyClaimed
-                and spawner.canGiveVehicle and not isDisabled and not isWalled and kind ~= "plane" then
+                and not wrongTeam and spawner.canGiveVehicle and not isDisabled and not isWalled and kind ~= "plane" then
                 isOccupied = occupied(spawner)
             end
             if not isRefused and not planeLost and not reservedOther and not alreadyClaimed
-                and spawner.canGiveVehicle and not isOccupied and not isDisabled and not isWalled then
+                and not wrongTeam and spawner.canGiveVehicle and not isOccupied and not isDisabled and not isWalled then
                 local bundles, aaBundles = {}, {}
                 for _, name in ipairs(spawner:GetVehicleBundles(team)) do
                     if wantAA and isAATankBundle(name) then
@@ -421,6 +438,7 @@ function collect(team, kind, playerId)
                     or planeLost and "plane lost on spawn"
                     or reservedOther and "reserved"
                     or alreadyClaimed and "claimed"
+                    or wrongTeam and "wrong team"
                     or not spawner.canGiveVehicle and "can't give"
                     or isOccupied and "occupied"
                     or isDisabled and "disabled" or "walled"))
