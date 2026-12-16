@@ -124,7 +124,10 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
         combat.targetSpeed = 0
         combat.targetVelX, combat.targetVelZ = 0, 0
         combat.lastTargetPos = target.position
-        Aiming.DrawShotError(combat, combat.gunAutomatic, distance)
+        local liveSlot = live ~= nil and live.slot or nil
+        local engageAutomatic = (liveSlot == combat.gunSlot and combat.gunAutomatic)
+            or (live ~= nil and live.state == Weapon.STATE_AUTOMATIC_FIRE)
+        Aiming.DrawShotError(combat, engageAutomatic, distance)
         combat.aimErrorYaw = combat.aimErrorTargetYaw
         combat.aimErrorPitch = combat.aimErrorTargetPitch
         Stats.Add("targetsAcquired")
@@ -143,18 +146,25 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
         end
     end
     combat.lastTargetPos = target.position
+    local prevReaction = combat.reactionTimer
     combat.reactionTimer -= deltaTime
-    combat.settleTime = (combat.reactionTimer <= 0 and onTarget) and combat.settleTime + deltaTime or 0
+    if combat.reactionTimer <= 0 and onTarget then
+        local postReaction = prevReaction > 0 and math.max(0, -combat.reactionTimer) or deltaTime
+        combat.settleTime += postReaction
+    else
+        combat.settleTime = 0
+    end
 
-    local wasZoomed = combat.zoomHeld > 0
+    local wasZoomed = combat.zoomActive == true
     local reloading = live ~= nil and live.reloading
     local needReload = live ~= nil and live.loaded <= 0 and live.spare > 0
     -- Sights up past point-blank range (hip fire spreads wide), not while reloading, empty with spare, or reacting.
     if distance > Aiming.ADS_RANGE and not reloading and not needReload and combat.reactionTimer <= 0 then
         action.zoom = true
     end
-    -- Raising the sights takes a moment: shots fired before it lands go out at hip-fire spread.
-    combat.zoomHeld = action.zoom and combat.zoomHeld + deltaTime or 0
+    -- Raising the sights takes a moment: count only time elapsed after zoom was already output on the prior tick.
+    combat.zoomHeld = (action.zoom and wasZoomed) and (combat.zoomHeld + deltaTime) or 0
+    combat.zoomActive = action.zoom == true
     local sightsReady = not action.zoom or combat.zoomHeld >= 0.25
 
     -- Once per life, on the first on-target tick: the primary's muzzle speed, gravity and falloff end, used all life
@@ -252,6 +262,8 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
         end
         if live.spare > 0 then
             action.zoom = false
+            combat.zoomActive = false
+            combat.zoomHeld = 0
             if not (info and info.reloadNeedsZoomRelease and wasZoomed) then
                 action.reload = true -- the game's own reload
             end
@@ -317,6 +329,7 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
                 combat.burstShotsLeft = 0
                 action.fire = false
                 combat.burstPause = 0.25 + math.random() * 0.25 + distance * 0.008
+                Aiming.DrawShotError(combat, automatic, distance)
                 Stats.Add("recoilBurstCuts")
             end
         end

@@ -118,7 +118,7 @@ end
 -- movement and suppression, smaller crouched/prone; x1 up to 30 m, x0.55 from 70 m. Returns the sigma used.
 function Aiming.DrawShotError(combat, automatic, distance)
     local base = automatic and 0.009 or 0.007
-    local burstStep = math.max(0, combat.burstShotIndex - 1)
+    local burstStep = combat.burstShotsLeft > 0 and math.max(0, combat.burstShotIndex - 1) or 0
     local sigma = base
         * (1 + 2 * math.exp(-combat.settleTime / 0.6))
         * (1 + (automatic and BURST_SPREAD_PER_SHOT * burstStep or 0))
