@@ -70,12 +70,20 @@ end
 
 local mountLimitsCache = {}
 local aaGunCache = {}
+local heavyAAGunCache = {}
+local cannonEmplacementCache = {}
+local stationaryTypeCache = {}
+local emplacementForward = {} -- stationary emplacement uniqueId -> initial fixed base forward vector
 
 function TankGun.Reset()
     shots = {}
     recentDamage = {}
     mountLimitsCache = {}
     aaGunCache = {}
+    heavyAAGunCache = {}
+    cannonEmplacementCache = {}
+    stationaryTypeCache = {}
+    emplacementForward = {}
 end
 
 local SOLDIER_RANGE, ARMOUR_RANGE = 150.0, 250.0  -- targeting, and the main gun's fire
@@ -155,7 +163,10 @@ local AA_LEAD_NEAR = 0.88             -- lead fraction at close range (<= AA_WOB
 local AA_LEAD_FAR = 0.65              -- lead fraction at max range (AA_ENGAGE_RANGE)
 local AA_YAW_RATE = 1.15              -- rad/s turret/mount yaw slew limit
 local AA_PITCH_RATE = 0.85            -- rad/s turret/mount pitch slew limit
-local AA_ON_AIM = 0.12                -- rad fire-cone tolerance around wanted aim
+local AA_ON_AIM = 0.12                -- rad fire-cone tolerance to start firing at an aircraft
+local AA_FIRE_OFF_AIM = 0.22          -- rad hysteresis cone to keep an active AA burst firing through wobble
+local AA_HEAVY_RELOAD_MIN = 2.40      -- s minimum reload cooldown between heavy single-shot AA shells (Type 10)
+local AA_HEAVY_RELOAD_VAR = 0.60      -- s random extra reload spacing for heavy single-shot AA (2.4-3.0 s)
 local AA_PICK_INTERVAL = 0.35         -- s aircraft target re-pick period
 local AA_PICK_SIGHT_CHECKS = 3        -- max sky sightline raycasts per pick
 local AA_LINE_EVERY = 0.30            -- s periodic sky sightline and friendly-plane check
@@ -254,6 +265,74 @@ end
 
 TankGun.IsAAGun = isAAGun
 
+-- Heavy single-shot dual-purpose AA/coastal cannons (Type 10 120mm): no autocannon overheat pause, uses shell main-gun vs ground.
+local function isHeavyAAGun(typeName)
+    if not typeName or typeName == "" or typeName == "?" then
+        return false
+    end
+    local cached = heavyAAGunCache[typeName]
+    if cached ~= nil then
+        return cached
+    end
+    local l = typeName:lower()
+    local res = l:find("type10", 1, true) ~= nil or l:find("coastal", 1, true) ~= nil
+    heavyAAGunCache[typeName] = res
+    return res
+end
+
+-- Heavy cannon emplacements (stationary/towable AT cannons and dual-purpose Type 10) that use TankGun's main-gun shell path.
+-- Towable automatic AA guns (Bofors / Flak 38) stay on the rapid-fire gunner path for ground targets.
+local function isCannonEmplacement(typeName)
+    if not typeName or typeName == "" or typeName == "?" then
+        return false
+    end
+    local cached = cannonEmplacementCache[typeName]
+    if cached ~= nil then
+        return cached
+    end
+    local l = typeName:lower()
+    local res = isHeavyAAGun(typeName)
+        or l:find("pak40", 1, true) ~= nil or l:find("6pounder", 1, true) ~= nil
+        or (l:find("/veh_towable_", 1, true) ~= nil and not isAAGun(typeName))
+    cannonEmplacementCache[typeName] = res
+    return res
+end
+
+TankGun.IsCannonEmplacement = isCannonEmplacement
+
+local function isStationaryType(typeName)
+    if not typeName or typeName == "" or typeName == "?" then
+        return false
+    end
+    local cached = stationaryTypeCache[typeName]
+    if cached ~= nil then
+        return cached
+    end
+    local res = typeName:lower():find("/veh_stationary_", 1, true) ~= nil
+    stationaryTypeCache[typeName] = res
+    return res
+end
+
+-- Frozen base forward for bolted-down stationary emplacements so mount arc checks never drift if the entity transform turns.
+local function fixedBaseForward(v)
+    if not v or not v.forward then
+        return nil
+    end
+    if isStationaryType(v.type) then
+        local cached = emplacementForward[v.id]
+        if cached then
+            return cached
+        end
+        local f = v.forward
+        if f.x * f.x + f.z * f.z >= 1e-6 then
+            local copy = vector.create(f.x, f.y, f.z)
+            emplacementForward[v.id] = copy
+            return copy
+        end
+    end
+    return v.forward
+end
+
 -- Pitch of world direction (ex, ey, ez) relative to the base transform (or hull forward vector if no full transform).
 -- Accounts for hull pitch along the aim azimuth (cos(relYaw)) AND hull roll (via transform.up) so aiming sideways
 -- or backward (e.g. rotated turret or Archer) on a slope stays accurate.
@@ -287,7 +366,7 @@ end
 
 -- True when `targetPos` lies within `maxYaw` and `[minPitch, maxPitch]` of the emplacement's fixed base `v.forward`.
 local function withinMountArc(v, me, targetPos, maxYaw, minPitch, maxPitch)
-    local fwd = v.forward
+    local fwd = fixedBaseForward(v)
     if not fwd then
         return true
     end
@@ -497,8 +576,10 @@ local function pickTarget(bot, v, g, alive, me, mainGun, fixedMount)
         end
     end
     if mainGun then
+        local targetTransports = isHeavyAAGun(v.type)
         for _, other in ipairs(Vehicles.List()) do
-            if other.id ~= v.id and other.armour and other.crewTeam ~= team and (other.crewTeam == 1 or other.crewTeam == 2) then
+            local validVeh = other.armour or (targetTransports and other.groundHull)
+            if other.id ~= v.id and validVeh and other.crewTeam ~= team and (other.crewTeam == 1 or other.crewTeam == 2) then
                 local d = flat(me, other.position)
                 if d <= ARMOUR_RANGE and (not fixedMount or withinMountArc(v, me, other.position, maxYaw, minPitch, maxPitch)) then
                     local isAttacker = g.attackerTimer > 0 and vehicleHasPlayer(other.entity, g.attackerId)
@@ -729,7 +810,7 @@ local function updateAntiAir(bot, v, g, deltaTime, me, seat, fixedMount, mMaxYaw
     if not rawRel then
         local baseT = (fixedMount and v.entity and v.entity.isValid and v.entity.transform) or seat
             or (v.entity and v.entity.isValid and v.entity.transform) or nil
-        local forward = (fixedMount and v.forward) or (seat and seat.forward) or v.forward
+        local forward = (fixedMount and fixedBaseForward(v)) or (seat and seat.forward) or v.forward
         local fLen = forward and math.sqrt(forward.x * forward.x + forward.z * forward.z) or 0.0
         if fLen < 1e-3 then
             return true, not fixedMount and target.d <= AA_HULL_STOP_RANGE, target
@@ -777,20 +858,35 @@ local function updateAntiAir(bot, v, g, deltaTime, me, seat, fixedMount, mMaxYaw
             return false, false, nil
         end
     end
-    local slewedOn = math.abs(wrapPi(wantYaw - g.yaw)) < AA_ON_AIM and math.abs(wantPitch - g.pitch) < AA_ON_AIM
+    local heavyAA = isHeavyAAGun(v.type)
+    g.airHeavyCooldown = math.max(0.0, (g.airHeavyCooldown or 0.0) - deltaTime)
+    local aimCone = (not heavyAA and g.airBurstActive) and AA_FIRE_OFF_AIM or AA_ON_AIM
+    local slewedOn = math.abs(wrapPi(wantYaw - g.yaw)) < aimCone and math.abs(wantPitch - g.pitch) < aimCone
     if not holdFire and inArc and slewedOn and g.airReaction <= 0.0 and not g.airBlocked then
-        g.airBurstTimer = (g.airBurstTimer or 0.0) - deltaTime
-        if g.airBurstTimer <= 0.0 then
-            g.airBurstActive = not g.airBurstActive
-            g.airBurstTimer = g.airBurstActive and (AA_BURST_MIN + math.random() * AA_BURST_VAR)
-                or (AA_PAUSE_MIN + math.random() * AA_PAUSE_VAR)
-        end
-        if g.airBurstActive then
-            bot.action.fire = true
-            Stats.Add("aaAirFireTicks")
+        if heavyAA then
+            if g.airHeavyCooldown <= 0.0 then
+                bot.action.fire = true
+                g.airHeavyCooldown = AA_HEAVY_RELOAD_MIN + math.random() * AA_HEAVY_RELOAD_VAR
+                Stats.Add("aaHeavyShots")
+                Stats.Add("aaAirFireTicks")
+            end
+        else
+            g.airBurstTimer = (g.airBurstTimer or 0.0) - deltaTime
+            if g.airBurstTimer <= 0.0 then
+                g.airBurstActive = not g.airBurstActive
+                g.airBurstTimer = g.airBurstActive and (AA_BURST_MIN + math.random() * AA_BURST_VAR)
+                    or (AA_PAUSE_MIN + math.random() * AA_PAUSE_VAR)
+            end
+            if g.airBurstActive then
+                bot.action.fire = true
+                Stats.Add("aaAirFireTicks")
+            end
         end
     else
-        g.airBurstActive = false
+        if g.airBurstActive then
+            g.airBurstActive = false
+            g.airBurstTimer = 0.0
+        end
         if not holdFire then
             Stats.Add(not inArc and "aaAirArcBlocked" or (g.airBlocked and "aaAirLineBlocked" or "aaAirSlewWaits"))
         end
@@ -814,14 +910,14 @@ local function hasGroundAttacker(v, g, alive, me, mainGun, fixedMount, mMaxYaw, 
         end
         local veh = entry.player and entry.player.isValid and entry.player.vehicle
         local other = veh and veh.isValid and Vehicles.Find(veh.uniqueId)
-        if not other or not other.armour or other.airplane then
+        local validVeh = other and (other.armour or (isHeavyAAGun(v.type) and other.groundHull))
+        if not validVeh or other.airplane then
             return false
         end
         pos = other.position
     end
-    -- (A gun post's ground pick only reaches soldiers within STATIONARY_MG_RANGE: past it, dropping the plane would leave
-    -- the gun with no target at all.)
-    local range = (fixedMount and not entry.inVehicle) and math.min(AA_GROUND_DEFEND_RANGE, STATIONARY_MG_RANGE)
+    -- (A gun post's ground pick only reaches soldiers within STATIONARY_MG_RANGE when on the MG path.)
+    local range = (fixedMount and not mainGun and not entry.inVehicle) and math.min(AA_GROUND_DEFEND_RANGE, STATIONARY_MG_RANGE)
         or AA_GROUND_DEFEND_RANGE
     if flat(me, pos) > range then
         return false
@@ -926,7 +1022,7 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount, holdFire)
         -- the hull's; on a fixed emplacement it's the moving gun, so use the base (v.forward), which doesn't turn with the aim.
         local baseT = (fixedMount and v.entity and v.entity.isValid and v.entity.transform) or seat
             or (v.entity and v.entity.isValid and v.entity.transform) or nil
-        local forward = (fixedMount and v.forward) or (seat and seat.forward) or v.forward
+        local forward = (fixedMount and fixedBaseForward(v)) or (seat and seat.forward) or v.forward
         local length = math.sqrt(forward.x ^ 2 + forward.z ^ 2)
         if length < 1e-3 then
             return false, 0, target
@@ -994,9 +1090,21 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount, holdFire)
         local yRate = fixedMount and STATIONARY_YAW_RATE or GUNNER_YAW_RATE
         local pRate = fixedMount and STATIONARY_PITCH_RATE or GUNNER_PITCH_RATE
         g.yaw = wrapPi((g.yaw or wantYaw) + math.clamp(wrapPi(wantYaw - (g.yaw or wantYaw)), -yRate * deltaTime, yRate * deltaTime))
+        if fixedMount and mMaxYaw < math.pi - 0.01 then
+            g.yaw = math.clamp(g.yaw, -mMaxYaw, mMaxYaw)
+        end
         g.pitch = (g.pitch or aimedPitch) + math.clamp(aimedPitch - (g.pitch or aimedPitch), -pRate * deltaTime, pRate * deltaTime)
         g.sentYaw, g.sentPitch = g.yaw < 0 and g.yaw + TWO_PI or g.yaw, g.pitch
         bot.input:SetVehicleAim(g.sentYaw, g.sentPitch)
+        if fixedMount and mMaxYaw < math.pi - 0.01 then
+            local liveFwd = v.forward
+            local seatFwd = seat and seat.forward
+            Log.Limited("hmg aim", string.format("%s on %s: baseYaw=%.2f liveYaw=%.2f seatYaw=%s rawRel=%.2f yaw=%.2f sent=%.2f",
+                bot.name, (v.type or "?"):match("[^/]+$") or "?", hullYaw,
+                liveFwd and math.atan2(liveFwd.x, liveFwd.z) or 0,
+                seatFwd and string.format("%.2f", math.atan2(seatFwd.x, seatFwd.z)) or "nil",
+                rawRel, g.yaw, g.sentYaw))
+        end
         -- A new target: a reaction time (base, random, distance, and the swing from the last aim) and the burst restarts.
         if target.id ~= g.engagedId then
             g.engagedId = target.id
@@ -1043,7 +1151,10 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount, holdFire)
                 end
             end
         else
-            g.burstActive = false
+            if g.burstActive then
+                g.burstActive = false
+                g.burstTimer = 0.0
+            end
         end
         return false, 0, target
     end
@@ -1053,7 +1164,7 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount, holdFire)
     local fixed, fixedRel = fixedGun(v.type)
     local aimGun = not fixed or fixedRel == 0 -- (the Archer's backward gun: its aim's mapping is unknown - the hull only)
     local stop, turn = false, 0
-    local hullForward = v.forward
+    local hullForward = fixedMount and fixedBaseForward(v) or v.forward
     local hullLength = math.sqrt(hullForward.x ^ 2 + hullForward.z ^ 2)
     g.hullYawError = 10.0
     if target and hullLength > 1e-3 then
@@ -1158,7 +1269,7 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount, holdFire)
         local aimY = target.position.y + bodyH + 0.5 * g.shell.gravity * flight * flight
         local leadPoint = vector.create(target.position.x + lead.x, aimY, target.position.z + lead.z)
         local point = leadPoint
-        local gunHeight = fixedMount and TOWABLE_GUN_HEIGHT or GUN_HEIGHT
+        local gunHeight = (fixedMount and not isHeavyAAGun(v.type)) and TOWABLE_GUN_HEIGHT or GUN_HEIGHT
         -- The native aim is from the seat; shift the point by the gun's offset (gunHeight up the hull) so the angle is the gun's.
         if seat then
             local hull, up = v.position, seat.up
@@ -1202,6 +1313,9 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount, holdFire)
     wantPitch = math.clamp(wantPitch, clampMinPitch, clampMaxPitch)
     -- Toward it at a turret's rate, from the last sent aim (the hull's front on entering).
     g.yaw = wrapPi(g.yaw + math.clamp(wrapPi(wantYaw - g.yaw), -YAW_RATE * deltaTime, YAW_RATE * deltaTime))
+    if fixedMount and mMaxYaw < math.pi - 0.01 then
+        g.yaw = math.clamp(g.yaw, -mMaxYaw, mMaxYaw)
+    end
     g.pitch += math.clamp(wantPitch - g.pitch, -PITCH_RATE * deltaTime, PITCH_RATE * deltaTime)
     if aimGun then
         g.sentYaw, g.sentPitch = g.yaw < 0 and g.yaw + TWO_PI or g.yaw, g.pitch
@@ -1223,7 +1337,7 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount, holdFire)
     else
         laid = math.abs(g.hullYawError) < 0.05
     end
-    local gunHeight = fixedMount and TOWABLE_GUN_HEIGHT or GUN_HEIGHT
+    local gunHeight = (fixedMount and not isHeavyAAGun(v.type)) and TOWABLE_GUN_HEIGHT or GUN_HEIGHT
     if not holdFire and laid and aimGun and horizontal >= 8 then
         local ex, ez = (target.position.x - v.position.x) / horizontal, (target.position.z - v.position.z) / horizontal
         local out = math.min(4.0, horizontal * 0.4)
@@ -1256,7 +1370,7 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount, holdFire)
             horizontal < SHELL_MIN_RANGE and teamHold or (teamHold .. " near the line or the blast")))
     end
     -- No shot possible (out of reach, too close for a shell, or on aim but the line blocked): counted toward driving on.
-    if not holdFire then
+    if not holdFire and not fixedMount then
         local tooClose = horizontal < SHELL_MIN_RANGE
         local lineBlocked = g.onAim > SETTLE and not laid
         local before = g.fightBlocked
