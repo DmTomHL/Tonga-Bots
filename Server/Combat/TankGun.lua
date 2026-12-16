@@ -1105,11 +1105,14 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount, holdFire)
         local yRate = fixedMount and STATIONARY_YAW_RATE or GUNNER_YAW_RATE
         local pRate = fixedMount and STATIONARY_PITCH_RATE or GUNNER_PITCH_RATE
         g.yaw = wrapPi((g.yaw or wantYaw) + math.clamp(wrapPi(wantYaw - (g.yaw or wantYaw)), -yRate * deltaTime, yRate * deltaTime))
-        if fixedMount and mMaxYaw < math.pi - 0.01 then
+        local restrictedArc = fixedMount and mMaxYaw < math.pi - 0.01
+        if restrictedArc then
             g.yaw = math.clamp(g.yaw, -mMaxYaw, mMaxYaw)
         end
         g.pitch = (g.pitch or aimedPitch) + math.clamp(aimedPitch - (g.pitch or aimedPitch), -pRate * deltaTime, pRate * deltaTime)
-        g.sentYaw, g.sentPitch = g.yaw < 0 and g.yaw + TWO_PI or g.yaw, g.pitch
+        -- Restricted tripod/shield mounts take signed hull-relative yaw so negative angles stay inside the physical stops.
+        g.sentYaw = restrictedArc and g.yaw or (g.yaw < 0 and g.yaw + TWO_PI or g.yaw)
+        g.sentPitch = g.pitch
         bot.input:SetVehicleAim(g.sentYaw, g.sentPitch)
         -- A new target: a reaction time (base, random, distance, and the swing from the last aim) and the burst restarts.
         if target.id ~= g.engagedId then
@@ -1319,12 +1322,14 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount, holdFire)
     wantPitch = math.clamp(wantPitch, clampMinPitch, clampMaxPitch)
     -- Toward it at a turret's rate, from the last sent aim (the hull's front on entering).
     g.yaw = wrapPi(g.yaw + math.clamp(wrapPi(wantYaw - g.yaw), -YAW_RATE * deltaTime, YAW_RATE * deltaTime))
-    if fixedMount and mMaxYaw < math.pi - 0.01 then
+    local restrictedArc = fixedMount and mMaxYaw < math.pi - 0.01
+    if restrictedArc then
         g.yaw = math.clamp(g.yaw, -mMaxYaw, mMaxYaw)
     end
     g.pitch += math.clamp(wantPitch - g.pitch, -PITCH_RATE * deltaTime, PITCH_RATE * deltaTime)
     if aimGun then
-        g.sentYaw, g.sentPitch = g.yaw < 0 and g.yaw + TWO_PI or g.yaw, g.pitch
+        g.sentYaw = restrictedArc and g.yaw or (g.yaw < 0 and g.yaw + TWO_PI or g.yaw)
+        g.sentPitch = g.pitch
         bot.input:SetVehicleAim(g.sentYaw, g.sentPitch)
     end
     local onAim = target ~= nil and aimGun and reachable and math.abs(wrapPi(wantYaw - g.yaw)) < ON_AIM
