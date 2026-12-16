@@ -293,6 +293,8 @@ local function randomLook(kit, seed)
     return visual
 end
 
+local MELEE_SLOT = 7 -- WeaponSlot_7 (melee weapon, skipped by default Config.LoadoutSlots)
+
 -- A random loadout from the kit's WeaponTable: one weapon per Config.LoadoutSlots slot, skipping leftover assets
 -- (Z_Obsolete, BF1_) and "No..." placeholders. Returns the CustomizeSoldierData, a "slot:name" summary and the names.
 local function randomLoadout(kit, class)
@@ -357,7 +359,8 @@ local function randomLoadout(kit, class)
         end
     end
     -- The kit's fixed items (parts with a single choice): the medic's syringe (without it the game refuses a medic
-    -- revive), the squad leader radio, the MCOM arming satchel.
+    -- revive), the squad leader radio, the MCOM arming satchel. Also pick a slot 7 melee weapon when the kit exposes
+    -- selectable melee unlocks (Config.LoadoutSlots skips slot 7 by default).
     local chosen = {}
     for _, slot in ipairs(Config.LoadoutSlots) do
         chosen[slot] = true
@@ -372,6 +375,29 @@ local function randomLoadout(kit, class)
             customization.weapons:add(entry)
             names[slot] = tostring(entry.weapon.Name)
             table.insert(summary, slot .. ":" .. (names[slot]:match("[^/]+$") or "?"))
+        elseif not chosen[slot] and slot == MELEE_SLOT and #unlocks > 1 then
+            local meleeOptions = {}
+            for _, unlock in ipairs(unlocks) do
+                if unlock:Is("SoldierWeaponUnlockAsset") then
+                    local weapon = SoldierWeaponUnlockAsset(unlock)
+                    local rawName = weapon.Name
+                    local name = type(rawName) == "string" and rawName or ""
+                    local leaf = name:match("[^/]+$") or ""
+                    if name ~= "" and name ~= "?" and leaf ~= "" and leaf ~= "?"
+                        and not name:find("Z_Obsolete", 1, true) and not name:find("/BF1_", 1, true)
+                        and not leaf:find("^No") then
+                        table.insert(meleeOptions, weapon)
+                    end
+                end
+            end
+            if #meleeOptions > 0 then
+                local entry = UnlockWeaponAndSlot()
+                entry.slot = slot
+                entry.weapon = meleeOptions[math.random(#meleeOptions)]
+                customization.weapons:add(entry)
+                names[slot] = tostring(entry.weapon.Name)
+                table.insert(summary, slot .. ":" .. (names[slot]:match("[^/]+$") or "?"))
+            end
         end
     end
     return customization, table.concat(summary, " "), names

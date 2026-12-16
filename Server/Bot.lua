@@ -9,6 +9,7 @@ local LocalNav = require('Movement/LocalNav')
 local Navigator = require('Movement/Navigator')
 local Bounds = require('Movement/Bounds')
 local Combat = require('Combat/Combat')
+local Melee = require('Combat/Melee')
 local Objectives = require('Objectives')
 local Revive = require('Revive')
 local Supplies = require('Supplies')
@@ -99,7 +100,7 @@ function Bot:ForgetLevel()
     Navigator.Reset(self) -- (cancels a pending search)
     Objectives.StopPushing(self)
     TankDeploys.Forget(self)
-    self.nav, self.steer, self.combat, self.cover, self.grenades, self.antiTank = nil, nil, nil, nil, nil, nil
+    self.nav, self.steer, self.combat, self.cover, self.grenades, self.antiTank, self.melee = nil, nil, nil, nil, nil, nil, nil
     self.supplies, self.objective = nil, nil
     self.reviveIgnoreId, self.reviveIgnoreUntil = nil, nil
     self.build, self.idle, self.untrackedVehicle, self.shipBorneFrom, self.shipBorneAt, self._pendingSpawnBoat = nil, nil, nil, nil, nil, nil
@@ -135,6 +136,7 @@ end
 function Bot:OnKilled()
     local wasReleased = self.inputReleased == true
     local holdingFire = self:IsHoldingFire()
+    Melee.Clear(self, true)
     self:ReleaseInput()
     local soldier = self:IsValid() and self.player.soldier or nil
     self.killedSoldier = soldier
@@ -225,6 +227,10 @@ function Bot:Update(deltaTime, soldier, alive)
     end
     local start = Perf.Start()
     local transform = soldier.worldTransform
+    -- Clear any infantry melee lock before any vehicle early-return path (Airborne, Flying, Driving/Riding).
+    if self.player.inVehicle or self.flight or (self.drive and self.drive.phase ~= "walking" and self.drive.phase ~= "swimming") then
+        Melee.Clear(self, false)
+    end
     -- In a vehicle (Movement/Driving.lua): a bot with no trip takes the vehicle over once listed, else gets out after 4 s.
     -- A paratroop plane (Airborne) is not a vehicle to drive or ride: the bot sits until it jumps.
     if self.player.inVehicle and Airborne.InPlane(self, transform) then
@@ -380,7 +386,7 @@ function Bot:Update(deltaTime, soldier, alive)
     end
     -- Zero input can also mean a deliberate stop at the boundary or a steer that reached its exit.
     if not self.steer.moveDecision and not self.passive and not outside
-        and mode ~= "owned" and not (self.combat and self.combat.targetVisible)
+        and mode ~= "owned" and not Melee.IsLocked(self) and not (self.combat and self.combat.targetVisible)
         and math.abs(move.forward) + math.abs(move.strafe) <= SWIM_IDLE_INPUT
         and (self.steer.water.swimming or Water.InWater(feet.x, feet.y, feet.z)) then
         local escapeGoal = (self.nav and self.nav.goal) or goal or (self.bounds and self.bounds.lastInside) or feet
@@ -410,6 +416,7 @@ function Bot:Update(deltaTime, soldier, alive)
     Perf.Stop("movement", start) -- objectives, navigation and steering
     start = Perf.Start()
     Combat.AfterMovement(self, soldier, deltaTime)
+    Melee.ApplyInputLock(self, false)
     self:ApplyPose(soldier, deltaTime)
     self:ApplyInput()
     Perf.Stop("inputPose", start)
@@ -419,6 +426,7 @@ end
 -- teammate line-of-fire blocking without jamming narrow doors.
 function Bot:ApplySeparation(transform, alive)
     if self.action.interact or (self.revive and self.revive.started) or Build.Busy(self)
+        or Melee.IsLocked(self)
         or self.move.prone or (self.cover and self.cover.active and self.cover.stay > 0)
         or self.order.kind == "stop" then
         return
@@ -533,14 +541,16 @@ function Bot:IsCalm()
         and not (self.objective and self.objective.rush and (self.objective.rush.hold or 0) > 0 and Clock.now - (self.objective.rush.holdAt or -1e9) <= 0.5)
         and not (self.bounds and self.bounds.outside)
         and not (self.antiTank and (self.antiTank.rocket or self.antiTank.lunge or self.antiTank.mine))
+        and not Melee.IsLocked(self)
         and steer.windowTimer <= 0 and steer.dropVaultTimer <= 0 and (steer.vaultHoldTimer or 0) <= 0 and not steer.water.swimming and not self.passive
         and not self.flight and not self.player.inVehicle
         and not (self.drive and (self.drive.phase == "driving" or self.drive.phase == "riding" or self.drive.phase == "manning"))
         and not self.buildTest and not self.vehicleTestDrive
 end
 
--- Lets go of every key (the view stays where it is): the round's end screen.
+-- Lets go of every key (the view stays where it is): the round's end screen, death, or going man-down.
 function Bot:ReleaseInput()
+    Melee.Clear(self, false)
     local move, action = self.move, self.action
     move.forward, move.strafe, move.turn, move.pitch, move.roll = 0, 0, 0, 0, 0
     move.sprint, move.jump, move.prone, move.parachute, move.crouch = false, false, false, false, false
@@ -615,6 +625,9 @@ end
 
 -- Sustained crouch through the game's pose setter every 0.25 s - a held crouch button turns into prone in BFV.
 function Bot:ApplyPose(soldier, deltaTime)
+    if Melee.IsLocked(self) then
+        return
+    end
     self.reviveStandWindow = (self.reviveStandWindow or 0) - deltaTime
     self.poseTimer -= deltaTime
     if self.poseTimer > 0 then
