@@ -15,6 +15,8 @@ local BadGoals = require('../Movement/BadGoals')
 local Firing = {}
 
 local REPORT_SHOTS = 300 -- a "real bullets" hit-rate line every this many shots (cumulative)
+local SEMI_PAUSE_MIN = 0.12 -- s minimum re-aim pause between semi / bolt shots
+local SEMI_PAUSE_SPAN = 0.18 -- s random spread added to semi / bolt re-aim pause
 
 -- Rounds that just left the bot's gun crack past / into its target: suppression on a bot target.
 local function nearMiss(target, shots, getBot)
@@ -74,7 +76,8 @@ local function noteShots(bot, combat, action, live, info, target, distance, shot
     if combat.burstShotsLeft <= 0 then
         action.fire = false
         -- Pause between bursts, longer at range so recoil settles; a semi / bolt shooter re-aims a little.
-        combat.burstPause = automatic and 0.25 + math.random() * 0.25 + distance * 0.008 or math.random() * 0.15
+        combat.burstPause = automatic and 0.25 + math.random() * 0.25 + distance * 0.008
+            or SEMI_PAUSE_MIN + math.random() * SEMI_PAUSE_SPAN
     end
     -- (The aim error in effect for these rounds is the one drawn after the last shot - traced before the new draw.)
     ShotTracer.Record(bot, target, distance, shots, combat.burstShotIndex == shots, gun, combat.bulletSpeed,
@@ -121,6 +124,9 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
         combat.targetSpeed = 0
         combat.targetVelX, combat.targetVelZ = 0, 0
         combat.lastTargetPos = target.position
+        Aiming.DrawShotError(combat, combat.gunAutomatic, distance)
+        combat.aimErrorYaw = combat.aimErrorTargetYaw
+        combat.aimErrorPitch = combat.aimErrorTargetPitch
         Stats.Add("targetsAcquired")
         Log.Limited("engage", string.format("%s engaging %s at %.1f m (reaction %.2f s, %s)", bot.name, tostring(target.player.name),
             distance, combat.reactionTimer, combat.onSidearm and "sidearm" or "primary"))
@@ -138,13 +144,13 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
     end
     combat.lastTargetPos = target.position
     combat.reactionTimer -= deltaTime
-    combat.settleTime = onTarget and combat.settleTime + deltaTime or 0
+    combat.settleTime = (combat.reactionTimer <= 0 and onTarget) and combat.settleTime + deltaTime or 0
 
     local wasZoomed = combat.zoomHeld > 0
     local reloading = live ~= nil and live.reloading
     local needReload = live ~= nil and live.loaded <= 0 and live.spare > 0
     -- Sights up past point-blank range (hip fire spreads wide), not while reloading, empty with spare, or reacting.
-    if distance > Aiming.ADS_RANGE and not reloading and not needReload and combat.reactionTimer <= 0.2 then
+    if distance > Aiming.ADS_RANGE and not reloading and not needReload and combat.reactionTimer <= 0 then
         action.zoom = true
     end
     -- Raising the sights takes a moment: shots fired before it lands go out at hip-fire spread.

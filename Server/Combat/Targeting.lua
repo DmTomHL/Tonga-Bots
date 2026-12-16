@@ -284,8 +284,11 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
             Log.Limited("heard", string.format("%s heard gunfire %.1f m away (out of sight) - turning toward it", bot.name, heardDistance))
         end
     end
-    combat.aimErrorTargetYaw = Aiming.Normal(Aiming.AIM_ERROR_SIGMA)
-    combat.aimErrorTargetPitch = Aiming.Normal(Aiming.AIM_ERROR_SIGMA)
+    -- Keep DrawShotError's settle/burst-scaled aim error while actively engaged on the current target.
+    if not (combat.targetVisible and combat.engagedId ~= nil and combat.engagedId == combat.targetId) then
+        combat.aimErrorTargetYaw = Aiming.Normal(Aiming.AIM_ERROR_SIGMA)
+        combat.aimErrorTargetPitch = Aiming.Normal(Aiming.AIM_ERROR_SIGMA)
+    end
     return target
 end
 
