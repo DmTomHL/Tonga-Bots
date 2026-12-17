@@ -200,6 +200,16 @@ function Bot:OrderGoal(transform, deltaTime)
     return nil
 end
 
+local function clearCombatInputState(bot)
+    local combat = bot.combat
+    if combat then
+        combat.zoomActive = false
+        combat.zoomHeld = 0.0
+        combat.settleTime = 0.0
+        combat.movedLastTick = false
+    end
+end
+
 -- Every PreSim tick while the bot has a living soldier. alive: this tick's soldier snapshot (Perception.Snapshot).
 -- Exactly one side turns the view: combat ("hold") or the Navigator ("navigate" / "order"); objectives may take over.
 function Bot:Update(deltaTime, soldier, alive)
@@ -213,12 +223,14 @@ function Bot:Update(deltaTime, soldier, alive)
 
     -- In the build test (BuildTest.lua sets it): the test drives the bot.
     if self.buildTest then
+        clearCombatInputState(self)
         self.buildTest.drive(self, soldier, soldier.worldTransform, deltaTime)
         self:ApplyInput()
         return
     end
     -- In the vehicle test (VehicleTest.lua sets it): throttle only.
     if self.vehicleTestDrive then
+        clearCombatInputState(self)
         move.forward = 1.0
         self:ApplyInput()
         return
@@ -228,17 +240,20 @@ function Bot:Update(deltaTime, soldier, alive)
     -- In a vehicle (Movement/Driving.lua): a bot with no trip takes the vehicle over once listed, else gets out after 4 s.
     -- A paratroop plane (Airborne) is not a vehicle to drive or ride: the bot sits until it jumps.
     if self.player.inVehicle and Airborne.InPlane(self, transform) then
+        clearCombatInputState(self)
         self:ApplyInput()
         return
     end
     -- A plane it was deployed into (Movement/Flying.lua): its own controls, no ground route.
     if self.flight and Flying.Update(self, deltaTime) then
+        clearCombatInputState(self)
         Perf.Stop("driving", start)
         self:ApplyInput()
         return
     end
     -- (A swim ashore - Driving's "swimming" - is on foot: combat first, as a walk to a vehicle.)
     if self.player.inVehicle or (self.drive and self.drive.phase ~= "walking" and self.drive.phase ~= "swimming") then
+        clearCombatInputState(self)
         local goal = self:OrderGoal(transform, deltaTime)
         if not self.drive and self.player.inVehicle then
             if Driving.TakeOver(self) then
@@ -326,6 +341,8 @@ function Bot:Update(deltaTime, soldier, alive)
     local mode, combatGoal, sprint = "order", nil, false
     if not self.passive then
         mode, combatGoal, sprint = Combat.Update(self, deltaTime, soldier, transform, alive, goal, owner)
+    else
+        clearCombatInputState(self)
     end
     Perf.Stop("combat", start)
     start = Perf.Start()
@@ -552,6 +569,7 @@ function Bot:ReleaseInput()
         end
     end
     self.wantCrouch = false
+    clearCombatInputState(self)
     if self.sentLevels and not self.inputReleased then
         -- Force a fresh EIAFire = 0 write on release transition even if cached state drifted.
         self.sentLevels[EntryInputActionEnum.EIAFire] = nil

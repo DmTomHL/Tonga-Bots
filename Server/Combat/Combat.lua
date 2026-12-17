@@ -113,6 +113,7 @@ local function newState()
         burstShotIndex = 0,
         burstPause = 0.0,
         gunAutomatic = false,     -- the gun in hand was seen in automatic fire (weaponState 10)
+        zoomActive = false,       -- zoom was output on the previous fighting tick
         zoomHeld = 0.0,           -- how long the sights have been up
         gunSlot = -1,             -- the slot the shot count belongs to
         prevLoaded = -1,          -- rounds loaded last on-target tick (a drop = shots fired)
@@ -169,8 +170,10 @@ function Combat.Reset(bot)
     combat.pitchTrim, combat.gunReading, combat.aimPoint = 0.0, nil, nil
     combat.bulletSpeed, combat.bulletGravity, combat.falloffEnd = 600.0, 9.81, 0
     combat.burstShotsLeft, combat.burstShotIndex, combat.burstPause = 0, 0, 0.0
-    combat.zoomHeld, combat.suppressFireTime = 0.0, 0.0
+    combat.reactionTimer, combat.settleTime = 0.0, 0.0
+    combat.zoomActive, combat.zoomHeld, combat.suppressFireTime = false, 0.0, 0.0
     combat.proneHold, combat.crouchHold, combat.crouchRest = 0.0, 0.0, 0.0
+    combat.movedLastTick = false
     combat.closingIn, combat.flagPush = false, false
     combat.rushPush, combat.rushPushTarget, combat.rushPushObjective = false, nil, nil
     combat.pendingHits = {} -- (the old soldier's)
@@ -291,6 +294,11 @@ local function checkHumanHit(bot, combat, alive, me, target, visible)
     end
 end
 
+local function clearZoom(combat)
+    combat.zoomActive = false
+    combat.zoomHeld = 0.0
+end
+
 -- A visible enemy: close in on a path past the gun's effective range, else aim, fire and hold position.
 local function fight(bot, combat, soldier, me, target, deltaTime, alive)
     local live = Weapon.Live(soldier)
@@ -308,6 +316,7 @@ local function fight(bot, combat, soldier, me, target, deltaTime, alive)
         -- (Not toward a target its paths can't reach - it fights from here: Firing's range hold is off for it.)
         if ((effectiveRange > 0 and range > effectiveRange * 0.9) or savingAmmo) and not BadGoals.TargetUnreachable(bot, p) then
             combat.burstShotsLeft = 0
+            clearZoom(combat)
             -- Primary dry or saving ammo: go for a reachable supplier within 80 m instead.
             if (combat.onSidearm or savingAmmo) and combat.lowAmmo then
                 local supplier = Supplies.NearestSupplier(bot, feet, 80.0)
@@ -333,6 +342,7 @@ local function fight(bot, combat, soldier, me, target, deltaTime, alive)
     local prevYaw = bot.steer.viewYaw
     local aim = Aiming.Aim(bot, combat, me, target, deltaTime)
     if not aim then
+        clearZoom(combat)
         return "hold"
     end
     Stats.Add("fightTicks")
@@ -379,6 +389,7 @@ local function fight(bot, combat, soldier, me, target, deltaTime, alive)
                     bot.steer.viewYaw = Aiming.Wrap(prevYaw + math.clamp(math.atan2(cross, facing), -step, step))
                     bot.action.fire = false
                     bot.action.zoom = false
+                    clearZoom(combat)
                     if bot.steer.jumpCooldown <= 0 and Water.ExitJump(water, me.feet, facing) then
                         move.jump = true -- jump + vault: the game's own climb onto the ledge
                         bot.steer.jumpCooldown = 1.0
@@ -502,6 +513,7 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
     local fwdX, fwdZ = Steering.EnsureView(bot, transform)
     if not fwdX then
         -- (No forward to steer by: empty input.)
+        clearZoom(combat)
         bot.move.forward, bot.move.strafe, bot.move.sprint = 0, 0, false
         return "hold"
     end
@@ -510,6 +522,7 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
 
     -- A grenade throw in progress owns the view and holds still - before scan, interact holds, gear and anti-tank.
     if Grenades.Update(bot, soldier, me, deltaTime) then
+        clearZoom(combat)
         return "hold"
     end
     -- Decay combat timers, consume damage hits, and refresh targeting first so interact holds (rush.hold),
@@ -528,6 +541,7 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
     if isHoldingInteract(bot) then
         commitChecked = true
         if owner.commit() then
+            clearZoom(combat)
             if GameMode.IsAirborne() and Rush.HoldingDefuse(bot) then
                 Stats.Add("defuseHoldKeptTicks")
             end
@@ -536,16 +550,19 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
     end
     -- Gear (own pouch, smoke, crates and pouches); sees fresh target visibility, suppression and pendingHits.
     if owner.gear() then
+        clearZoom(combat)
         return "owned", "gear action"
     end
     -- Infantry against armour (AntiTank.lua): runs after Targeting so hunting / mine walks yield to visible infantry.
     local mode, goal, sprint = AntiTank.Update(bot, soldier, combat, me, deltaTime)
     if mode then
+        clearZoom(combat)
         return mode, goal, sprint
     end
     if visible then
         -- Close to a downed teammate (or already reviving): finish the job even with an enemy in view.
         if owner.reviveUnderFire() then
+            clearZoom(combat)
             return "owned", "revive under fire"
         end
         -- Rush: a defender going in on its armed objective smokes it first (thrown from the next tick)...
@@ -554,12 +571,15 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
         end
         -- ...and a hold at the button or a defuse run goes on with an enemy in view.
         if not commitChecked and owner.commit() then
+            clearZoom(combat)
             return "owned", "objective commit"
         end
         return fight(bot, combat, soldier, me, target, deltaTime, alive)
     end
 
     combat.engagedId = nil -- seen again later: react again
+    clearZoom(combat)
+    combat.movedLastTick = false
     combat.burstShotsLeft = 0
     combat.burstShotIndex = 0
     combat.crouchHold = 0
@@ -634,6 +654,9 @@ end
 
 -- After movement: keep the right gun in hand (after combat, so a switch the fight pressed lands first).
 function Combat.AfterMovement(bot, soldier, deltaTime)
+    if bot.combat and bot.move then
+        bot.combat.movedLastTick = math.abs(bot.move.forward) > 0.1 or math.abs(bot.move.strafe) > 0.1
+    end
     -- Busy: a grenade or gadget out, a revive, or interact held (a weapon switch cancels an MCOM arm / defuse hold).
     local busy = bot.grenades.timer > 0 or AntiTank.Busy(bot) or (bot.supplies ~= nil and bot.supplies.action ~= nil)
         or (bot.revive ~= nil and bot.revive.started == true) or bot.action.interact

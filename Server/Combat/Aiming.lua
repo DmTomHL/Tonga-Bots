@@ -10,6 +10,8 @@ Aiming.PITCH_SIGN = 1.0      -- +1 = positive pitch looks up (desired pitch = at
 Aiming.ADS_RANGE = 4.0       -- past this a bot aims down sights; inside it, point-blank, it hip-fires
 Aiming.AIM_ERROR_SIGMA = 0.015 -- radians of per-scan aim error
 
+local SHOT_ERROR_SCALE = 0.45 -- scales DrawShotError so initial 3x spread aligns with AIM_ERROR_SIGMA
+local BURST_SPREAD_PER_SHOT = 0.14 -- per-round automatic burst growth
 local TWO_PI = 2 * math.pi
 
 function Aiming.Wrap(angle)
@@ -116,17 +118,19 @@ end
 -- movement and suppression, smaller crouched/prone; x1 up to 30 m, x0.55 from 70 m. Returns the sigma used.
 function Aiming.DrawShotError(combat, automatic, distance)
     local base = automatic and 0.009 or 0.007
+    local burstStep = combat.burstShotsLeft > 0 and math.max(0, combat.burstShotIndex - 1) or 0
     local sigma = base
         * (1 + 2 * math.exp(-combat.settleTime / 0.6))
-        * (1 + (automatic and 0.07 * (combat.burstShotIndex - 1) or 0))
+        * (1 + (automatic and BURST_SPREAD_PER_SHOT * burstStep or 0))
         * (combat.movedLastTick and 1.6 or 1)
         * (1 + math.min(combat.targetSpeed, 8) * 0.08)
         * (combat.proneHold > 0 and 0.7 or combat.crouchHold > 0 and 0.85 or 1)
         * (1 + combat.suppression)
     local rangeSteady = 1 - 0.45 * math.clamp((distance - 30) / 40, 0, 1)
-    combat.aimErrorTargetYaw = Aiming.Normal(sigma * 0.18 * rangeSteady)
-    combat.aimErrorTargetPitch = Aiming.Normal(sigma * 0.18 * rangeSteady)
-    return sigma * 0.18 * rangeSteady
+    local scaled = sigma * SHOT_ERROR_SCALE * rangeSteady
+    combat.aimErrorTargetYaw = Aiming.Normal(scaled)
+    combat.aimErrorTargetPitch = Aiming.Normal(scaled)
+    return scaled
 end
 
 return Aiming
