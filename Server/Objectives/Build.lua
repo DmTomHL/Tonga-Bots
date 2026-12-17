@@ -13,6 +13,13 @@ local TOOL_SLOT = 3           -- the build tool's kit slot (U_BuildTool_Shared)
 local DRAW_TAP_EVERY = 0.6    -- the tool key, a 0.15 s tap this often until it is in hand
 local AIM_HEIGHTS = { 0.4, 1.0, 0.0, 1.6, -0.4, 2.4, 3.2 } -- metres over the piece's origin, tried in turn
 local AIM_STEP = 1.5          -- no health gained in this long: the next height
+local VEHICLE_AIM_HEIGHTS = { 1.1, 1.6, 0.7, 2.0 } -- metres over a vehicle's origin, tried in turn while repairing
+local VEHICLE_REPAIR_STOP_FRAC = 0.98 -- vehicle health fraction considered repaired
+local VEHICLE_DRAW_TIMEOUT = 4.0 -- s to wait for the repair tool to reach TOOL_SLOT
+local VEHICLE_STALL_TIMEOUT = 6.0 -- s with tool in hand and no health climb before reporting a stall
+local VEHICLE_SESSION_GAP = 0.5 -- s without stepping before treating bot.build as a fresh repair session
+
+local vehicleAimMe = { feet = nil, eyeHeight = 0, fwdX = 0, fwdZ = 0 }
 
 -- The bot's tool is out for a build (Combat's weapon keeper leaves it in hand).
 function Build.Busy(bot)
@@ -40,7 +47,7 @@ function Build.Step(bot, soldier, transform, piece, deltaTime)
         return "gone"
     end
     local b = bot.build
-    if not b or b.id ~= piece.uniqueId then
+    if not b or b.kind == "vehicle" or b.id ~= piece.uniqueId then
         local health = piece.currentHealth or 0
         b = { id = piece.uniqueId, started = Clock.now, inHandAt = nil, aim = 1, aimAt = Clock.now, best = health,
             lastHealth = health, hits = 0, lastStep = Clock.now }
@@ -89,6 +96,137 @@ function Build.Step(bot, soldier, transform, piece, deltaTime)
     return "building"
 end
 
+-- One tick of repairing a friendly vehicle from where a Support bot stands, using the same slot 3 build/repair tool.
+-- Returns (state, hp, maxHp, healed, tickDelta) where state is "drawing", "repairing", "done", "stalled",
+-- "drawFailed", or "gone". Terminal exits always clear fire and toolbox inputs before returning control.
+function Build.StepVehicle(bot, soldier, transform, vehicleEntry, deltaTime)
+    local entity = vehicleEntry and vehicleEntry.entity
+    if not entity or not entity.isValid then
+        bot.build = nil
+        bot.action.fire = false
+        bot.action.toolbox = false
+        return "gone", 0, 0, 0, 0
+    end
+    local vehicleTransform = entity.transform
+    local base = vehicleTransform and vehicleTransform.trans or vehicleEntry.position
+    if not base then
+        bot.build = nil
+        bot.action.fire = false
+        bot.action.toolbox = false
+        return "gone", 0, 0, 0, 0
+    end
+    local hp = entity.health or 0
+    local maxHp = entity.maxHealth or 0
+    if hp <= 0 or maxHp <= 0 then
+        bot.build = nil
+        bot.action.fire = false
+        bot.action.toolbox = false
+        return "gone", hp, maxHp, 0, 0
+    end
+    local b = bot.build
+    local continuing = b ~= nil and b.kind == "vehicle" and b.id == vehicleEntry.id
+        and Clock.now >= b.lastStep and (Clock.now - b.lastStep) < VEHICLE_SESSION_GAP
+    if hp >= maxHp * VEHICLE_REPAIR_STOP_FRAC then
+        local healed = 0
+        local tickDelta = 0
+        if continuing then
+            if b.inHandAt and hp > b.lastHealth + 0.01 then
+                tickDelta = hp - b.lastHealth
+                b.healed += tickDelta
+                Stats.Add("supportVehRepairHpHealed", tickDelta)
+            end
+            healed = b.healed
+        end
+        bot.build = nil
+        bot.action.fire = false
+        bot.action.toolbox = false
+        return "done", hp, maxHp, healed, tickDelta
+    end
+    if not continuing then
+        b = {
+            kind = "vehicle",
+            id = vehicleEntry.id,
+            drawStarted = Clock.now,
+            inHandAt = nil,
+            aim = 1,
+            aimAt = Clock.now,
+            best = hp,
+            lastHealth = hp,
+            hits = 0,
+            healed = 0.0,
+            lastGainAt = nil,
+            lastStep = Clock.now,
+        }
+        bot.build = b
+    end
+    b.lastStep = Clock.now
+    local weapons = soldier.weaponsComponent
+    local slot = weapons and weapons.currentWeaponSlot
+    local feet = transform.trans
+    local forward = transform.forward
+    vehicleAimMe.feet = feet
+    vehicleAimMe.eyeHeight = Perception.EyeHeight(0)
+    vehicleAimMe.fwdX = forward.x
+    vehicleAimMe.fwdZ = forward.z
+    local height = VEHICLE_AIM_HEIGHTS[b.aim]
+    Aiming.Watch(bot, vehicleAimMe, base + vector.create(0, height - Perception.ChestHeight(0), 0), deltaTime)
+    if slot ~= TOOL_SLOT then
+        if b.inHandAt then
+            b.inHandAt = nil
+            b.drawStarted = Clock.now
+        end
+        if Clock.now - b.drawStarted > VEHICLE_DRAW_TIMEOUT then
+            local healed = b.healed
+            bot.build = nil
+            bot.action.fire = false
+            bot.action.toolbox = false
+            return "drawFailed", hp, maxHp, healed, 0
+        end
+        bot.action.fire = false
+        bot.action.toolbox = math.fmod(Clock.now - b.drawStarted, DRAW_TAP_EVERY) < 0.15
+        return "drawing", hp, maxHp, b.healed, 0
+    end
+    if not b.inHandAt then
+        b.inHandAt = Clock.now
+        b.aimAt = Clock.now
+        b.lastGainAt = Clock.now
+        b.best = hp
+        b.lastHealth = hp
+    end
+    local tickDelta = 0
+    if hp < b.best - 0.01 then
+        b.best = hp
+    end
+    if hp > b.lastHealth + 0.01 then
+        tickDelta = hp - b.lastHealth
+        b.hits += 1
+        b.healed += tickDelta
+        b.aimAt = Clock.now
+        b.lastGainAt = Clock.now
+        Stats.Add("supportVehRepairHpHealed", tickDelta)
+    end
+    b.lastHealth = hp
+    if hp > b.best + 0.01 then
+        b.best = hp
+        b.aimAt = Clock.now
+        b.lastGainAt = Clock.now
+    elseif Clock.now - b.aimAt > AIM_STEP then
+        b.aim = b.aim % #VEHICLE_AIM_HEIGHTS + 1
+        b.aimAt = Clock.now
+        Stats.Add("supportVehRepairAimSteps")
+    end
+    if Clock.now - (b.lastGainAt or b.inHandAt) > VEHICLE_STALL_TIMEOUT then
+        local healed = b.healed
+        bot.build = nil
+        bot.action.fire = false
+        bot.action.toolbox = false
+        return "stalled", hp, maxHp, healed, tickDelta
+    end
+    bot.action.fire = true
+    Stats.Add("supportVehRepairTicks")
+    return "repairing", hp, maxHp, b.healed, tickDelta
+end
+
 local SIGHT_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll,
     RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
 
@@ -109,6 +247,7 @@ local scanTickProbes = 0
 function Build.Reset()
     scanTickAt = nil
     scanTickProbes = 0
+    vehicleAimMe.feet = nil
 end
 
 -- Whether a builder at `feet` is where it builds a small piece from (flat distance `fromBase`): MIN_DISTANCE to
@@ -274,7 +413,8 @@ function Build.Describe(bot)
     if not b then
         return "no build"
     end
-    return string.format("aim %.1f m over the base, %d hit(s), tool in hand %s", AIM_HEIGHTS[b.aim], b.hits,
+    local heights = b.kind == "vehicle" and VEHICLE_AIM_HEIGHTS or AIM_HEIGHTS
+    return string.format("aim %.1f m over the base, %d hit(s), tool in hand %s", heights[b.aim] or 0, b.hits,
         b.inHandAt and string.format("%.1f s", Clock.now - b.inHandAt) or "no")
 end
 

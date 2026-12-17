@@ -19,6 +19,7 @@ local Rush = require('Rush')
 local Airborne = require('Airborne')
 local Outpost = require('Outpost')
 local Fortify = require('Fortify')
+local RepairVehicles = require('RepairVehicles')
 local FinalStand = require('FinalStand')
 local SquadLead = require('SquadLead')
 local Sectors = require('Sectors')
@@ -45,6 +46,7 @@ function Objectives.OnLevelLoaded()
     Airborne.Reset()
     Outpost.Reset()
     Fortify.Reset()
+    RepairVehicles.Reset()
     FinalStand.Reset()
     Reinforcements.Reset()
 end
@@ -353,13 +355,20 @@ function Objectives.Move(bot, transform, deltaTime, alive)
         -- (The armed own objective - Rush.DefuseFirst - has already had its turn this tick: Objectives.Commit.)
         return Rush.Update(bot, transform, deltaTime, alive)
     elseif GameMode.HasSectors() and Sectors.UpdateRetreat(bot, transform, deltaTime) then
+        RepairVehicles.Release(bot)
         return true
     end
     if SquadLead.Move(bot, transform, deltaTime, Navigator, Steering) then
+        RepairVehicles.Release(bot)
         Stats.Add("objectiveTicks")
         return true
     end
     if GameMode.IsFinalStand() and FinalStand.Move(bot, transform, deltaTime, Navigator) then
+        RepairVehicles.Release(bot)
+        Stats.Add("objectiveTicks")
+        return true
+    end
+    if not GameMode.IsFinalStand() and RepairVehicles.Move(bot, transform, deltaTime) then
         Stats.Add("objectiveTicks")
         return true
     end
