@@ -1,0 +1,43 @@
+name: Bot bug
+description: Bots do something wrong (stuck, not shooting, not capturing, bad driving, ...)
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This repo is **only for Tonga-Bots**, the bots plugin. Problems with loadouts, progression, stats,
+        api.marne.io errors, crashes or the launcher are TONGA's and will be closed here.
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Is this about the bots?
+      options:
+        - label: The problem is with what the bots do, and it doesn't happen without the plugin.
+          required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What the bots did, and what you expected instead.
+    validations:
+      required: true
+  - type: input
+    id: where
+    attributes:
+      label: Map and mode
+      placeholder: Iwo Jima, Breakthrough
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Report file
+      description: Type `!bots report what happened` in chat right when it happens, then attach the file it saves in `plugins\Tonga-Bots\data\`.
+  - type: input
+    id: version
+    attributes:
+      label: Versions
+      description: Tonga-Bots version or commit, and the TONGA build date.
+      placeholder: Tonga-Bots 0.1.0 (301158b), TONGA 2026-12-15
+    validations:
+      required: true

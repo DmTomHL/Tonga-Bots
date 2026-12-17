@@ -1,0 +1,14 @@
+name: Bot suggestion
+description: An idea for how the bots could play better
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: This repo is **only for Tonga-Bots**. Ideas for TONGA itself belong elsewhere and will be closed here.
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your idea
+      description: What should the bots do, and when?
+    validations:
+      required: true
