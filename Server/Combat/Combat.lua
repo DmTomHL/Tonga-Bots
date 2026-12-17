@@ -17,6 +17,7 @@ local Weapon = require('Weapon')
 local Firing = require('Firing')
 local Grenades = require('Grenades')
 local AntiTank = require('AntiTank')
+local Melee = require('Melee')
 local TankGun = require('TankGun')
 local Cover = require('Cover')
 local ShotTracer = require('ShotTracer')
@@ -152,6 +153,7 @@ function Combat.Reset(bot)
         bot.cover = Cover.NewState()
         bot.grenades = Grenades.NewState()
         bot.antiTank = AntiTank.NewState()
+        bot.melee = Melee.NewState()
         return
     end
     -- The gun is read again at the new life's first on-target tick (Firing: statsRead); a fresh life's ammo.
@@ -167,6 +169,7 @@ function Combat.Reset(bot)
     combat.lastSeen, combat.lastSeenTimer = nil, 0.0
     combat.lostTargetId, combat.lostTargetAt = nil, -1e9
     combat.onSidearm = false
+    combat.weaponSwitchTimer = 0.0
     combat.pitchTrim, combat.gunReading, combat.aimPoint = 0.0, nil, nil
     combat.bulletSpeed, combat.bulletGravity, combat.falloffEnd = 600.0, 9.81, 0
     combat.burstShotsLeft, combat.burstShotIndex, combat.burstPause = 0, 0, 0.0
@@ -181,6 +184,7 @@ function Combat.Reset(bot)
     -- A new life isn't behind the old one's cover.
     bot.cover.active, bot.cover.cooldown = false, 0.0
     bot.wireBackoff = nil
+    Melee.Reset(bot)
     -- The grenade and launcher are the new loadout's; the shared 15-25 s throw cooldown is kept.
     local grenades, fresh = bot.grenades, Grenades.NewState()
     fresh.cooldown = grenades.cooldown
@@ -347,6 +351,9 @@ local function fight(bot, combat, soldier, me, target, deltaTime, alive)
     end
     Stats.Add("fightTicks")
     Firing.Update(bot, combat, bot.action, soldier, target, aim, live, info, deltaTime, getBot)
+    if Melee.IsLocked(bot) then
+        return "hold"
+    end
     -- Plant / defuse modes, own objective armed within 120 m: keep moving to it while fighting, or the fuse runs out.
     local armed = GameMode.HasPlantObjectives() and Mcoms.NearestArmedOwn(me.team, me.feet, 120) or nil
     -- An attacker with an MCOM to arm pushes on: an aggressive one leaves cover, the others finish theirs first.
@@ -510,6 +517,9 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
     local feet = transform.trans
     local eyeHeight = Perception.EyeHeight(soldier.pose or 0)
     Weapon.CheckAmmo(bot, combat, soldier, deltaTime)
+    if Melee.UpdateLock(bot, combat, deltaTime) then
+        return "hold"
+    end
     local fwdX, fwdZ = Steering.EnsureView(bot, transform)
     if not fwdX then
         -- (No forward to steer by: empty input.)
@@ -660,6 +670,7 @@ function Combat.AfterMovement(bot, soldier, deltaTime)
     -- Busy: a grenade or gadget out, a revive, or interact held (a weapon switch cancels an MCOM arm / defuse hold).
     local busy = bot.grenades.timer > 0 or AntiTank.Busy(bot) or (bot.supplies ~= nil and bot.supplies.action ~= nil)
         or (bot.revive ~= nil and bot.revive.started == true) or bot.action.interact
+        or Melee.Busy(bot)
         or Build.Busy(bot) -- (the build tool out for a fortification: Objectives/Build.lua)
     Weapon.EnsurePrimary(bot, bot.combat, soldier, bot.action, deltaTime, busy)
 end
@@ -684,6 +695,9 @@ local function onDamage(soldier, info, giverInfo)
     -- (Hit = in combat for a few seconds: no squadmate deploys on it - Perception.InCombat, BotSpawner.)
     if damage > 0 and victimPlayer then
         Perception.NoteHurt(victimPlayer.id)
+        if not roundOver then
+            Melee.OnDamage(soldier, info, giverInfo, victim, getBot)
+        end
     end
     -- (Who hit a soldier and where: a crew turns on whoever just hit it - TankGun.)
     if giver and damage > 0 and soldier and victimPlayer ~= giver then

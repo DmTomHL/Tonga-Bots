@@ -10,6 +10,7 @@ local Stats = require('../Stats')
 local Aiming = require('Aiming')
 local Perception = require('Perception')
 local Weapon = require('Weapon')
+local Melee = require('Melee')
 local BadGoals = require('../Movement/BadGoals')
 
 local Firing = {}
@@ -248,19 +249,22 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
 
     combat.burstPause -= deltaTime
     combat.weaponSwitchTimer -= deltaTime
+    local meleeStarted = false
     if reloading or (known and (live.bolt or live.state <= Weapon.STATE_ALT_DEPLOY)) then -- (state -1, unknown, holds too)
-        -- The game is reloading, cycling the bolt or bringing the gun up: hold fire.
-        if live.bolt then
+        -- Caught reloading or cycling a bolt at arm's length: strike with melee instead of standing helpless.
+        if (reloading or (known and live.bolt)) and Melee.TryAttack(bot, combat, action, soldier, target, aim, live) then
+            meleeStarted = true
+        elseif live.bolt then
+            -- The game is reloading, cycling the bolt or bringing the gun up: hold fire.
             Stats.Add("boltHoldTicks")
         elseif not reloading then
             Stats.Add("deployHoldTicks")
         end
     elseif known and live.loaded <= 0 then
         combat.burstShotsLeft = 0
-        if live.spare <= 0 and distance < 2.5 then
-            action.melee = true -- nothing to shoot with and the enemy is close: the game's own melee attack
-        end
-        if live.spare > 0 then
+        if Melee.TryAttack(bot, combat, action, soldier, target, aim, live) then
+            meleeStarted = true
+        elseif live.spare > 0 then
             action.zoom = false
             combat.zoomActive = false
             combat.zoomHeld = 0
@@ -288,6 +292,8 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
             end
         end
         combat.loggedOutOfRange = true
+    elseif combat.reactionTimer <= 0 and Melee.TryAttack(bot, combat, action, soldier, target, aim, live) then
+        meleeStarted = true
     -- The first burst waits for the aim to hold 0.2 s (0.1 s within 8 m); past 15 m each new burst waits 0.1 s.
     -- A running burst isn't interrupted.
     elseif combat.reactionTimer <= 0 and combat.burstPause <= 0 and sightsReady
@@ -318,6 +324,11 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
             learnTrim(bot, combat, prevGun, distance)
         end
         noteShots(bot, combat, action, live, info, target, distance, shots, prevGun or combat.gunReading, getBot)
+        if meleeStarted then
+            combat.burstShotsLeft = 0
+            action.fire = false
+            return
+        end
         -- Recoil cut: the gun has climbed 30 mrad+ above the aim - end the burst and let it settle, as a player does.
         local gun, aimPoint = combat.gunReading, combat.aimPoint
         if automatic and combat.burstShotsLeft > 0 and gun and aimPoint then
