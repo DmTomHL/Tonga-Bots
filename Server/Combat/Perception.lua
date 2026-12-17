@@ -68,6 +68,8 @@ local FIRE_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontChec
 -- Material flags: valid bit 0x800, flag bits 0xFFF (penetrable 0x1, see-through 0x8 for glass and nets).
 local MATERIAL_VALID = 0x800
 local MATERIAL_FLAG_BITS = 0xFFF
+local SIGHT_END_FRACTION = 0.03 -- ignore hits in the last 3% of short sight rays ...
+local SIGHT_END_MAX_METRES = 0.45 -- m ... capped so mid/long-range bushes near the target still block sight
 
 -- Eye height above the feet by pose, from the game's DefaultSoldierPhysics data: stand 1.6, crouch 1.0, prone 0.3.
 function Perception.EyeHeight(pose)
@@ -304,7 +306,8 @@ function Perception.IsSmokeBetween(from, to)
 end
 
 -- Sight (a bot looking): blocked when the first hit the game doesn't mark see-through lies before the end (the last
--- 3% is the target's own cover edge), or by smoke. One multi-hit cast that continues through see-through materials.
+-- 3%, capped at 0.45 m, is the target's own cover edge), or by smoke. One multi-hit cast that continues through
+-- see-through materials.
 function Perception.IsSightBlocked(from, to)
     local hits = RaycastManager:CollisionRaycast(from, to, 5, MaterialFlags.MfSeeThrough, SIGHT_FLAGS)
     local count = #hits
@@ -313,7 +316,13 @@ function Perception.IsSightBlocked(from, to)
     end
     local last = hits[count]
     local lastSeeThrough = materialPasses(last.material, MaterialFlags.MfSeeThrough)
-    local blocked = not lastSeeThrough and last.fraction >= 0 and last.fraction < 0.97
+    local dx, dy, dz = to.x - from.x, to.y - from.y, to.z - from.z
+    local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+    local endMargin = dist > 1e-3 and math.min(SIGHT_END_FRACTION, SIGHT_END_MAX_METRES / dist) or SIGHT_END_FRACTION
+    local blocked = not lastSeeThrough and last.fraction >= 0 and last.fraction < 1.0 - endMargin
+    if blocked and last.fraction >= 1.0 - SIGHT_END_FRACTION then
+        Stats.Add("sightEndCapBlocked")
+    end
     if not blocked and (count > 1 or lastSeeThrough) then
         Stats.Add("sightSeeThrough")
         Log.Limited("see-through", string.format("sight passed %d see-through hit(s) (first material flags 0x%x at %.2f of the ray)",
