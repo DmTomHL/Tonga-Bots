@@ -34,11 +34,6 @@ local function gunPostType(controllableType)
     return lower:find("/veh_stationary_", 1, true) ~= nil or lower:find("/veh_towable_", 1, true) ~= nil
 end
 
--- A towable gun fires shells at armour: it uses TankGun's main-gun path, not the MG gunner's.
-local function towableType(controllableType)
-    return (controllableType or ""):lower():find("/veh_towable_", 1, true) ~= nil
-end
-
 local TOWABLE_ARMOUR_RANGE = 150.0
 local AA_POST_RANGE = 60.0        -- m walking distance to claim an uncrewed AA emplacement
 local AA_CLAIM_RANGE = 500.0      -- m flat range within which a crewed enemy plane justifies manning AA
@@ -421,6 +416,22 @@ local function applyTripType(d, controllableType)
     d.amphibious = amphibiousType(raw)
 end
 
+local function classifyDriverTrip(d, typeName)
+    if d.phase ~= "driving" or d.seat ~= 0 then
+        return
+    end
+    if gunPostType(typeName) then
+        cancelRoute(d)
+        d.phase = "manning"
+        d.post = true
+        d.aaPost = aaGunPost(typeName)
+        d.idle = d.idle or 0.0
+        d.crew = false
+    elseif d.amphibious then
+        d.crew = true
+    end
+end
+
 -- If a trip began while vehicle.controllableType was unavailable ("?"), sync classification once the registry
 -- resolves the real type for the same entity, preserving seat, path, and timers.
 local function syncTripType(d, v)
@@ -438,9 +449,7 @@ local function syncTripType(d, v)
         return
     end
     applyTripType(d, resolved)
-    if d.phase == "driving" and d.seat == 0 and d.amphibious then
-        d.crew = true
-    end
+    classifyDriverTrip(d, resolved)
 end
 
 -- A trip's state. Timers count in bot think time (the real time since the bot's last think).
@@ -668,11 +677,9 @@ function Driving.TakeOver(bot)
                 if v.entity:GetPlayerInEntry(seat) == bot.player then
                     local d = newTrip(v.id, v.entity, v.type, seat, nil, seat == 0 and "driving" or "riding")
                     d.progressMark, d.startPosition = v.position, v.position
+                    classifyDriverTrip(d, v.type)
                     if seat == 0 then
                         claims[seatKey(v.id, 0)] = bot
-                        if d.amphibious then
-                            d.crew = true
-                        end
                     end
                     bot.drive = d
                     Stats.Add("vehicleTakeOvers")
@@ -948,27 +955,38 @@ function Driving.Consider(bot, feet, goal)
             end
         end
     end
-    -- A towable AT gun anywhere (they stand by HQs, not flags): taken while crewed enemy armour is within range of it.
-    -- Towable AA guns are excluded here and claimed for aircraft via the AA branch below.
+    -- A stationary or towable cannon (AT gun or dual-purpose Type 10): taken while crewed enemy armour is within range.
+    -- Automatic AA guns (Bofors / Flak 38) are excluded here and claimed for aircraft via the AA branch below.
     for _, v in ipairs(Vehicles.List()) do
         local id = v.id
         local key = seatKey(id, 0)
-        if towableType(v.type) and not TankGun.IsAAGun(v.type) and v.entity.isValid and v.entity.acceptsPlayers and not v.entity:GetPlayerInEntry(0)
+        if TankGun.IsCannonEmplacement(v.type)
+            and v.entity.isValid and v.entity.acceptsPlayers and not v.entity:GetPlayerInEntry(0)
             and not (claims[key] and claims[key] ~= bot) and Clock.now >= (postBarred[id] or 0)
-            and flat(feet, v.position) <= POST_RANGE and not Bounds.IsOutside(v.position, team)
-            and enemyArmourNear(v.position, team, TOWABLE_ARMOUR_RANGE) then
-            claims[key] = bot
-            bot.drive = newTrip(id, v.entity, v.type, 0, nil, "walking")
-            bot.drive.post = true
-            Stats.Add("towableClaims")
-            Log.Limited("gun post", string.format("%s going to man the %s %.0f m away (enemy armour within %.0f m)", bot.name,
-                bot.drive.typeName, flat(feet, v.position), TOWABLE_ARMOUR_RANGE))
-            return true
+            and flat(feet, v.position) <= POST_RANGE and not Bounds.IsOutside(v.position, team) then
+            local isAA = aaGunPost(v.type)
+            if isAA and aaGunners == nil then
+                aaGunners = teamAAGunners(team)
+            end
+            if (not isAA or aaGunners < AA_MAX_GUNNERS_PER_TEAM) and enemyArmourNear(v.position, team, TOWABLE_ARMOUR_RANGE) then
+                claims[key] = bot
+                bot.drive = newTrip(id, v.entity, v.type, 0, nil, "walking")
+                bot.drive.post = true
+                bot.drive.aaPost = isAA
+                Stats.Add("towableClaims")
+                Log.Limited("gun post", string.format("%s going to man the %s %.0f m away (enemy armour within %.0f m)", bot.name,
+                    bot.drive.typeName, flat(feet, v.position), TOWABLE_ARMOUR_RANGE))
+                return true
+            end
         end
     end
     -- A stationary or towable AA gun anywhere inside our combat area: taken while a crewed enemy plane is in range,
     -- capped at AA_MAX_GUNNERS_PER_TEAM per team so flags keep infantry and AA does not blanket the sky.
-    if hasEnemyPlane(team) and (aaGunners or teamAAGunners(team)) < AA_MAX_GUNNERS_PER_TEAM then
+    local planesActive = hasEnemyPlane(team)
+    if planesActive and aaGunners == nil then
+        aaGunners = teamAAGunners(team)
+    end
+    if planesActive and aaGunners < AA_MAX_GUNNERS_PER_TEAM then
         for _, v in ipairs(Vehicles.List()) do
             local id = v.id
             local key = seatKey(id, 0)
@@ -2864,8 +2882,8 @@ function man(bot, deltaTime, alive)
         or nil
     if not why and bot.player.inVehicle then
         local gunStart = Perf.Start()
-        local towable = towableType(v.type)
-        local _, _, target = TankGun.Update(bot, v, alive, deltaTime, not towable, true)
+        local isCannon = TankGun.IsCannonEmplacement(v.type)
+        local _, _, target = TankGun.Update(bot, v, alive, deltaTime, not isCannon, true)
         -- (A gunner on a built emplacement can read kilometres from the gun and die as a deserter: log the jump.)
         local soldier = bot.player.soldier
         local at = soldier and soldier.worldTransform and soldier.worldTransform.trans
@@ -2889,7 +2907,7 @@ function man(bot, deltaTime, alive)
         elseif g then
             d.lastSentYaw, d.lastSentPitch = g.sentYaw, g.sentPitch
         end
-        if towable then
+        if isCannon then
             Stats.Add(target and (target.vehicle and "towableArmourTicks" or "towableSoldierTicks") or "towableIdleTicks")
         end
         Perf.Stop("tankGun", gunStart)
