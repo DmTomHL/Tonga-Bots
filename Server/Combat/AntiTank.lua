@@ -33,13 +33,13 @@ local ROCKET_COOLDOWN = 6.0 -- s per-bot cooldown after starting a rocket shot
 local HUNT_COOLDOWN_READY = 3.0 -- s max remaining rocket cooldown allowed to keep hunting / holding a hunt squad slot
 local HUNT_SPOT_CLEAR_DIST = 18.0 -- m from last spotted position at which an unseen stale spot is cleared
 local HUNT_SPOT_CLEAR_AGE = 1.5 -- s minimum spot age before an arrival with no sight clears it
-local HUNT_STALL_S = 10.0 -- s a hunter may pursue without closing HUNT_PROGRESS_M before releasing the squad slot
-local HUNT_PROGRESS_M = 4.0 -- m closer to spot.pos required to renew hunt stall progress
+local HUNT_STALL_S = 10.0 -- s a hunter may pursue without closing HUNT_PROGRESS_M (or moving after a fleeing spot) before releasing the squad slot
+local HUNT_PROGRESS_M = 4.0 -- m closer to spot.pos (or bot displacement while spot moves) required to renew hunt stall progress
 local HUNT_STALL_COOLDOWN = 15.0 -- s before a stalled bot retries hunting the same vehicle
 local SPOT_RANGE = 120.0 -- m max line-of-sight range to spot enemy armour for team hunt assignment
 local SPOT_MEMORY_S = 12.0 -- s an enemy vehicle stays spotted after the last direct sighting
 local SPOT_RECHECK_S = 2.0 -- s before another teammate re-checks sight on an already-spotted vehicle
-local MAX_SQUADS_PER_VEHICLE = 1 -- max squads concurrently assigned to hunt one enemy vehicle
+local MAX_SQUADS_PER_VEHICLE = 2 -- max squads concurrently assigned to hunt one enemy vehicle
 local SQUAD_ASSIGN_TTL = 6.0 -- s before an unrefreshed squad hunt assignment expires
 local MAX_ROCKETS_PER_VEHICLE = 2 -- max bots concurrently aiming/firing rockets at one enemy vehicle
 local ROCKET_CLAIM_TTL = 1.0 -- s safety TTL on an active rocket claim if a shooter dies before release
@@ -251,6 +251,15 @@ local function pruneTeamSpots(team)
             end
         end
     end
+    local teamRockets = rocketClaims[team]
+    if teamRockets then
+        for vehId, bucket in pairs(teamRockets) do
+            local live = Vehicles.Find(vehId)
+            if not live or not enemyTarget(live, team) or next(bucket) == nil then
+                teamRockets[vehId] = nil
+            end
+        end
+    end
 end
 
 local function getSpotted(team, vehicleId)
@@ -426,6 +435,8 @@ local function clearHunt(s, team, botId)
     s.huntSquadKey = nil
     s.huntBestDist = nil
     s.huntStallTime = nil
+    s.huntSpotPos = nil
+    s.huntMovePos = nil
     s.hunting = false
 end
 
@@ -1220,6 +1231,8 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
             local prevSquadKey = s.huntSquadKey
             local prevBestDist = s.huntBestDist
             local prevStallTime = s.huntStallTime
+            local prevSpotPos = s.huntSpotPos
+            local prevMovePos = s.huntMovePos
             local wasHunting = s.hunting
             s.hunt = nil
             s.huntVehId = nil
@@ -1317,10 +1330,22 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
                     local sameHunt = prevVehId == bestVeh.id and prevSquadKey == squadKey
                     local nextBestDist = sameHunt and (prevBestDist or bestD) or bestD
                     local nextStallTime = sameHunt and (prevStallTime or 0.0) or 0.0
+                    local nextSpotPos = sameHunt and (prevSpotPos or bestSpot) or bestSpot
+                    local nextMovePos = sameHunt and (prevMovePos or me.feet) or me.feet
                     local stalled = false
-                    if bestD <= nextBestDist - HUNT_PROGRESS_M then
+                    local closed = bestD <= nextBestDist - HUNT_PROGRESS_M
+                    local spotChased = false
+                    if not closed and sameHunt then
+                        local spotMoveSq = (bestSpot.x - nextSpotPos.x) ^ 2 + (bestSpot.z - nextSpotPos.z) ^ 2
+                        local botMoveSq = (me.feet.x - nextMovePos.x) ^ 2 + (me.feet.z - nextMovePos.z) ^ 2
+                        local progressSq = HUNT_PROGRESS_M * HUNT_PROGRESS_M
+                        spotChased = spotMoveSq >= progressSq and botMoveSq >= progressSq
+                    end
+                    if closed or spotChased then
                         nextBestDist = bestD
                         nextStallTime = 0.0
+                        nextSpotPos = bestSpot
+                        nextMovePos = me.feet
                     elseif sameHunt and nextStallTime >= HUNT_STALL_S then
                         stalled = true
                         markHuntSkipped(s, bestVeh.id, bestVeh.entity)
@@ -1335,6 +1360,8 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
                         s.huntSquadKey = squadKey
                         s.huntBestDist = nextBestDist
                         s.huntStallTime = nextStallTime
+                        s.huntSpotPos = nextSpotPos
+                        s.huntMovePos = nextMovePos
                         -- Too near to see it round a house or fire: back off along the line from it.
                         if bestD < HUNT_BACK then
                             local away = math.max(bestD, 0.5)
@@ -1351,6 +1378,8 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
                     releaseSquadMember(team, prevVehId, prevSquadKey, botId)
                     s.huntBestDist = nil
                     s.huntStallTime = nil
+                    s.huntSpotPos = nil
+                    s.huntMovePos = nil
                 end
                 s.hunting = s.hunt ~= nil
             else
@@ -1359,6 +1388,8 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
                 end
                 s.huntBestDist = nil
                 s.huntStallTime = nil
+                s.huntSpotPos = nil
+                s.huntMovePos = nil
                 s.hunting = false
             end
         end
