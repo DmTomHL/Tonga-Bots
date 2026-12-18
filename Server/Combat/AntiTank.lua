@@ -1,6 +1,7 @@
 -- Infantry against armour: rockets (8-60 m, aimed with the launcher's own missile data and led), AT grenades (6-25 m),
 -- lunge mines (charge within 45 m), AT mines on recent enemy armour routes, and spawn beacons near objectives.
--- A loaded launcher with no soldier in sight hunts spotted enemy armour within 120 m. The damage is the game's own.
+-- A loaded launcher with no soldier in sight hunts spotted enemy armour within 120 m or nearby unspotted enemy armour
+-- within 75 m, capped to two squads per vehicle. The damage is the game's own.
 
 local Clock = require('../Clock')
 local Log = require('../Log')
@@ -23,7 +24,8 @@ local ROCKET_WINDOW = 8.7  -- at most (the shot ends 1 s after the trigger, or u
 local FIRE_UNTIL = 7.5
 local GADGET_SLOTS = { 2, 5 }
 local EYE_HEIGHT = 1.6 -- (fixed standing eye for anti-tank aim and sight)
-local HUNT_RANGE = 120.0 -- a loaded launcher closes in on crewed enemy armour this near...
+local HUNT_RANGE = 120.0 -- m max range to hunt spotted enemy armour with a loaded launcher
+local UNSPOTTED_HUNT_RANGE = 75.0 -- m close awareness range to hunt nearby unspotted enemy armour (still squad-capped)
 local HUNT_STOP = 35.0   -- ...until this near (or nearer, while the tank isn't in sight in rocket range)
 local ROCKET_MIN = 8.0   -- the nearest a rocket is fired from
 local HUNT_BACK = 15.0   -- a hunter nearer than this backs off to HUNT_BACK_TO
@@ -227,10 +229,15 @@ local function noteSpotted(team, vehicleId, position, entity)
 end
 
 -- Invalidates spotted records whose vehicle left Vehicles.List(), turned empty/friendly, changed entity identity,
--- or exceeded SPOT_MEMORY_S. Runs at most once per tick per team when spotted[team] is non-empty.
+-- or exceeded SPOT_MEMORY_S, and drops dead/empty squad and rocket claim buckets. Runs at most once per tick per team.
 local function pruneTeamSpots(team)
     local teamSpots = spotted[team]
-    if not teamSpots or next(teamSpots) == nil then
+    local teamSquads = squadClaims[team]
+    local teamRockets = rocketClaims[team]
+    local hasSpots = teamSpots ~= nil and next(teamSpots) ~= nil
+    local hasSquads = teamSquads ~= nil and next(teamSquads) ~= nil
+    local hasRockets = teamRockets ~= nil and next(teamRockets) ~= nil
+    if not hasSpots and not hasSquads and not hasRockets then
         return
     end
     local now = Clock.now
@@ -238,21 +245,30 @@ local function pruneTeamSpots(team)
         return
     end
     lastSpotPruneAt[team] = now
-    local teamSquads = squadClaims[team]
-    for vehId, rec in pairs(teamSpots) do
-        local live = Vehicles.Find(vehId)
-        local valid = live ~= nil and enemyTarget(live, team)
-            and (rec.entity == nil or live.entity == rec.entity)
-            and now >= rec.at and (now - rec.at) <= SPOT_MEMORY_S
-        if not valid then
-            teamSpots[vehId] = nil
-            if teamSquads then
+    if hasSpots then
+        for vehId, rec in pairs(teamSpots) do
+            local live = Vehicles.Find(vehId)
+            local vehicleValid = live ~= nil and enemyTarget(live, team)
+                and (rec.entity == nil or live.entity == rec.entity)
+            if not vehicleValid then
+                teamSpots[vehId] = nil
+                if teamSquads then
+                    teamSquads[vehId] = nil
+                end
+            elseif now < rec.at or (now - rec.at) > SPOT_MEMORY_S then
+                teamSpots[vehId] = nil
+            end
+        end
+    end
+    if hasSquads then
+        for vehId, bucket in pairs(teamSquads) do
+            local live = Vehicles.Find(vehId)
+            if not live or not enemyTarget(live, team) or next(bucket) == nil then
                 teamSquads[vehId] = nil
             end
         end
     end
-    local teamRockets = rocketClaims[team]
-    if teamRockets then
+    if hasRockets then
         for vehId, bucket in pairs(teamRockets) do
             local live = Vehicles.Find(vehId)
             if not live or not enemyTarget(live, team) or next(bucket) == nil then
@@ -270,9 +286,6 @@ local function getSpotted(team, vehicleId)
     end
     if Clock.now < rec.at or (Clock.now - rec.at) > SPOT_MEMORY_S then
         teamSpots[vehicleId] = nil
-        if squadClaims[team] then
-            squadClaims[team][vehicleId] = nil
-        end
         return nil
     end
     return rec
@@ -404,10 +417,6 @@ local function clearUnseenSpot(team, vehicleId, botId)
     if teamSpots then
         teamSpots[vehicleId] = nil
     end
-    local teamSquads = squadClaims[team]
-    if teamSquads then
-        teamSquads[vehicleId] = nil
-    end
 end
 
 local function releaseSquadMember(team, vehicleId, squadKey, botId)
@@ -432,6 +441,7 @@ local function clearHunt(s, team, botId)
     end
     s.hunt = nil
     s.huntVehId = nil
+    s.huntEntity = nil
     s.huntSquadKey = nil
     s.huntBestDist = nil
     s.huntStallTime = nil
@@ -1119,8 +1129,14 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
     elseif s.hunt then
         local curSquadKey = squadKeyOf(bot)
         local huntValid = s.huntVehId ~= nil and s.huntSquadKey == curSquadKey
-            and getSpotted(team, s.huntVehId) ~= nil
             and ownsSquadMember(team, s.huntVehId, curSquadKey, botId, soldier)
+        if huntValid and getSpotted(team, s.huntVehId) == nil then
+            local live = Vehicles.Find(s.huntVehId)
+            huntValid = live ~= nil and enemyTarget(live, team)
+                and (s.huntEntity == nil or live.entity == s.huntEntity)
+                and ((live.position.x - me.feet.x) ^ 2 + (live.position.z - me.feet.z) ^ 2)
+                    <= UNSPOTTED_HUNT_RANGE * UNSPOTTED_HUNT_RANGE
+        end
         if not huntValid then
             clearHunt(s, team, botId)
         end
@@ -1224,10 +1240,12 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
         end
 
         -- A loaded launcher and no soldier in sight: fresh sightings require liveD <= SPOT_RANGE and line of sight;
-        -- hunting uses existing spotted records independently of unseen live movement and is capped to
-        -- MAX_SQUADS_PER_VEHICLE squad(s), with a stall release if a hunter fails to close in.
+        -- long-range hunting (up to HUNT_RANGE) uses existing spotted records, while nearby unspotted enemy armour
+        -- within UNSPOTTED_HUNT_RANGE can also be hunted directly without broadcasting a team spot. Both paths share
+        -- the MAX_SQUADS_PER_VEHICLE squad cap and the stall release if a hunter fails to close in.
         if not combat.targetVisible then
             local prevVehId = s.huntVehId
+            local prevEntity = s.huntEntity
             local prevSquadKey = s.huntSquadKey
             local prevBestDist = s.huntBestDist
             local prevStallTime = s.huntStallTime
@@ -1236,10 +1254,11 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
             local wasHunting = s.hunting
             s.hunt = nil
             s.huntVehId = nil
+            s.huntEntity = nil
             s.huntSquadKey = nil
             if launcherSlot and not reviving and s.cooldown <= HUNT_COOLDOWN_READY and rounds > 0 then
                 local eye = nil
-                local bestVeh, bestSpot, bestD = nil, nil, HUNT_RANGE
+                local bestVeh, bestSpot, bestD, bestSpotted = nil, nil, HUNT_RANGE, false
                 for _, v in ipairs(vehicles) do
                     if enemyTarget(v, team) then
                         local liveD = math.sqrt((v.position.x - me.feet.x) ^ 2 + (v.position.z - me.feet.z) ^ 2)
@@ -1258,6 +1277,7 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
                                 sawLive = true
                             end
                         end
+                        local huntPos, huntD, huntSpotted = nil, nil, false
                         if spot then
                             local spotD = math.sqrt((spot.pos.x - me.feet.x) ^ 2 + (spot.pos.z - me.feet.z) ^ 2)
                             -- Reached the last spotted area with no live sight of the target: clear the stale spot.
@@ -1280,47 +1300,53 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
                                     spot = nil
                                 end
                             end
-                            if spot and spotD < bestD and not isHuntSkipped(s, v.id, v.entity) then
-                                local closeNeed = spotD > HUNT_STOP
-                                if not closeNeed then
-                                    if liveD <= ROCKET_MIN or liveD >= ROCKET_RANGE then
-                                        closeNeed = true
-                                    elseif rocketChecked then
-                                        local visThis = false
-                                        if rocketAnyVisible then
-                                            if rocketVisCount == 1 then
-                                                visThis = v.id == rocketVisId1
-                                            elseif rocketVisCount >= 2 then
-                                                if not eye then
-                                                    eye = me.feet + vector.create(0, EYE_HEIGHT, 0)
-                                                end
-                                                visThis = inSight(eye, v.position + vector.create(0, 1.5, 0))
+                            if spot then
+                                huntPos, huntD, huntSpotted = spot.pos, spotD, true
+                            end
+                        end
+                        if not huntPos and liveD <= UNSPOTTED_HUNT_RANGE then
+                            huntPos, huntD, huntSpotted = v.position, liveD, false
+                        end
+                        if huntPos and huntD < bestD and not isHuntSkipped(s, v.id, v.entity) then
+                            local closeNeed = huntD > HUNT_STOP
+                            if not closeNeed then
+                                if liveD <= ROCKET_MIN or liveD >= ROCKET_RANGE then
+                                    closeNeed = true
+                                elseif rocketChecked then
+                                    local visThis = false
+                                    if rocketAnyVisible then
+                                        if rocketVisCount == 1 then
+                                            visThis = v.id == rocketVisId1
+                                        elseif rocketVisCount >= 2 then
+                                            if not eye then
+                                                eye = me.feet + vector.create(0, EYE_HEIGHT, 0)
                                             end
+                                            visThis = inSight(eye, v.position + vector.create(0, 1.5, 0))
                                         end
-                                        closeNeed = not visThis
-                                    elseif sawLive then
+                                    end
+                                    closeNeed = not visThis
+                                elseif sawLive then
+                                    closeNeed = false
+                                elseif checkedSight then
+                                    closeNeed = true
+                                else
+                                    checkedSight = true
+                                    if not eye then
+                                        eye = me.feet + vector.create(0, EYE_HEIGHT, 0)
+                                    end
+                                    if inSight(eye, v.position + vector.create(0, 1.5, 0)) then
+                                        noteSpotted(team, v.id, v.position, v.entity)
                                         closeNeed = false
-                                    elseif checkedSight then
-                                        closeNeed = true
                                     else
-                                        checkedSight = true
-                                        if not eye then
-                                            eye = me.feet + vector.create(0, EYE_HEIGHT, 0)
-                                        end
-                                        if inSight(eye, v.position + vector.create(0, 1.5, 0)) then
-                                            noteSpotted(team, v.id, v.position, v.entity)
-                                            closeNeed = false
-                                        else
-                                            closeNeed = true
-                                        end
+                                        closeNeed = true
                                     end
                                 end
-                                if closeNeed then
-                                    if claimSquadSlot(team, v.id, squadKey, botId, bot.player, soldier, false) then
-                                        bestVeh, bestSpot, bestD = v, spot.pos, spotD
-                                    else
-                                        Stats.Add("rocketHuntCapped")
-                                    end
+                            end
+                            if closeNeed then
+                                if claimSquadSlot(team, v.id, squadKey, botId, bot.player, soldier, false) then
+                                    bestVeh, bestSpot, bestD, bestSpotted = v, huntPos, huntD, huntSpotted
+                                else
+                                    Stats.Add("rocketHuntCapped")
                                 end
                             end
                         end
@@ -1328,6 +1354,7 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
                 end
                 if bestVeh and bestSpot then
                     local sameHunt = prevVehId == bestVeh.id and prevSquadKey == squadKey
+                        and (prevEntity == nil or prevEntity == bestVeh.entity)
                     local nextBestDist = sameHunt and (prevBestDist or bestD) or bestD
                     local nextStallTime = sameHunt and (prevStallTime or 0.0) or 0.0
                     local nextSpotPos = sameHunt and (prevSpotPos or bestSpot) or bestSpot
@@ -1357,6 +1384,7 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
                         end
                         s.hunt = bestSpot
                         s.huntVehId = bestVeh.id
+                        s.huntEntity = bestVeh.entity
                         s.huntSquadKey = squadKey
                         s.huntBestDist = nextBestDist
                         s.huntStallTime = nextStallTime
@@ -1370,7 +1398,11 @@ function AntiTank.Update(bot, soldier, combat, me, deltaTime)
                         end
                         if not wasHunting then
                             Stats.Add("rocketHunts")
-                            Log.Limited("rocket hunt", string.format("%s hunting spotted enemy armour %.0f m away with its launcher", bot.name, bestD))
+                            if not bestSpotted then
+                                Stats.Add("rocketHuntsUnspotted")
+                            end
+                            Log.Limited("rocket hunt", string.format("%s hunting %s enemy armour %.0f m away with its launcher",
+                                bot.name, bestSpotted and "spotted" or "nearby", bestD))
                         end
                     end
                 end
